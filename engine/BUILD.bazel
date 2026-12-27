@@ -1,0 +1,19 @@
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "py_sources",
+    srcs = [
+        "__init__.py",
+        "//engine/compiler:py_sources",
+        "//engine/sdk:py_sources",
+    ],
+)
+
+filegroup(
+    name = "all_sources",
+    srcs = [
+        ":py_sources",
+        "//engine/runtime:headers",
+        "//engine/web:shell_files",
+    ],
+)

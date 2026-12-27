@@ -1,0 +1,279 @@
+<div class="app-shell">
+  <header class="topbar">
+    <div class="brand">
+      <div id="brandMark" class="brand-mark" aria-hidden="true"></div>
+      <div>
+        <div id="brandTitle" class="brand-title">BoardPack</div>
+        <div id="brandSub" class="brand-sub">Standalone WebGL2 + WASM Neural Tabletop</div>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <button id="btnHowToPlay" class="icon-toggle guide-btn" title="Open illustrated How to Play guide (shortcut: ?)" aria-haspopup="dialog">
+        <span aria-hidden="true">📖</span><span>How to Play</span>
+      </button>
+      <button id="btnBackend" class="hw-pill" title="Click to toggle between WebGL2 GPU and WASM SIMD CPU neural evaluation">
+        <span id="hwDot" class="hw-dot"></span>
+        <span id="hwLabel">Initializing…</span>
+      </button>
+      <button id="btnMind" class="icon-toggle" title="Toggle neural policy &amp; MCTS search overlay on the board">
+        <span>✦</span><span>Spinor Mind</span>
+      </button>
+      <button id="btnSound" class="icon-toggle active" title="Toggle tactile tabletop sound effects">
+        <span id="soundIcon">♪</span><span>Sound</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="main-grid">
+    <section class="board-column">
+      <div class="score-strip">
+        <div id="badgeP1" class="player-badge active-turn">
+          <div id="discP1" class="mini-disc black"></div>
+          <div class="player-meta">
+            <div id="nameP1" class="player-name">You</div>
+            <div id="roleP1" class="player-role">First</div>
+          </div>
+          <div id="scoreP1" class="player-score">0</div>
+        </div>
+
+        <div class="eval-center" title="Neural engine winning probability &amp; positional evaluation">
+          <div id="evalBarTrack" class="eval-bar-track">
+            <div id="evalBarP1" class="eval-bar-p1"></div>
+            <div class="eval-bar-mid"></div>
+          </div>
+          <div id="evalLabel" class="eval-label">50% · Even</div>
+        </div>
+
+        <div id="badgeP2" class="player-badge right">
+          <div id="discP2" class="mini-disc white"></div>
+          <div class="player-meta">
+            <div id="nameP2" class="player-name">Engine</div>
+            <div id="roleP2" class="player-role">Second</div>
+          </div>
+          <div id="scoreP2" class="player-score">0</div>
+        </div>
+      </div>
+
+      <div class="board-cabinet" id="boardCabinet">
+        <div class="board-mount" id="boardMount"></div>
+
+        <div class="board-overlay" id="gameoverOverlay">
+          <div class="gameover-card">
+            <div class="gameover-eyebrow" id="goEyebrow">Match Complete</div>
+            <div class="gameover-title" id="goTitle">Game Over</div>
+            <div class="gameover-score" id="goScore"></div>
+            <div class="gameover-sub" id="goSub"></div>
+            <div class="gameover-actions">
+              <button type="button" class="btn primary" id="btnRematch">Play Again</button>
+              <button type="button" class="btn" id="btnGoReplay">Watch Replay</button>
+              <button type="button" class="btn" id="btnDismissGo">Inspect Board</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="board-overlay" id="promoOverlay">
+          <div class="promo-card">
+            <div class="promo-title">Promote Pawn</div>
+            <div class="promo-row" id="promoChoices"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="status-tray">
+        <div class="status-text">
+          <span id="statusDot" class="status-dot"></span>
+          <span id="statusMsg">Unpacking neural weights &amp; shaders…</span>
+        </div>
+        <div class="status-right">
+          <button id="btnSpecial" class="btn compact" style="display:none;"></button>
+          <button id="btnPlayNow" class="btn compact primary" style="display:none;">Play Now</button>
+          <button id="btnPauseAi" class="btn compact" style="display:none;">Pause</button>
+        </div>
+        <div id="thinkProgress" class="think-progress"></div>
+      </div>
+
+      <div class="replay-bar" id="replayBar" role="group" aria-label="Board replay controls">
+        <div class="replay-controls">
+          <button type="button" class="rp-btn" id="btnRpStart" title="Jump to start (Home)" aria-label="Jump to start" disabled>|&lt;</button>
+          <button type="button" class="rp-btn" id="btnRpPrev" title="Step back 1 turn (Left Arrow)" aria-label="Previous turn" disabled>‹</button>
+          <button type="button" class="rp-btn rp-play" id="btnRpPlay" title="Play or pause replay" aria-label="Play replay" disabled>▶&#xFE0E;</button>
+          <button type="button" class="rp-btn" id="btnRpNext" title="Step forward 1 turn (Right Arrow)" aria-label="Next turn" disabled>›</button>
+          <button type="button" class="rp-btn" id="btnRpEnd" title="Jump to latest turn (End)" aria-label="Jump to latest turn" disabled>&gt;|</button>
+          <button type="button" class="rp-speed" id="btnRpSpeed" title="Cycle replay speed" aria-label="Replay speed">1×</button>
+        </div>
+        <input type="range" id="replaySlider" class="brass-slider replay-slider" min="0" max="0" value="0" aria-label="Replay turn position" disabled>
+        <div class="replay-right">
+          <span class="replay-ply" id="replayPlyLabel">0/0</span>
+          <button type="button" class="btn compact primary" id="btnResumeHere" style="display:none;" title="Branch and resume playing from this turn">Play Here</button>
+          <button type="button" class="btn compact" id="btnRpImport" title="Load a pasted move transcript to replay">Load</button>
+        </div>
+      </div>
+    </section>
+
+    <aside class="sidebar">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">Table Setup</div>
+          <div class="card-tag" id="boardMetaTag">—</div>
+        </div>
+        <div class="seg-group" id="modeGroup">
+          <button class="seg-btn active" data-mode="p1" id="btnModeP1">Play First</button>
+          <button class="seg-btn" data-mode="p2" id="btnModeP2">Play Second</button>
+          <button class="seg-btn" data-mode="aivsai">AI vs AI</button>
+        </div>
+        <div class="btn-row">
+          <button class="btn primary" id="btnNew">New Game</button>
+          <button class="btn" id="btnUndo" disabled>Undo</button>
+          <button class="btn" id="btnHint">Hint</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title" id="diffTitle">Engine Difficulty</div>
+          <div class="card-tag" id="presetTag">—</div>
+        </div>
+
+        <div class="preset-grid" id="presetGrid"></div>
+
+        <div class="proj-banner">
+          <div class="proj-main">
+            <div class="proj-eg" id="projEg">—</div>
+            <div class="proj-sub" id="projDesc">—</div>
+          </div>
+          <div class="proj-right">
+            <div class="proj-elo" id="projElo">—</div>
+            <div class="proj-eta" id="projEta">—</div>
+          </div>
+        </div>
+
+        <div class="chart-wrap">
+          <div class="chart-caption">
+            <span id="chartTitle">Empirical Scaling</span>
+            <span>◆ Measured anchor</span>
+          </div>
+          <svg id="scalingSvg" class="chart-svg" viewBox="0 0 340 106" preserveAspectRatio="none"></svg>
+        </div>
+
+        <div class="slider-row">
+          <div class="slider-head">
+            <span>MCTS Simulations</span>
+            <span class="slider-val" id="simsReadout">1,000 sims</span>
+          </div>
+          <input type="range" id="simsSlider" class="brass-slider" min="0" max="1000" value="650">
+        </div>
+
+        <div class="solver-row">
+          <span class="solver-lbl" id="solverLbl">Tactical Solver</span>
+          <div class="solver-pills" id="solverPills"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="engine">Engine</button>
+          <button class="tab-btn" data-tab="moves">Moves</button>
+          <button class="tab-btn" data-tab="about">About</button>
+        </div>
+
+        <div class="tab-pane active" id="tab-engine">
+          <div class="stat-grid">
+            <div class="stat-box">
+              <div class="stat-k">Throughput</div>
+              <div class="stat-v green" id="statSpeed">—</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-k" id="statMarginKey">Est. Margin</div>
+              <div class="stat-v gold" id="statMargin">—</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-k">Search / Cache</div>
+              <div class="stat-v" id="statTree">—</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-k">Solver Mode</div>
+              <div class="stat-v" id="statSolver">Standby</div>
+            </div>
+          </div>
+
+          <div class="pv-strip" id="pvStrip"><span>PV:</span> —</div>
+          <div class="fusion-strip" id="fusionStrip" style="display:none;"></div>
+
+          <div class="engine-footer">
+            <button class="btn compact" id="btnParity">Verify GPU ↔ WASM Parity</button>
+            <span style="font-family:var(--mono);font-size:0.64rem;color:var(--cream-faint);max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" id="gpuShort">—</span>
+          </div>
+          <div class="parity-out" id="parityOut"></div>
+        </div>
+
+        <div class="tab-pane" id="tab-moves">
+          <div class="moves-list" id="movesList">
+            <div style="color:var(--cream-faint);font-style:italic;">Opening position.</div>
+          </div>
+          <div class="engine-footer">
+            <div class="moves-actions">
+              <button type="button" class="btn compact" id="btnCopyMoves">Copy Transcript</button>
+              <button type="button" class="btn compact" id="btnImportMoves">Load Transcript</button>
+            </div>
+            <span style="font-family:var(--mono);font-size:0.66rem;color:var(--cream-faint);" id="plyCount">Ply 0</span>
+          </div>
+        </div>
+
+        <div class="tab-pane" id="tab-about">
+          <div class="about-copy" id="aboutCopy"></div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <div class="bp-tut-backdrop" id="bpTutBackdrop" aria-hidden="true">
+    <div class="bp-tut-modal" role="dialog" aria-modal="true" aria-labelledby="bpTutTitle">
+      <div class="bp-tut-head">
+        <div>
+          <div class="bp-tut-eyebrow" id="bpTutEye">How to Play</div>
+          <h2 class="bp-tut-title" id="bpTutTitle" aria-live="polite">Guide</h2>
+        </div>
+        <button class="bp-tut-close" id="bpTutClose" title="Close guide (Esc)" aria-label="Close How to Play guide">✕</button>
+      </div>
+      <div class="bp-tut-stepper" id="bpTutStepper" role="tablist" aria-label="Tutorial chapters"></div>
+      <div class="bp-tut-body" id="bpTutPanel" role="tabpanel">
+        <div class="bp-tut-stage">
+          <div class="bp-tut-diagram" id="bpTutDiag"></div>
+          <div class="bp-tut-caption" id="bpTutCap"></div>
+        </div>
+        <div class="bp-tut-copy" id="bpTutCopy"></div>
+      </div>
+      <div class="bp-tut-foot">
+        <button class="btn compact" id="bpTutPrev">← Back</button>
+        <div class="bp-tut-meta">
+          <span class="bp-tut-count" id="bpTutCount" aria-live="polite">Step 1 of 4</span>
+          <span class="bp-tut-keys">← / → keys · Esc to close</span>
+        </div>
+        <button class="btn compact primary" id="bpTutNext">Next →</button>
+      </div>
+    </div>
+  </div>
+
+  <dialog id="bpImportDialog" class="bp-import-dialog" closedby="any" aria-labelledby="bpImportTitle">
+    <div class="bp-tut-head">
+      <div>
+        <div class="bp-tut-eyebrow">Board Replay</div>
+        <h1 class="bp-tut-title" id="bpImportTitle">Load Move Transcript</h1>
+      </div>
+      <button type="button" class="bp-tut-close" id="bpImportClose" title="Close (Esc)" aria-label="Close load transcript dialog">✕</button>
+    </div>
+    <form method="dialog" id="bpImportForm" class="bp-import-form">
+      <label class="bp-import-lbl" for="bpImportInput">Move Transcript</label>
+      <p class="bp-import-hint" id="bpImportHint">Paste moves copied from Copy Transcript (numbered or space-separated).</p>
+      <textarea id="bpImportInput" class="bp-import-area" rows="5" spellcheck="false" autocomplete="off" aria-describedby="bpImportHint" autofocus></textarea>
+      <div id="bpImportErr" class="bp-import-err" role="alert"></div>
+      <div class="bp-import-foot">
+        <button type="submit" value="cancel" class="btn compact">Cancel</button>
+        <div class="bp-import-actions">
+          <button type="button" id="btnImportLoadEnd" class="btn compact">Load at End</button>
+          <button type="button" id="btnImportLoadPlay" class="btn compact primary">Load &amp; Replay</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+</div>

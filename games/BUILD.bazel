@@ -1,0 +1,42 @@
+load("//bzl:boardpack.bzl", "boardpack_gallery", "boardpack_publish")
+
+package(default_visibility = ["//visibility:public"])
+
+ALL_GAME_HTMLS = [
+    "//games/othello:marsv4_othello.html",
+    "//games/chess:chess_poincare130k.html",
+    "//games/go9:go9_poincare32k.html",
+    "//games/hex9:hex9_poincare32k.html",
+    "//games/hex11:hex11_poincare32k.html",
+    "//games/connect4:connect4_sdk_demo.html",
+    "//games/tak:tak_poincare20k.html",
+    "//games/santorini:santorini_poincare20k.html",
+]
+
+ALL_GAME_METAS = [
+    "//games/othello:othello_meta.json",
+    "//games/chess:chess_meta.json",
+    "//games/go9:go9_meta.json",
+    "//games/hex9:hex9_meta.json",
+    "//games/hex11:hex11_meta.json",
+    "//games/connect4:connect4_meta.json",
+    "//games/tak:tak_meta.json",
+    "//games/santorini:santorini_meta.json",
+]
+
+boardpack_gallery(
+    name = "gallery",
+    metas = ALL_GAME_METAS,
+    out = "index.html",
+)
+
+filegroup(
+    name = "suite",
+    srcs = ALL_GAME_HTMLS + [":index.html"],
+)
+
+boardpack_publish(
+    name = "publish",
+    dest_dir = "web",
+    htmls = ALL_GAME_HTMLS + [":index.html"],
+)

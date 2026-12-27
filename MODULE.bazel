@@ -1,0 +1,7 @@
+module(
+    name = "boardpack",
+    version = "3.0.0",
+)
+
+boardpack_toolchain = use_extension("//bzl:toolchain.bzl", "boardpack_toolchain")
+use_repo(boardpack_toolchain, "boardpack_tools")

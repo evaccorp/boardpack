@@ -1,0 +1,39 @@
+# Bazel build outputs & local overrides
+bazel-*
+MODULE.bazel.lock
+user.bazelrc
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Zig / C / WASM intermediate build artifacts
+.wasm_cache/
+.zig-cache/
+zig-out/
+*.wasm
+*.o
+*.obj
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+
+# Environment / secrets
+.env
+.env.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

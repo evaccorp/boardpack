@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "headers",
+    srcs = [
+        "bp_sdk.h",
+        "bp_sdk_main.h",
+        "ctrl1_common.h",
+        "ctrl1_mcts.h",
+    ],
+)

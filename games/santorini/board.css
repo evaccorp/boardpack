@@ -1,0 +1,179 @@
+/* ========================================================================= */
+/* BoardPack SDK Plugin :: Santorini 5x5 Crisp Isometric 3D Diorama Styling  */
+/* ========================================================================= */
+.brand-mark.san-mark {
+  background: radial-gradient(circle at 32% 28%, #82c6ff 0%, #2468c8 56%, #0d2b66 100%);
+  color: #fffaf0;
+  font-size: 1.18rem;
+}
+
+.eval-bar-track.san-bar {
+  background: linear-gradient(90deg, #d84b3a, #8f2219);
+}
+.eval-bar-track.san-bar .eval-bar-p1 {
+  background: linear-gradient(90deg, #4b9eff, #1c5ac0);
+}
+
+.board-cabinet.san-cabinet {
+  max-width: 616px;
+  aspect-ratio: auto;
+  padding: 11px 12px 12px;
+}
+
+.san-wrap {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Top Toolbar: Step Guidance + 90-deg Isometric Camera Controls */
+.san-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  background: rgba(16, 11, 8, 0.58);
+  border: 1px solid rgba(223, 182, 107, 0.24);
+  border-radius: 11px;
+  padding: 5px 8px;
+}
+
+.san-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: rgba(24, 52, 74, 0.65);
+  border: 1px solid rgba(114, 184, 245, 0.42);
+  color: #e4f3ff;
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+.san-step-pill.build-phase {
+  background: rgba(74, 50, 18, 0.74);
+  border-color: rgba(242, 198, 108, 0.65);
+  color: #ffefc8;
+}
+.san-step-pill.threat-phase {
+  background: rgba(96, 30, 22, 0.80);
+  border-color: rgba(245, 140, 110, 0.70);
+  color: #ffe2d6;
+}
+
+.san-cam-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.san-cam-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(214, 174, 104, 0.26);
+  background: rgba(36, 27, 20, 0.88);
+  color: var(--cream);
+  font-family: var(--sans);
+  font-size: 0.73rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.san-cam-btn:hover {
+  border-color: var(--gold-bright);
+  color: var(--gold-bright);
+  background: rgba(58, 42, 28, 0.92);
+}
+.san-cam-btn.cancel {
+  background: rgba(92, 34, 24, 0.76);
+  border-color: rgba(242, 152, 122, 0.55);
+  color: #ffe2d4;
+}
+.san-cam-btn.cancel:hover {
+  background: rgba(124, 44, 30, 0.9);
+  color: #fff;
+}
+.san-compass {
+  font-family: var(--mono);
+  font-size: 0.66rem;
+  color: var(--gold);
+  padding: 0 5px;
+  min-width: 34px;
+  text-align: center;
+}
+
+/* Recessed Sunlit Aegean Diorama Well */
+.san-well {
+  width: 100%;
+  aspect-ratio: 600 / 500;
+  border-radius: 12px;
+  background:
+    radial-gradient(ellipse 78% 68% at 50% 48%, #2679a4 0%, #165178 48%, #0d2f4b 82%, #081c2e 100%);
+  box-shadow:
+    inset 0 4px 16px rgba(0, 0, 0, 0.68),
+    inset 0 0 0 1px rgba(154, 212, 248, 0.18),
+    0 1px 1px rgba(255, 224, 180, 0.16);
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  touch-action: none;
+}
+.san-well.dragging {
+  cursor: grabbing;
+}
+.san-well.dragging .san-tile-hit {
+  cursor: grabbing !important;
+}
+
+.san-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  user-select: none;
+}
+
+/* Interactive isometric tile hit-surfaces */
+.san-tile-hit {
+  cursor: default;
+  transition: filter 0.12s ease;
+}
+.san-tile-hit.clickable {
+  cursor: pointer;
+}
+.san-tile-hit.clickable:hover .san-hover-hi {
+  opacity: 0.36;
+}
+.san-hover-hi {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+/* Inspector & Dome Counter Footer */
+.san-footbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 9px;
+  border-radius: 9px;
+  background: rgba(16, 11, 8, 0.48);
+  font-size: 0.70rem;
+  color: var(--cream-muted);
+  font-family: var(--mono);
+  min-height: 26px;
+}
+.san-footbar strong {
+  color: var(--gold-bright);
+  font-weight: 600;
+}

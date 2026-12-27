@@ -1,0 +1,10 @@
+load("//bzl:boardpack.bzl", "boardpack_game")
+
+boardpack_game(
+    name = "hex11",
+    checkpoint = "model.ctrl1",
+    defines = ["HEX_N=11"],
+    max_batch = 256,
+    model_name = "Poincaré H3",
+    output_html = "hex11_poincare32k.html",
+)

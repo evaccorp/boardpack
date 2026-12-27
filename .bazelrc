@@ -1,0 +1,12 @@
+common --noenable_workspace
+build --compilation_mode=opt
+build --action_env=USERPROFILE
+build --action_env=LOCALAPPDATA
+build --action_env=HOME
+test --test_output=errors
+test --test_env=SYSTEMROOT
+test --test_env=TEMP
+test --test_env=TMP
+test --test_env=USERPROFILE
+test --test_env=LOCALAPPDATA
+test --test_env=HOME

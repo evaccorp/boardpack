@@ -1,0 +1,6 @@
+load("//bzl:boardpack.bzl", "boardpack_py_test")
+
+boardpack_py_test(
+    name = "fusion_compiler_test",
+    src = "test_fusion_compiler.py",
+)

@@ -1,0 +1,9 @@
+load("//bzl:boardpack.bzl", "boardpack_game")
+
+boardpack_game(
+    name = "othello",
+    checkpoint = "model.mars",
+    max_batch = 256,
+    model_name = "MarsV4",
+    output_html = "marsv4_othello.html",
+)

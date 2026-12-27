@@ -1,0 +1,9 @@
+load("//bzl:boardpack.bzl", "boardpack_game")
+
+boardpack_game(
+    name = "chess",
+    checkpoint = "model.ctrl1",
+    max_batch = 256,
+    model_name = "Poincaré H3",
+    output_html = "chess_poincare130k.html",
+)

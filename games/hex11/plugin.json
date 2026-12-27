@@ -1,0 +1,33 @@
+{
+  "name": "hex11",
+  "display_name": "Hex 11×11",
+  "rows": 11,
+  "cols": 11,
+  "c_in": 3,
+  "wasm_source": "game.c",
+  "board_js": "board.js",
+  "wasm_defines": [
+    "HEX_N=11"
+  ],
+  "default_model_name": "Poincaré H3",
+  "headline": "2,049 EqClk (+VC) · 3W-13L vs 258 MB KataHex b28",
+  "gallery_icon_class": "hex-i",
+  "mcts_max_legal": 123,
+  "unsigned_moves": false,
+  "p1_label": "Red",
+  "p2_label": "Blue",
+  "p1_color": "red",
+  "p2_color": "blue",
+  "p1_role": "Red · North ↔ South",
+  "p2_role": "Blue · West ↔ East",
+  "eval_bar_class": "hex-bar",
+  "brand_mark_class": "hex-mark",
+  "brand_glyph": "⬡",
+  "solver_label": "Tactical Check",
+  "margin_stat_label": "Win Split",
+  "how_to_play": "tutorial.json",
+  "gpu_batch": 96,
+  "default_speed": 51000,
+  "c_puct": 1.5,
+  "fpu_red": 0.25
+}

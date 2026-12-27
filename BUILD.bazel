@@ -1,0 +1,11 @@
+alias(
+    name = "suite",
+    actual = "//games:suite",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "publish",
+    actual = "//games:publish",
+    visibility = ["//visibility:public"],
+)

@@ -1,0 +1,251 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="BoardPack Emblem">
+  <defs>
+    <radialGradient id="wellBg" cx="48%" cy="44%" r="58%">
+      <stop offset="0%" stop-color="#4b321d"/>
+      <stop offset="58%" stop-color="#2b1b0f"/>
+      <stop offset="100%" stop-color="#170d07"/>
+    </radialGradient>
+
+    <!-- Directional brushed-brass facet gradients -->
+    <linearGradient id="brassTopL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fff4ce"/>
+      <stop offset="55%" stop-color="#e8c474"/>
+      <stop offset="100%" stop-color="#c69a47"/>
+    </linearGradient>
+    <linearGradient id="brassTopR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f6e0a4"/>
+      <stop offset="60%" stop-color="#d5ab5a"/>
+      <stop offset="100%" stop-color="#a87e34"/>
+    </linearGradient>
+    <linearGradient id="brassLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f3dca0"/>
+      <stop offset="55%" stop-color="#cfa352"/>
+      <stop offset="100%" stop-color="#9e742d"/>
+    </linearGradient>
+    <linearGradient id="brassRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#d5ab59"/>
+      <stop offset="55%" stop-color="#ad8136"/>
+      <stop offset="100%" stop-color="#7d591f"/>
+    </linearGradient>
+    <linearGradient id="brassBotL" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#cfa352"/>
+      <stop offset="60%" stop-color="#a1772f"/>
+      <stop offset="100%" stop-color="#75531c"/>
+    </linearGradient>
+    <linearGradient id="brassBotR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#b88c3d"/>
+      <stop offset="60%" stop-color="#8c6524"/>
+      <stop offset="100%" stop-color="#614314"/>
+    </linearGradient>
+
+    <linearGradient id="brassBezel" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#fae9b8"/>
+      <stop offset="48%" stop-color="#d4aa58"/>
+      <stop offset="100%" stop-color="#8b6423"/>
+    </linearGradient>
+
+    <linearGradient id="emerald" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#196b40"/>
+      <stop offset="52%" stop-color="#0e4a2b"/>
+      <stop offset="100%" stop-color="#072c19"/>
+    </linearGradient>
+
+    <!-- Unified userSpaceOnUse metallic gold gradient for the entire Knight (zero neck seam!) -->
+    <linearGradient id="knightGold" gradientUnits="userSpaceOnUse" x1="94" y1="74" x2="160" y2="178">
+      <stop offset="0%" stop-color="#fff4cc"/>
+      <stop offset="32%" stop-color="#ebd089"/>
+      <stop offset="68%" stop-color="#cfa352"/>
+      <stop offset="100%" stop-color="#9e742b"/>
+    </linearGradient>
+
+    <radialGradient id="stoneB" cx="34%" cy="28%" r="68%">
+      <stop offset="0%" stop-color="#68707d"/>
+      <stop offset="30%" stop-color="#1d2229"/>
+      <stop offset="76%" stop-color="#090b0e"/>
+      <stop offset="100%" stop-color="#020304"/>
+    </radialGradient>
+    <radialGradient id="stoneW" cx="34%" cy="26%" r="72%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="50%" stop-color="#f5eddc"/>
+      <stop offset="84%" stop-color="#d4c2a1"/>
+      <stop offset="100%" stop-color="#ae966f"/>
+    </radialGradient>
+
+    <!-- Full-canvas userSpaceOnUse shadow filters so shadows NEVER clip into straight bands -->
+    <filter id="medallionShadow" filterUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+      <feDropShadow dx="0" dy="4" stdDeviation="4.5" flood-color="#000000" flood-opacity="0.48"/>
+    </filter>
+    <filter id="pieceShadow" filterUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+      <feDropShadow dx="0" dy="2.5" stdDeviation="2.6" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+
+    <clipPath id="wellClip">
+      <polygon points="128.00,55.00 191.22,91.50 191.22,164.50 128.00,201.00 64.78,164.50 64.78,91.50"/>
+    </clipPath>
+  </defs>
+
+  <!-- 1. Outer Carved Walnut Beveled Medallion Frame -->
+  <g filter="url(#medallionShadow)">
+    <polygon points="128.00,9.00 231.06,68.50 231.06,187.50 128.00,247.00 24.94,187.50 24.94,68.50" fill="#3d2413"/>
+    <polygon points="128.00,9.00 231.06,68.50 220.66,74.50 128.00,21.00" fill="#6d482b"/>
+    <polygon points="231.06,68.50 231.06,187.50 220.66,181.50 220.66,74.50" fill="#492d19"/>
+    <polygon points="231.06,187.50 128.00,247.00 128.00,235.00 220.66,181.50" fill="#2c190d"/>
+    <polygon points="128.00,247.00 24.94,187.50 35.34,181.50 128.00,235.00" fill="#3a2212"/>
+    <polygon points="24.94,187.50 24.94,68.50 35.34,74.50 35.34,181.50" fill="#603e24"/>
+    <polygon points="24.94,68.50 128.00,9.00 128.00,21.00 35.34,74.50" fill="#825737"/>
+    <polygon points="128.00,9.00 231.06,68.50 231.06,187.50 128.00,247.00 24.94,187.50 24.94,68.50" fill="none" stroke="#1b0e07" stroke-width="2.2" stroke-linejoin="round"/>
+  </g>
+
+  <!-- 2. Outer Brushed Brass Mitered Frame (6 Facets + Razor-Sharp Seam Miters) -->
+  <g>
+    <polygon points="128.00,21.00 220.66,74.50 200.31,86.25 128.00,44.50" fill="url(#brassTopR)"/>
+    <polygon points="220.66,74.50 220.66,181.50 200.31,169.75 200.31,86.25" fill="url(#brassRight)"/>
+    <polygon points="220.66,181.50 128.00,235.00 128.00,211.50 200.31,169.75" fill="url(#brassBotR)"/>
+    <polygon points="128.00,235.00 35.34,181.50 55.69,169.75 128.00,211.50" fill="url(#brassBotL)"/>
+    <polygon points="35.34,181.50 35.34,74.50 55.69,86.25 55.69,169.75" fill="url(#brassLeft)"/>
+    <polygon points="35.34,74.50 128.00,21.00 128.00,44.50 55.69,86.25" fill="url(#brassTopL)"/>
+    <polygon points="128.00,21.00 220.66,74.50 220.66,181.50 128.00,235.00 35.34,181.50 35.34,74.50" fill="none" stroke="#553912" stroke-width="1.3" stroke-linejoin="miter"/>
+    <polygon points="128.00,21.00 220.66,74.50 220.66,181.50 128.00,235.00 35.34,181.50 35.34,74.50" fill="none" stroke="#fff3cd" stroke-width="0.7" stroke-opacity="0.45" stroke-linejoin="miter"/>
+    <g stroke="#5e4015" stroke-width="0.95" stroke-opacity="0.68">
+    <line x1="128.00" y1="21.00" x2="128.00" y2="44.50"/>
+    <line x1="220.66" y1="74.50" x2="200.31" y2="86.25"/>
+    <line x1="220.66" y1="181.50" x2="200.31" y2="169.75"/>
+    <line x1="128.00" y1="235.00" x2="128.00" y2="211.50"/>
+    <line x1="35.34" y1="181.50" x2="55.69" y2="169.75"/>
+    <line x1="35.34" y1="74.50" x2="55.69" y2="86.25"/>
+    </g>
+    <polygon points="128.00,44.50 200.31,86.25 200.31,169.75 128.00,211.50 55.69,169.75 55.69,86.25" fill="none" stroke="#472f0e" stroke-width="1.3" stroke-linejoin="miter"/>
+  </g>
+
+  <!-- 3. Six Recessed Emerald Felt Inlay Panels (Exact Parallel-Miter Trapezoids) -->
+  <g>
+    <polygon points="132.80,29.77 210.67,74.73 200.28,80.73 132.80,41.77" fill="#3d280d" stroke="#f5dfa2" stroke-width="0.65" stroke-opacity="0.55" stroke-linejoin="miter"/>
+    <polygon points="134.20,32.08 207.97,74.67 200.18,79.17 134.20,41.08" fill="url(#emerald)" stroke="#072515" stroke-width="1.1" stroke-linejoin="miter"/>
+    <polygon points="215.47,83.04 215.47,172.96 205.08,166.96 205.08,89.04" fill="#3d280d" stroke="#f5dfa2" stroke-width="0.65" stroke-opacity="0.55" stroke-linejoin="miter"/>
+    <polygon points="214.17,85.41 214.17,170.59 206.38,166.09 206.38,89.91" fill="url(#emerald)" stroke="#072515" stroke-width="1.1" stroke-linejoin="miter"/>
+    <polygon points="210.67,181.27 132.80,226.23 132.80,214.23 200.28,175.27" fill="#3d280d" stroke="#f5dfa2" stroke-width="0.65" stroke-opacity="0.55" stroke-linejoin="miter"/>
+    <polygon points="207.97,181.33 134.20,223.92 134.20,214.92 200.18,176.83" fill="url(#emerald)" stroke="#072515" stroke-width="1.1" stroke-linejoin="miter"/>
+    <polygon points="123.20,226.23 45.33,181.27 55.72,175.27 123.20,214.23" fill="#3d280d" stroke="#f5dfa2" stroke-width="0.65" stroke-opacity="0.55" stroke-linejoin="miter"/>
+    <polygon points="121.80,223.92 48.03,181.33 55.82,176.83 121.80,214.92" fill="url(#emerald)" stroke="#072515" stroke-width="1.1" stroke-linejoin="miter"/>
+    <polygon points="40.53,172.96 40.53,83.04 50.92,89.04 50.92,166.96" fill="#3d280d" stroke="#f5dfa2" stroke-width="0.65" stroke-opacity="0.55" stroke-linejoin="miter"/>
+    <polygon points="41.83,170.59 41.83,85.41 49.62,89.91 49.62,166.09" fill="url(#emerald)" stroke="#072515" stroke-width="1.1" stroke-linejoin="miter"/>
+    <polygon points="45.33,74.73 123.20,29.77 123.20,41.77 55.72,80.73" fill="#3d280d" stroke="#f5dfa2" stroke-width="0.65" stroke-opacity="0.55" stroke-linejoin="miter"/>
+    <polygon points="48.03,74.67 121.80,32.08 121.80,41.08 55.82,79.17" fill="url(#emerald)" stroke="#072515" stroke-width="1.1" stroke-linejoin="miter"/>
+  </g>
+
+  <!-- 4. Dark Walnut Reveal Channel + Inner Brass Bezel + Recessed Field -->
+  <polygon points="128.00,44.50 200.31,86.25 200.31,169.75 128.00,211.50 55.69,169.75 55.69,86.25" fill="#29170b" stroke="#180d06" stroke-width="1.0" stroke-linejoin="miter"/>
+  <polygon points="128.00,50.50 195.12,89.25 195.12,166.75 128.00,205.50 60.88,166.75 60.88,89.25" fill="url(#brassBezel)" stroke="#4c320f" stroke-width="1.1" stroke-linejoin="miter"/>
+  <polygon points="128.00,55.00 191.22,91.50 191.22,164.50 128.00,201.00 64.78,164.50 64.78,91.50" fill="url(#wellBg)"/>
+
+  <!-- 5. Orthogonal Poincare-Disk Hyperbolic Geodesic Filigree (6-Fold Exact Symmetry) -->
+  <g clip-path="url(#wellClip)" fill="none">
+    <!-- Subtle bronze radial axes -->
+    <g stroke="#a88342" stroke-opacity="0.30" stroke-width="1.0">
+      <line x1="128.00" y1="55.00" x2="128.00" y2="201.00"/>
+      <line x1="191.22" y1="91.50" x2="64.78" y2="164.50"/>
+      <line x1="191.22" y1="164.50" x2="64.78" y2="91.50"/>
+      <line x1="159.61" y1="73.25" x2="96.39" y2="182.75"/>
+      <line x1="191.22" y1="128.00" x2="64.78" y2="128.00"/>
+      <line x1="159.61" y1="182.75" x2="96.39" y2="73.25"/>
+    </g>
+    <!-- Emerald-mint primary orthogonal geodesics -->
+    <g stroke="#55b985" stroke-opacity="0.68" stroke-width="1.55">
+      <circle cx="128.00" cy="24.50" r="73.37"/>
+      <circle cx="217.63" cy="76.25" r="73.37"/>
+      <circle cx="217.63" cy="179.75" r="73.37"/>
+      <circle cx="128.00" cy="231.50" r="73.37"/>
+      <circle cx="38.37" cy="179.75" r="73.37"/>
+      <circle cx="38.37" cy="76.25" r="73.37"/>
+      <circle cx="187.00" cy="25.81" r="92.71"/>
+      <circle cx="246.00" cy="128.00" r="92.71"/>
+      <circle cx="187.00" cy="230.19" r="92.71"/>
+      <circle cx="69.00" cy="230.19" r="92.71"/>
+      <circle cx="10.00" cy="128.00" r="92.71"/>
+      <circle cx="69.00" cy="25.81" r="92.71"/>
+    </g>
+    <!-- Champagne-gold secondary orthogonal geodesics -->
+    <g stroke="#e0bc70" stroke-opacity="0.72" stroke-width="1.35">
+      <circle cx="128.00" cy="39.50" r="50.03"/>
+      <circle cx="204.64" cy="83.75" r="50.03"/>
+      <circle cx="204.64" cy="172.25" r="50.03"/>
+      <circle cx="128.00" cy="216.50" r="50.03"/>
+      <circle cx="51.36" cy="172.25" r="50.03"/>
+      <circle cx="51.36" cy="83.75" r="50.03"/>
+      <circle cx="175.75" cy="45.29" r="61.57"/>
+      <circle cx="223.50" cy="128.00" r="61.57"/>
+      <circle cx="175.75" cy="210.71" r="61.57"/>
+      <circle cx="80.25" cy="210.71" r="61.57"/>
+      <circle cx="32.50" cy="128.00" r="61.57"/>
+      <circle cx="80.25" cy="45.29" r="61.57"/>
+    </g>
+    <!-- Inner golden geodesic ring -->
+    <circle cx="128" cy="128" r="56.5" stroke="#d9b162" stroke-opacity="0.34" stroke-width="1.1"/>
+  </g>
+
+  <!-- Crisp Inner Brass Frame Rim Overlay -->
+  <polygon points="128.00,55.00 191.22,91.50 191.22,164.50 128.00,201.00 64.78,164.50 64.78,91.50" fill="none" stroke="url(#brassBezel)" stroke-width="2.4" stroke-linejoin="miter"/>
+  <polygon points="128.00,55.00 191.22,91.50 191.22,164.50 128.00,201.00 64.78,164.50 64.78,91.50" fill="none" stroke="#fff0c2" stroke-width="0.7" stroke-opacity="0.55" stroke-linejoin="miter"/>
+
+  <!-- 6. Unified Sculptural Staunton Chess Knight + 3-Tier Pedestal -->
+  <g filter="url(#pieceShadow)">
+    <!-- Single unified seamless Knight silhouette (head, muzzle, chin, jaw, chest, arched neck & flowing mane) -->
+    <path d="
+      M 111.5 147.0
+      C 111.5 139.0, 117.5 133.5, 123.5 127.0
+      C 127.5 122.5, 128.5 117.5, 127.0 113.5
+      C 124.2 115.6, 120.5 117.6, 116.5 118.2
+      C 113.2 118.7, 110.2 121.4, 107.8 122.0
+      C 105.0 122.6, 102.6 121.0, 102.0 118.6
+      C 100.8 117.2, 100.6 114.6, 102.6 112.2
+      C 106.2 107.8, 111.2 101.8, 114.8 96.4
+      C 116.2 94.3, 117.6 92.2, 118.5 89.8
+      L 118.8 81.8
+      C 118.9 80.5, 120.3 80.2, 121.3 81.1
+      L 125.6 85.4
+      C 128.2 85.2, 130.8 85.5, 133.2 86.2
+      C 143.2 89.2, 150.2 99.0, 151.0 113.5
+      C 151.6 123.5, 148.6 135.2, 150.2 142.8
+      L 145.6 146.4
+      L 143.0 144.8
+      C 142.6 145.8, 142.4 146.4, 142.4 147.0
+      Z"
+      fill="url(#knightGold)" stroke="#3b250b" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+
+    <!-- Sculpted inner mane ridge groove (gives authentic carved Staunton crest depth) -->
+    <path d="M 129.0 89.5 C 139.2 92.5, 145.2 102.2, 145.4 115.5 C 145.5 124.2, 143.6 133.0, 143.8 140.5"
+      fill="none" stroke="#5a3b12" stroke-width="1.9" stroke-linecap="round" opacity="0.82"/>
+    <path d="M 127.6 90.8 C 137.4 93.8, 143.1 103.0, 143.3 115.5 C 143.4 123.8, 141.7 132.2, 141.9 139.6"
+      fill="none" stroke="#fff4d2" stroke-width="1.0" stroke-linecap="round" opacity="0.65"/>
+
+    <!-- Subtle jaw & eye carving -->
+    <circle cx="117.5" cy="99.8" r="1.65" fill="#3b250b"/>
+    <path d="M 105.0 116.5 C 106.0 115.6, 107.2 115.8, 107.5 117.0" fill="none" stroke="#5a3b12" stroke-width="1.15" stroke-linecap="round"/>
+
+    <!-- 3-Tier Sculpted Staunton Pedestal Base -->
+    <!-- Tier 1: Collar Moulding -->
+    <rect x="109.0" y="146.8" width="38.0" height="5.4" rx="2.7" fill="url(#knightGold)" stroke="#3b250b" stroke-width="1.6"/>
+    <!-- Tier 2: Flared Architectural Plinth -->
+    <path d="M 111.5 152.2 L 144.5 152.2 C 146.2 156.8, 149.8 159.4, 151.8 161.8 L 104.2 161.8 C 106.2 159.4, 109.8 156.8, 111.5 152.2 Z"
+      fill="url(#knightGold)" stroke="#3b250b" stroke-width="1.6" stroke-linejoin="round"/>
+    <!-- Tier 3: Wide Grounding Base -->
+    <rect x="102.0" y="161.6" width="52.0" height="6.8" rx="2.6" fill="url(#knightGold)" stroke="#3b250b" stroke-width="1.6"/>
+    <!-- Subtle top-edge metallic specular highlights on base tiers -->
+    <line x1="112.5" y1="148.4" x2="143.5" y2="148.4" stroke="#fff6d6" stroke-width="0.85" stroke-linecap="round" opacity="0.65"/>
+    <line x1="105.5" y1="163.3" x2="150.5" y2="163.3" stroke="#fff6d6" stroke-width="0.9" stroke-linecap="round" opacity="0.62"/>
+  </g>
+
+  <!-- 7. Symmetrical Obsidian-Black & Clamshell-Ivory Game Stones in Brass Bezels -->
+  <!-- Lower-Left Obsidian Stone (86, 150) -->
+  <g filter="url(#pieceShadow)">
+    <circle cx="86" cy="150" r="13.8" fill="url(#brassBezel)" stroke="#3f290c" stroke-width="1.35"/>
+    <circle cx="86" cy="150" r="11.2" fill="url(#stoneB)"/>
+    <ellipse cx="82.2" cy="145.6" rx="3.4" ry="2.0" transform="rotate(-34 82.2 145.6)" fill="#ffffff" opacity="0.38"/>
+  </g>
+  <!-- Upper-Right Clamshell-Ivory Stone (170, 106) -->
+  <g filter="url(#pieceShadow)">
+    <circle cx="170" cy="106" r="13.8" fill="url(#brassBezel)" stroke="#3f290c" stroke-width="1.35"/>
+    <circle cx="170" cy="106" r="11.2" fill="url(#stoneW)"/>
+    <ellipse cx="166.2" cy="101.6" rx="3.4" ry="2.0" transform="rotate(-34 166.2 101.6)" fill="#ffffff" opacity="0.86"/>
+  </g>
+</svg>

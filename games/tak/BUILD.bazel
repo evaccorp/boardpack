@@ -1,0 +1,10 @@
+load("//bzl:boardpack.bzl", "boardpack_game")
+
+boardpack_game(
+    name = "tak",
+    checkpoint = "model.ctrl1",
+    extra_css = "board.css",
+    max_batch = 256,
+    model_name = "Poincaré H3",
+    output_html = "tak_poincare20k.html",
+)

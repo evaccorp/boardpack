@@ -1,0 +1,22 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "shell.html",
+    "shell.css",
+    "shell_app.js",
+    "webgl_ctrl1_fallback.js",
+    "logo.svg",
+    "logo_badge.jpg",
+])
+
+filegroup(
+    name = "shell_files",
+    srcs = [
+        "shell.html",
+        "shell.css",
+        "shell_app.js",
+        "webgl_ctrl1_fallback.js",
+        "logo.svg",
+        "logo_badge.jpg",
+    ],
+)
