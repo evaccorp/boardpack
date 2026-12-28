@@ -150,13 +150,21 @@
 .san-tile-hit.clickable {
   cursor: pointer;
 }
-.san-tile-hit.clickable:hover .san-hover-hi {
+.san-well:not(.dragging) .san-tile-hit.clickable:hover .san-hover-hi {
   opacity: 0.36;
 }
 .san-hover-hi {
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.12s ease;
+}
+.san-hit-roof {
+  fill: #fff5d0;
+  fill-opacity: 0;
+  transition: fill-opacity 0.12s ease;
+}
+.san-well:not(.dragging) .san-hit-roof:hover {
+  fill-opacity: 0.34;
 }
 
 /* Inspector & Dome Counter Footer */

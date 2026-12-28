@@ -11,7 +11,6 @@
 window.BoardAdapter = (() => {
   const N = 5, CELLS = 25, NO_BUILD = 31;
   const FILES = ['a', 'b', 'c', 'd', 'e'];
-  const COMPASS8 = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
 
   // Continuous Isometric 3D Projection Constants (viewBox 600 x 500)
   // At camAngle = Math.PI / 4 (45 deg): half-width = 48.1px, half-height = 25.0px!
@@ -56,10 +55,13 @@ window.BoardAdapter = (() => {
   let selFr = -1;
   let selTo = -1;
 
-  // Pointer drag state
+  // Pointer drag & click state (tracks activePointerId so multi-touch and RAF redraws never misfire)
   let dragActive = false;
   let dragMoved = false;
-  let suppressClick = false;
+  let activePointerId = null;
+  let downSq = -1;
+  let lastPointerWasDrag = false;
+  let handledByPointer = false;
   let dragStartX = 0, dragStartY = 0;
   let dragLastX = 0, dragLastY = 0;
   let dragLastT = 0;
@@ -73,11 +75,11 @@ window.BoardAdapter = (() => {
   }
 
   function compassLabel(angle) {
-    // At angle = PI/4 -> NW (index 7); rotating +90 deg -> SW, SE, NE...
-    // Map cleanly so +PI/4 = NW, +3PI/4 = NE, +5PI/4 = SE, +7PI/4 = SW!
+    // World projection: ry = u*sinT + v*cosT (top of screen is (-sinT, -cosT)).
+    // At angle = PI/4 -> NW; +PI/2 -> W; +3PI/4 -> SW; +PI -> S; +5PI/4 -> SE; +3PI/2 -> E; +7PI/4 -> NE; 0 -> N.
     const deg = ((angle - Math.PI / 4) * 180 / Math.PI + 3600) % 360;
     const idx = Math.round(deg / 45) & 7;
-    const map = ['NW', 'N', 'NE', 'E', 'SE', 'S', 'SW', 'W'];
+    const map = ['NW', 'W', 'SW', 'S', 'SE', 'E', 'NE', 'N'];
     return map[idx];
   }
 
@@ -87,6 +89,14 @@ window.BoardAdapter = (() => {
     const rx = u * cosT - v * sinT;
     const ry = u * sinT + v * cosT;
     return [OX + rx * SCALE, OY + ry * SCALE * TILT - zPx, ry];
+  }
+
+  function sqViewportPt(sq, zPx) {
+    if (!svgEl || sq < 0 || sq >= CELLS) return null;
+    const r = svgEl.getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    const p = proj3((sq % N) - 2.0, Math.floor(sq / N) - 2.0, zPx, Math.cos(camAngle), Math.sin(camAngle));
+    return [r.left + (p[0] / 600) * r.width, r.top + (p[1] / 500) * r.height];
   }
 
   function polyStr(pts) {
@@ -264,12 +274,18 @@ window.BoardAdapter = (() => {
     );
   }
 
-  // Check if a 2D screen point (px, py) at depth `myDepth` is covered by any strictly closer foreground box
+  // Check if a 2D screen point (px, py) at depth `myDepth` is covered by any strictly closer foreground tier or dome
   function isPointObscured(px, py, myDepth, occluders) {
     for (let i = 0; i < occluders.length; i++) {
       const o = occluders[i];
       if (o.depth <= myDepth + 0.08) continue;
-      if (px >= o.minX + 3 && px <= o.maxX - 3 && py >= o.minY + 3 && py <= o.maxY - 2) {
+      if (o.kind === 'dome') {
+        const rx = o.rx - 2;
+        const ry = (py <= o.cy) ? (o.ryTop - 2) : (o.ryBot - 2);
+        const dx = (px - o.cx) / rx;
+        const dy = (py - o.cy) / ry;
+        if (dx * dx + dy * dy <= 1.0) return true;
+      } else if (px >= o.minX + 3 && px <= o.maxX - 3 && py >= o.minY + 3 && py <= o.maxY - 2) {
         return true;
       }
     }
@@ -293,7 +309,7 @@ window.BoardAdapter = (() => {
   }
 
   function onTileClick(sq) {
-    if (suppressClick) { suppressClick = false; return; }
+    if (!Number.isInteger(sq) || sq < 0 || sq >= CELLS) return;
     if (!cbs.isHumanTurn() || !cachedState || cachedState.terminal) return;
     const st = cachedState;
 
@@ -444,11 +460,18 @@ window.BoardAdapter = (() => {
     });
 
     // Natural Drag-Around-The-Field 360° Turntable Orbit (Mouse + Touch + Inertia!)
-    // Defer setPointerCapture until drag threshold (>= 6px) so crisp tile clicks NEVER get retargeted!
+    // Defer setPointerCapture until drag threshold (>= 6px) and resolve tile taps on pointerup
+    // so 60fps moveAnim SVG rebuilds never drop valid clicks and slow clicks after drags never misfire!
     wellEl.addEventListener('pointerdown', (e) => {
+      if (activePointerId !== null) return;
       if (e.button !== undefined && e.button !== 0) return;
+      activePointerId = e.pointerId;
       dragActive = true;
       dragMoved = false;
+      lastPointerWasDrag = false;
+      handledByPointer = false;
+      const hit = e.target && e.target.closest ? e.target.closest('[data-sq]') : null;
+      downSq = (hit && svgEl.contains(hit)) ? Number(hit.dataset.sq) : -1;
       animTarget = null;
       camVel = 0;
       dragStartX = dragLastX = e.clientX;
@@ -458,6 +481,7 @@ window.BoardAdapter = (() => {
 
     wellEl.addEventListener('pointermove', (e) => {
       if (dragActive) {
+        if (e.pointerId !== activePointerId) return;
         const dx = e.clientX - dragLastX;
         const dy = e.clientY - dragLastY;
         const totalDist = Math.hypot(e.clientX - dragStartX, e.clientY - dragStartY);
@@ -509,20 +533,34 @@ window.BoardAdapter = (() => {
     });
 
     const endDrag = (e) => {
-      if (!dragActive) return;
+      if (!dragActive || (activePointerId !== null && e.pointerId !== activePointerId)) return;
+      const wasMoved = dragMoved;
+      const startedSq = downSq;
       dragActive = false;
+      activePointerId = null;
+      downSq = -1;
       wellEl.classList.remove('dragging');
       try { if (wellEl.hasPointerCapture(e.pointerId)) wellEl.releasePointerCapture(e.pointerId); } catch (_) {}
-      if (dragMoved) {
-        suppressClick = true;
-        setTimeout(() => { suppressClick = false; }, 40);
+      if (wasMoved) {
+        lastPointerWasDrag = true;
+        handledByPointer = false;
         if (Math.abs(camVel) > 0.003) ensureAnimLoop();
         else camVel = 0;
+      } else if (e.type === 'pointerup') {
+        lastPointerWasDrag = false;
+        const topEl = document.elementFromPoint(e.clientX, e.clientY);
+        const upHit = topEl && topEl.closest ? topEl.closest('[data-sq]') : null;
+        const upSq = (upHit && svgEl.contains(upHit)) ? Number(upHit.dataset.sq) : -1;
+        if (upSq >= 0 && (startedSq < 0 || upSq === startedSq)) {
+          handledByPointer = true;
+          onTileClick(upSq);
+        }
       }
     };
     wellEl.addEventListener('pointerup', endDrag);
     wellEl.addEventListener('pointercancel', endDrag);
     window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
     wellEl.addEventListener('mouseleave', () => {
       if (!dragActive && hoverSq !== -1) { hoverSq = -1; if (cachedState) renderFooter(cachedState); }
     });
@@ -536,8 +574,11 @@ window.BoardAdapter = (() => {
       else if (e.key === 'Escape' && selFr >= 0) { clearSelection(); if (cachedState) render(cachedState, lastUi); }
     });
 
+    // Fallback for programmatic/accessibility synthetic click events (suppressed after real pointer drags/taps)
     svgEl.addEventListener('click', (e) => {
-      const hit = e.target.closest('[data-sq]');
+      if (handledByPointer) { handledByPointer = false; return; }
+      if (lastPointerWasDrag) { lastPointerWasDrag = false; return; }
+      const hit = e.target && e.target.closest ? e.target.closest('[data-sq]') : null;
       if (hit) onTileClick(Number(hit.dataset.sq));
     });
 
@@ -549,6 +590,7 @@ window.BoardAdapter = (() => {
     clearSelection();
     moveAnim = null;
     hoverSq = -1;
+    getState();
   }
 
   function getState() {
@@ -585,16 +627,30 @@ window.BoardAdapter = (() => {
   }
 
   function playMove(mv) {
-    const prevSt = cachedState;
+    if (typeof mv !== 'number' || !Number.isInteger(mv) || mv < 0 || mv > 0xFFFF) return { ok: false };
+    const prevSt = cachedState || getState();
     const u = mv >>> 0;
     const ok = W.wasm_game_play(u);
     if (!ok) return { ok: false };
     clearSelection();
     const post = getState();
     if (!mvIsStep(u)) {
-      moveAnim = { kind: 'setup', sq: u & 31, t0: performance.now(), dur: 260 };
+      const sq = u & 31;
+      moveAnim = { kind: 'setup', sq, t0: performance.now(), dur: 260 };
       ensureAnimLoop();
-      return { ok: true, notation: formatMove(u), soundType: 'place' };
+      if (cbs && cbs.fx) {
+        const pt = sqViewportPt(sq, 8);
+        if (pt) {
+          const isP1 = (prevSt ? prevSt.turn : 1) === 1;
+          cbs.fx.burst(pt[0], pt[1], {
+            delay: 145, count: 12,
+            colors: isP1 ? ['#82d2ff', '#ffffff', '#fae09c'] : ['#ff9e78', '#fae09c', '#fff4dc'],
+            speed: 1.65, size: 2.8, life: 480, shape: 'mixed',
+            ring: { color: isP1 ? '#82d2ff' : '#ffa880', radius: 28, width: 1.8 },
+          });
+        }
+      }
+      return { ok: true, notation: formatMove(u), soundType: 'place', fxHandled: true };
     }
     const fr = mvFr(u), to = mvTo(u), bld = mvBld(u);
     const newLv = (bld !== NO_BUILD) ? post.levels[bld] : 0;
@@ -606,18 +662,63 @@ window.BoardAdapter = (() => {
       t0: performance.now(), moveDur: 225, buildDelay: 145, buildDur: 230,
     };
     ensureAnimLoop();
+    if (cbs && cbs.fx) {
+      const isP1 = player === 1;
+      const toPt = sqViewportPt(to, toZ + 8);
+      if (toPt) {
+        if (bld === NO_BUILD) {
+          cbs.fx.burst(toPt[0], toPt[1] - 10, {
+            delay: 210, count: 24, colors: ['#fae09c', '#fff6d8', '#82d2ff', '#f2b84b'],
+            speed: 2.5, size: 3.6, life: 780, shape: 'diamond',
+            ring: { color: '#fae09c', radius: 46, width: 2.4 },
+          });
+        } else {
+          cbs.fx.burst(toPt[0], toPt[1], {
+            delay: 195, count: 8,
+            colors: isP1 ? ['#a2deff', '#fff8e8'] : ['#ffb08e', '#fff8e8'],
+            speed: 1.25, size: 2.3, life: 360, shape: 'dust',
+          });
+        }
+      }
+      if (bld !== NO_BUILD) {
+        const bPt = sqViewportPt(bld, newLv === 4 ? (3 * FH + 16) : (newLv * FH));
+        if (bPt) {
+          if (newLv === 4) {
+            cbs.fx.burst(bPt[0], bPt[1], {
+              delay: 255, count: 22, colors: ['#7ed0ff', '#3a8cff', '#fae09c', '#ffffff'],
+              speed: 2.25, size: 3.3, life: 680, shape: 'diamond',
+              ring: { color: '#7ed0ff', radius: 40, width: 2.2 },
+            });
+          } else {
+            cbs.fx.burst(bPt[0], bPt[1], {
+              delay: 245, count: 11, colors: ['#fffaf0', '#efe4d0', '#fae09c'],
+              speed: 1.5, gravity: 0.06, size: 2.6, life: 460, shape: 'dust',
+            });
+          }
+        }
+      }
+    }
     return {
       ok: true,
       notation: formatMove(u),
       soundType: 'step',
       soundMeta: { buildLv: newLv, isDome: newLv === 4, isWin: bld === NO_BUILD },
+      fxHandled: true,
     };
   }
 
   function replayHistory(mvs) {
     reset();
-    for (const m of mvs) W.wasm_game_play(m >>> 0);
+    let applied = 0, ok = true;
+    for (const m of mvs) {
+      if (typeof m !== 'number' || !Number.isInteger(m) || m < 0 || m > 0xFFFF || !W.wasm_game_play(m >>> 0)) {
+        ok = false; break;
+      }
+      applied++;
+    }
     moveAnim = null;
+    getState();
+    return { ok, applied };
   }
 
   function renderFooter(st) {
@@ -818,7 +919,6 @@ window.BoardAdapter = (() => {
       // Stack 3D Cycladic marble floors (1..min(lv, 3)), animating newly dropped floor!
       const floors = Math.min(lv, 3);
       const halfSc = [0.46, 0.44, 0.405, 0.37];
-      let occMinX = 1e9, occMaxX = -1e9, occMinY = 1e9, occMaxY = -1e9;
       const buildEase = 1 - Math.pow(1 - buildBt, 3);
       const blockDrop = (isBuildTile && animNow >= moveAnim.buildDelay && rawLv <= 3 && buildBt < 1)
         ? (1 - buildEase) * 24 : 0;
@@ -826,10 +926,8 @@ window.BoardAdapter = (() => {
         const dz = (f === floors) ? blockDrop : 0;
         const blk = marbleBlock3D(u, v, halfSc[f], (f - 1) * FH + dz, f * FH + dz, f, cosT, sinT);
         tileSvg += blk.svg;
-        if (blk.minX < occMinX) occMinX = blk.minX;
-        if (blk.maxX > occMaxX) occMaxX = blk.maxX;
-        if (blk.minY < occMinY) occMinY = blk.minY;
-        if (blk.maxY > occMaxY) occMaxY = blk.maxY;
+        // Register each individual marble tier so narrow upper tiers never inherit L1's wide X footprint
+        occluders.push({ sq, depth, kind: 'box', minX: blk.minX, maxX: blk.maxX, minY: blk.minY, maxY: blk.maxY });
       }
 
       const roofZ = floors * FH;
@@ -848,20 +946,13 @@ window.BoardAdapter = (() => {
       if (lv === 4) {
         const domeDrop = (isBuildTile && animNow >= moveAnim.buildDelay && buildBt < 1) ? (1 - buildEase) * 26 : 0;
         tileSvg += cobaltDomeSvg(cx, roofY - domeDrop);
-        occMinY = Math.min(occMinY, roofY - 31);
-        occMinX = Math.min(occMinX, cx - 26);
-        occMaxX = Math.max(occMaxX, cx + 26);
+        occluders.push({ sq, depth, kind: 'dome', cx, cy: roofY - domeDrop, rx: 25.5, ryTop: 27.5, ryBot: 13.4 });
       }
       if (isBuildTile && animNow >= moveAnim.buildDelay && buildBt > 0.45 && buildBt < 1) {
         const rt = (buildBt - 0.45) / 0.55;
         const rrx = 16 + rt * 18, rry = 8 + rt * 9;
         const rcol = rawLv === 4 ? '#9ad5ff' : '#fff0be';
         fxLayer.push(`<ellipse cx="${cx.toFixed(1)}" cy="${roofY.toFixed(1)}" rx="${rrx.toFixed(1)}" ry="${rry.toFixed(1)}" fill="none" stroke="${rcol}" stroke-width="2.2" opacity="${((1 - rt) * 0.85).toFixed(2)}" pointer-events="none"/>`);
-      }
-
-      // Register tall towers (level >= 1) as foreground occluders!
-      if (lv >= 1) {
-        occluders.push({ sq, depth, minX: occMinX, maxX: occMaxX, minY: occMinY, maxY: occMaxY });
       }
 
       // Highlight overlays directly on the elevated roof quad
@@ -882,7 +973,7 @@ window.BoardAdapter = (() => {
           tileSvg += `<circle cx="${cx.toFixed(1)}" cy="${roofY.toFixed(1)}" r="5" fill="rgba(255,244,205,0.62)" stroke="#234d2c" stroke-width="1.2" pointer-events="none"/>`;
         }
         if (isMoveDest) {
-          const isWinStep = (lv === 3);
+          const isWinStep = (rawLv === 3);
           const colFill = isWinStep ? 'rgba(248,205,88,0.48)' : 'rgba(66,216,136,0.38)';
           const colStrk = isWinStep ? '#fff1a8' : '#7ef5b4';
           tileSvg += `<polygon points="${roofPolyStr}" fill="${colFill}" stroke="${colStrk}" stroke-width="2.4" pointer-events="none"/>`;
@@ -894,10 +985,10 @@ window.BoardAdapter = (() => {
           targetRoofMeta.push({ sq, cx, roofY, depth, polyStr: roofPolyStr, kind: isWinStep ? 'win' : 'move', lbl: isWinStep ? '★ WIN' : '' });
         }
         if (isBuildDest) {
-          const isDomeBuild = (lv === 3);
+          const isDomeBuild = (rawLv === 3);
           const bFill = isDomeBuild ? 'rgba(72,158,255,0.42)' : 'rgba(245,184,72,0.42)';
           const bStrk = isDomeBuild ? '#9ed4ff' : '#ffe08a';
-          const bTxt = isDomeBuild ? 'DOME' : `+L${lv + 1}`;
+          const bTxt = isDomeBuild ? 'DOME' : `+L${rawLv + 1}`;
           tileSvg += `<polygon points="${roofPolyStr}" fill="${bFill}" stroke="${bStrk}" stroke-width="2.4" pointer-events="none"/>`;
           tileSvg += `<text x="${cx.toFixed(1)}" y="${(roofY + 4).toFixed(1)}" text-anchor="middle" fill="#ffffff" stroke="#2c1a08" stroke-width="2.4" paint-order="stroke" font-family="monospace" font-size="10.2" font-weight="700" pointer-events="none">${bTxt}</text>`;
           targetRoofMeta.push({ sq, cx, roofY, depth, polyStr: roofPolyStr, kind: isDomeBuild ? 'dome' : 'build', lbl: bTxt });
@@ -922,23 +1013,26 @@ window.BoardAdapter = (() => {
         builderMeta.push({ sq, cx, roofY, depth, player: wOwner, isSel });
       }
 
-      // Priority click hit-target for active Move/Build/Setup/OwnBuilder tiles
-      if (clickable && lv < 4) {
+      // Priority click & hover hit-target for active Move/Build/Setup/OwnBuilder/PreviewWorker tiles
+      // Rendered in painter's drawOrder so foreground Builders (including Step-B preview) always win clicks over behind-tiles!
+      if (clickable && rawLv < 4) {
         if (isMoveDest || isBuildDest || isSetupTarget) {
-          hitLayer.push(`<polygon class="san-tile-hit clickable" data-sq="${sq}" points="${roofPolyStr}" fill="transparent"/>`);
-        } else if (isOwnMovable) {
+          hitLayer.push(`<polygon class="san-tile-hit san-hit-roof clickable" data-sq="${sq}" points="${roofPolyStr}"/>`);
+        } else if (isOwnMovable || isPreviewWorker) {
+          hitLayer.push(`<polygon class="san-tile-hit san-hit-roof clickable" data-sq="${sq}" points="${roofPolyStr}"/>`);
           hitLayer.push(`<ellipse class="san-tile-hit clickable" data-sq="${sq}" cx="${cx.toFixed(1)}" cy="${(roofY - 14).toFixed(1)}" rx="15" ry="20" fill="transparent"/>`);
         }
       }
 
-      // Floating Spinor Mind roof probability pill
+      // Floating Spinor Mind roof probability pill (shifted above roof badges so it never covers ★ WIN / DOME / +L#)
       if (ui.showMind && sqMind.has(sq) && lv < 4 && wOwner === 0) {
         const pct = Math.round(sqMind.get(sq) * 100);
         if (pct >= 3) {
+          const pillY = (isMoveDest || isBuildDest) ? (roofY - 18) : roofY;
           mindLayer.push(
             `<g pointer-events="none">` +
-              `<rect x="${(cx - 15).toFixed(1)}" y="${(roofY - 8.5).toFixed(1)}" width="30" height="16" rx="5" fill="rgba(14,11,9,0.88)" stroke="#f2cf88" stroke-width="1.1"/>` +
-              `<text x="${cx.toFixed(1)}" y="${(roofY + 3).toFixed(1)}" text-anchor="middle" fill="#f7dc94" font-family="monospace" font-size="9.8" font-weight="700">${pct}%</text>` +
+              `<rect x="${(cx - 15).toFixed(1)}" y="${(pillY - 8.5).toFixed(1)}" width="30" height="16" rx="5" fill="rgba(14,11,9,0.88)" stroke="#f2cf88" stroke-width="1.1"/>` +
+              `<text x="${cx.toFixed(1)}" y="${(pillY + 3).toFixed(1)}" text-anchor="middle" fill="#f7dc94" font-family="monospace" font-size="9.8" font-weight="700">${pct}%</text>` +
             `</g>`
           );
         }
@@ -989,17 +1083,20 @@ window.BoardAdapter = (() => {
   }
 
   function render(st, ui) {
-    lastUi = ui || lastUi;
+    const u = ui || lastUi;
+    lastUi = u;
     const myWorkers = st.turn === 1 ? [st.workers[0], st.workers[1]] : [st.workers[2], st.workers[3]];
-    if (!ui.humanCanAct || st.terminal || st.ply < 4 || (selFr >= 0 && !myWorkers.includes(selFr))) {
+    if (!u.humanCanAct || st.terminal || st.ply < 4 ||
+        (selFr >= 0 && (!myWorkers.includes(selFr) || legalMoveDests(st, selFr).size === 0)) ||
+        (selTo >= 0 && legalBuildTargets(st, selFr, selTo).size === 0)) {
       clearSelection();
     }
 
-    cancelBtnEl.style.display = (selFr >= 0 && ui.humanCanAct && !st.terminal) ? 'inline-flex' : 'none';
+    cancelBtnEl.style.display = (selFr >= 0 && u.humanCanAct && !st.terminal) ? 'inline-flex' : 'none';
     if (st.terminal) {
       stepPillEl.className = 'san-step-pill';
       stepPillEl.textContent = `🏛 ${st.goTitle}`;
-    } else if (!ui.humanCanAct) {
+    } else if (!u.humanCanAct) {
       stepPillEl.className = 'san-step-pill';
       stepPillEl.textContent = `⏳ ${cfg.modelDisplay} planning tower move…`;
     } else if (st.ply < 4) {
@@ -1020,26 +1117,33 @@ window.BoardAdapter = (() => {
       stepPillEl.textContent = '👣 Step 1: Click one of your Builders to move';
     }
 
-    renderDiorama(st, ui);
+    renderDiorama(st, u);
     renderFooter(st);
   }
 
   function prepareMctsReset(r) { return W.wasm_game_reset_mcts(r ? 1 : 0); }
   function prepareRootEval() { W.wasm_game_prepare_root_eval(); }
 
-  function trySolver(mode, st) {
+  function trySolver(mode, st, evalOneFn) {
     if (mode <= 0 || st.terminal) return { found: false };
-    const mv = W.wasm_game_try_solver(mode);
-    if (mv < 0) return { found: false };
-    const evalP1 = st.turn === 1 ? 0.99 : -0.99;
-    const isL3Win = mvBld(mv >>> 0) === NO_BUILD;
-    const isTrapWin = !isL3Win && !st.threatMask;
+    const raw = W.wasm_game_try_solver(mode);
+    if (raw < 0) return { found: false };
+    const isBlock = (raw & 0x10000) !== 0;
+    const mv = (raw & 0xFFFF) >>> 0;
+    const isL3Win = !isBlock && mvBld(mv) === NO_BUILD;
+    let evalP1 = st.turn === 1 ? 0.99 : -0.99;
+    if (isBlock && evalOneFn) {
+      prepareRootEval();
+      evalOneFn();
+      const qSide = new Float32Array(W.memory.buffer, W.wasm_get_ptr(104), 1)[0];
+      evalP1 = evalFromP1(Math.max(-0.99, Math.min(0.99, qSide)), st);
+    }
     return {
       found: true,
-      move: mv >>> 0,
-      label: isL3Win ? 'Level 3 Victory!' : (isTrapWin ? 'Forced Trap Win!' : 'Forced Dome Defense'),
+      move: mv,
+      label: isL3Win ? 'Level 3 Victory!' : (isBlock ? 'Forced Dome Defense' : 'Forced Trap Win!'),
       evalP1,
-      marginText: isL3Win ? 'Instant L3 Win' : (isTrapWin ? 'Opponent Trapped' : 'Forced Block'),
+      marginText: isL3Win ? 'Instant L3 Win' : (isBlock ? 'Forced Block' : 'Opponent Trapped'),
     };
   }
 
@@ -1073,7 +1177,7 @@ window.BoardAdapter = (() => {
   }
 
   return {
-    init, reset, getState, playMove, replayHistory, render, formatMove,
+    init, reset, getState, playMove, replayHistory, render, formatMove, clearSelection,
     prepareMctsReset, prepareRootEval, trySolver, evalFromP1, formatMargin, runParityTest,
   };
 })();

@@ -254,7 +254,9 @@ static inline uint64_t legal_moves_bb(uint64_t my, uint64_t opp) {
 }
 
 static inline uint64_t flips_bb(uint64_t my, uint64_t opp, int sq) {
+    if ((unsigned)sq >= 64u) return 0ULL;
     const uint64_t p = 1ULL << sq;
+    if ((my | opp) & p) return 0ULL;
     uint64_t flips = 0, mo, f;
     mo = opp & K_NOT_A; f = mo & ((p & K_NOT_H) << 1);
     f |= mo & ((f & K_NOT_H) << 1); f |= mo & ((f & K_NOT_H) << 1);
@@ -2010,15 +2012,17 @@ static MctsNode g_nodes[MAX_NODES];
 static MctsEdge g_edges[MAX_EDGES];
 static EvalCacheEntry g_ecache[CACHE_SIZE];
 
-static int g_root_id = 0;
+static int g_root_id = -1;
 static int g_node_cnt = 0;
 static int g_edge_cnt = 0;
 static int g_total_sims = 0;
 static int g_cache_hits = 0;
 static int g_neural_evals = 0;
 static int g_in_flight = 0;
+static uint32_t g_mcts_gen = 1;
 
 #define MCTS_WAVE_SLOTS 3
+static uint32_t g_slot_gen[MCTS_WAVE_SLOTS];
 static int     g_leaf_node[MCTS_WAVE_SLOTS][MAX_BATCH];
 static int     g_path_len[MCTS_WAVE_SLOTS][MAX_BATCH];
 static int     g_path_node[MCTS_WAVE_SLOTS][MAX_BATCH][MAX_DEPTH];
@@ -2092,35 +2096,48 @@ static void expand_node_from_logits(int nid, const float* lg, float val, float m
     nd->state = 2;
 }
 
+WASM_EXPORT int wasm_mcts_get_max_legal(void) {
+    return 36;
+}
+
 WASM_EXPORT void wasm_mcts_clear_cache(void) {
     for (int i = 0; i < CACHE_SIZE; ++i) { g_ecache[i].my = 0ULL; g_ecache[i].opp = 0ULL; }
+    g_root_id = -1;
+    g_node_cnt = 0;
+    g_edge_cnt = 0;
+    g_in_flight = 0;
+    g_mcts_gen += 1u;
 }
 
 WASM_EXPORT int wasm_mcts_reset_root(uint32_t my_lo, uint32_t my_hi, uint32_t opp_lo, uint32_t opp_hi, int reuse) {
     uint64_t my  = ((uint64_t)my_hi << 32)  | (uint64_t)my_lo;
     uint64_t opp = ((uint64_t)opp_hi << 32) | (uint64_t)opp_lo;
+    int prev_in_flight = g_in_flight;
     g_total_sims = 0;
     g_cache_hits = 0;
     g_neural_evals = 0;
     g_in_flight = 0;
+    g_mcts_gen += 1u;
 
     int reused = 0;
-    if (reuse && g_node_cnt > 0 && g_node_cnt < (MAX_NODES * 7) / 8 && g_edge_cnt < (MAX_EDGES * 7) / 8) {
+    if (reuse && prev_in_flight == 0 && g_node_cnt > 0 && g_node_cnt < (MAX_NODES * 7) / 8 && g_edge_cnt < (MAX_EDGES * 7) / 8) {
         int r = g_root_id;
         if (r >= 0 && r < g_node_cnt) {
-            if (g_nodes[r].my == my && g_nodes[r].opp == opp) {
+            if (g_nodes[r].my == my && g_nodes[r].opp == opp && g_nodes[r].state != 1) {
                 reused = 1;
-            } else {
+            } else if (g_nodes[r].state == 2) {
                 int nm = g_nodes[r].num_moves;
                 for (int k = 0; k < nm && !reused; ++k) {
                     int c1 = g_edges[g_nodes[r].edge_off + k].child;
-                    if (c1 < 0) continue;
-                    if (g_nodes[c1].my == my && g_nodes[c1].opp == opp) { g_root_id = c1; reused = 1; break; }
-                    int nm2 = g_nodes[c1].num_moves;
-                    for (int j = 0; j < nm2 && !reused; ++j) {
-                        int c2 = g_edges[g_nodes[c1].edge_off + j].child;
-                        if (c2 < 0) continue;
-                        if (g_nodes[c2].my == my && g_nodes[c2].opp == opp) { g_root_id = c2; reused = 1; break; }
+                    if (c1 < 0 || c1 >= g_node_cnt) continue;
+                    if (g_nodes[c1].my == my && g_nodes[c1].opp == opp && g_nodes[c1].state != 1) { g_root_id = c1; reused = 1; break; }
+                    if (g_nodes[c1].state == 2) {
+                        int nm2 = g_nodes[c1].num_moves;
+                        for (int j = 0; j < nm2 && !reused; ++j) {
+                            int c2 = g_edges[g_nodes[c1].edge_off + j].child;
+                            if (c2 < 0 || c2 >= g_node_cnt) continue;
+                            if (g_nodes[c2].my == my && g_nodes[c2].opp == opp && g_nodes[c2].state != 1) { g_root_id = c2; reused = 1; break; }
+                        }
                     }
                 }
             }
@@ -2130,7 +2147,7 @@ WASM_EXPORT int wasm_mcts_reset_root(uint32_t my_lo, uint32_t my_hi, uint32_t op
         g_node_cnt = 0; g_edge_cnt = 0;
         g_root_id = init_mcts_node(my, opp);
     }
-    return g_nodes[g_root_id].state == 2 ? 1 : 0; // 1 if root already expanded
+    return (g_root_id >= 0 && g_root_id < g_node_cnt && g_nodes[g_root_id].state == 2) ? 1 : 0; // 1 if root already expanded
 }
 
 WASM_EXPORT int wasm_mcts_select_batch_slot(int slot, int B_target, int max_sims,
@@ -2140,7 +2157,7 @@ WASM_EXPORT int wasm_mcts_select_batch_slot(int slot, int B_target, int max_sims
     if (B_target > MAX_BATCH) B_target = MAX_BATCH;
     if (B_target < 1) B_target = 1;
     int root = g_root_id;
-    if (root < 0) return 0;
+    if (root < 0 || root >= g_node_cnt) return 0;
     if (g_nodes[root].is_term) return 0;
 
     // Root unexpanded? Queue just root!
@@ -2154,6 +2171,7 @@ WASM_EXPORT int wasm_mcts_select_batch_slot(int slot, int B_target, int max_sims
             g_cache_hits += 1;
         } else {
             g_nodes[root].state = 1;
+            g_slot_gen[slot] = g_mcts_gen;
             g_leaf_node[slot][0] = root;
             g_path_len[slot][0] = 0;
             g_batch_my[0] = g_nodes[root].my;
@@ -2263,8 +2281,8 @@ WASM_EXPORT int wasm_mcts_select_batch_slot(int slot, int B_target, int max_sims
         if (aborted) {
             for (int d = depth - 1; d >= 0; --d) {
                 MctsNode* p = &g_nodes[pn[d]];
-                g_edges[p->edge_off + pe[d]].vl -= 1;
-                p->node_n -= 1;
+                if (g_edges[p->edge_off + pe[d]].vl > 0) g_edges[p->edge_off + pe[d]].vl -= 1;
+                if (p->node_n > 0) p->node_n -= 1;
             }
             continue;
         }
@@ -2278,7 +2296,8 @@ WASM_EXPORT int wasm_mcts_select_batch_slot(int slot, int B_target, int max_sims
                 v = -v;
                 MctsNode* p = &g_nodes[pn[d]];
                 MctsEdge* e = &g_edges[p->edge_off + pe[d]];
-                e->vl -= 1; e->n += 1; e->w += v;
+                if (e->vl > 0) e->vl -= 1;
+                e->n += 1; e->w += v;
                 p->node_done += 1; p->node_w += v;
             }
             g_total_sims += 1;
@@ -2293,7 +2312,8 @@ WASM_EXPORT int wasm_mcts_select_batch_slot(int slot, int B_target, int max_sims
                     v = -v;
                     MctsNode* p = &g_nodes[pn[d]];
                     MctsEdge* e = &g_edges[p->edge_off + pe[d]];
-                    e->vl -= 1; e->n += 1; e->w += v;
+                    if (e->vl > 0) e->vl -= 1;
+                    e->n += 1; e->w += v;
                     p->node_done += 1; p->node_w += v;
                 }
                 g_total_sims += 1;
@@ -2312,12 +2332,15 @@ WASM_EXPORT int wasm_mcts_select_batch_slot(int slot, int B_target, int max_sims
             // Already in-flight in this batch: undo VL
             for (int d = depth - 1; d >= 0; --d) {
                 MctsNode* p = &g_nodes[pn[d]];
-                g_edges[p->edge_off + pe[d]].vl -= 1;
-                p->node_n -= 1;
+                if (g_edges[p->edge_off + pe[d]].vl > 0) g_edges[p->edge_off + pe[d]].vl -= 1;
+                if (p->node_n > 0) p->node_n -= 1;
             }
         }
     }
-    g_in_flight += bn;
+    if (bn > 0) {
+        g_slot_gen[slot] = g_mcts_gen;
+        g_in_flight += bn;
+    }
     return bn;
 }
 
@@ -2327,10 +2350,13 @@ WASM_EXPORT int wasm_mcts_select_batch(int B_target, int max_sims, float c_puct,
 
 WASM_EXPORT void wasm_mcts_expand_backprop_slot(int slot, int bn, float inv_pol_temp) {
     slot = ((slot % MCTS_WAVE_SLOTS) + MCTS_WAVE_SLOTS) % MCTS_WAVE_SLOTS;
+    if (g_slot_gen[slot] != g_mcts_gen) return;
+    if (bn < 0) return;
     if (bn > MAX_BATCH) bn = MAX_BATCH;
     if (inv_pol_temp <= 0.0f) inv_pol_temp = 1.0f;
     for (int b = 0; b < bn; ++b) {
         int nid = g_leaf_node[slot][b];
+        if (nid < 0 || nid >= g_node_cnt) continue;
         const float* lg = &g_batch_logits[b * 65];
         float val = g_batch_val[b];
         float mar = g_batch_mar[b];
@@ -2350,7 +2376,8 @@ WASM_EXPORT void wasm_mcts_expand_backprop_slot(int slot, int bn, float inv_pol_
             v = -v;
             MctsNode* p = &g_nodes[g_path_node[slot][b][d]];
             MctsEdge* e = &g_edges[p->edge_off + g_path_edge[slot][b][d]];
-            e->vl -= 1; e->n += 1; e->w += v;
+            if (e->vl > 0) e->vl -= 1;
+            e->n += 1; e->w += v;
             p->node_done += 1; p->node_w += v;
         }
         g_total_sims += 1;
@@ -2389,12 +2416,22 @@ WASM_EXPORT int wasm_mcts_get_total_sims(void) {
 
 WASM_EXPORT uintptr_t wasm_mcts_get_result(int use_lcb) {
     int root = g_root_id;
-    MctsNode* nd = &g_nodes[root];
-    int nm = nd->num_moves;
     g_mcts_res.total_sims = g_total_sims;
     g_mcts_res.cache_hits = g_cache_hits;
     g_mcts_res.neural_evals = g_neural_evals;
     g_mcts_res.nodes = g_node_cnt;
+    if (root < 0 || root >= g_node_cnt) {
+        g_mcts_res.root_done = 0;
+        g_mcts_res.root_mar = 0.0f;
+        g_mcts_res.num_root_moves = 0;
+        g_mcts_res.best_move = -1;
+        g_mcts_res.root_q = 0.0f;
+        g_mcts_res.pv_len = 0;
+        return (uintptr_t)&g_mcts_res;
+    }
+    MctsNode* nd = &g_nodes[root];
+    int nm = nd->num_moves;
+    if (nm > 36) nm = 36;
     g_mcts_res.root_done = nd->node_done;
     g_mcts_res.root_mar = nd->node_mar;
     g_mcts_res.num_root_moves = nm;
@@ -2793,8 +2830,22 @@ WASM_EXPORT uintptr_t wasm_solve_endgame(uint32_t my_lo, uint32_t my_hi, uint32_
     g_solver_node_limit = (uint64_t)max_nodes;
     g_solver_aborted = 0;
     if (!leg) {
-        g_solver_res.best_move = -1; g_solver_res.score = 0; g_solver_res.solved = 1;
-        g_solver_res.nodes_lo = 0; g_solver_res.nodes_hi = 0;
+        uint64_t opp_leg = legal_moves_bb(opp, my);
+        if (!opp_leg) {
+            int diff = popcnt64(my) - popcnt64(opp);
+            if (diff > 0) diff += emp; else if (diff < 0) diff -= emp;
+            int sc = wdl_only ? (diff > 0 ? 1 : (diff < 0 ? -1 : 0)) : diff;
+            g_solver_res.best_move = -2; g_solver_res.score = sc; g_solver_res.solved = 0;
+            g_solver_res.nodes_lo = 0; g_solver_res.nodes_hi = 0;
+            return (uintptr_t)&g_solver_res;
+        }
+        int alpha = wdl_only ? -1 : -65;
+        int beta  = wdl_only ?  1 :  65;
+        int v = -negamax_exact(opp, my, -beta, -alpha, emp, 1);
+        if (wdl_only && !g_solver_aborted) v = (v > 0) ? 1 : ((v == 0) ? 0 : -1);
+        g_solver_res.best_move = -1; g_solver_res.score = v; g_solver_res.solved = g_solver_aborted ? 0 : 1;
+        g_solver_res.nodes_lo = (int32_t)(g_solver_nodes & 0xFFFFFFFFULL);
+        g_solver_res.nodes_hi = (int32_t)(g_solver_nodes >> 32);
         return (uintptr_t)&g_solver_res;
     }
     int mvs[36], nm = 0; float scs[36];

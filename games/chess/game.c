@@ -6,7 +6,7 @@
 //     promotions (Q/R/B/N), check/mate/stalemate, 50-move, insufficient material,
 //     3-fold repetition via Zobrist history.
 //   - Exact 18x8x8 canonical CHW encoder + Bilinear + Site-Conditioned Promo priors.
-//   - Built-in Forced Mate-in-1..3 tactical root solver!
+//   - Built-in Forced Mate-in-1..2 tactical root solver!
 // =============================================================================
 
 #include "ctrl1_common.h"
@@ -128,7 +128,7 @@ typedef struct {
     uint16_t ply;
     uint16_t rep_len;
     uint64_t hash;
-    uint64_t rep_ring[16]; // compact recent irreversible hashes for MCTS repetition detection
+    uint64_t rep_ring[104]; // covers full 100-halfmove reversible history for exact 3-fold detection
 } GameState;
 
 static inline uint8_t pack_pc(int c, int pt) { return (uint8_t)((c << 3) | pt); }
@@ -185,6 +185,58 @@ static inline int ch_in_check(const GameState* p, int side) {
     return ch_is_attacked(p, bp_ctz64(kbb), side ^ 1);
 }
 
+static int ch_leaves_in_check(const GameState* p, uint32_t mv) {
+    int fr = MV_FROM(mv), to = MV_TO(mv);
+    uint32_t fl = MV_FL(mv);
+    int us = p->stm, them = us ^ 1;
+    int pt = unpack_pt(p->mailbox[fr]);
+    uint64_t opp_p = p->pieces[them][PT_PAWN];
+    uint64_t opp_n = p->pieces[them][PT_KNIGHT];
+    uint64_t opp_b = p->pieces[them][PT_BISHOP];
+    uint64_t opp_r = p->pieces[them][PT_ROOK];
+    uint64_t opp_q = p->pieces[them][PT_QUEEN];
+    uint64_t opp_k = p->pieces[them][PT_KING];
+    uint64_t occ = (p->occ_all ^ (1ULL << fr)) | (1ULL << to);
+
+    if (fl == MF_EP_CAPTURE) {
+        int cap_sq = (us == C_WHITE) ? (to - 8) : (to + 8);
+        uint64_t cb = 1ULL << cap_sq;
+        opp_p ^= cb;
+        occ ^= cb;
+    } else if (MV_IS_CAP(mv)) {
+        uint64_t tb = ~(1ULL << to);
+        opp_p &= tb; opp_n &= tb; opp_b &= tb; opp_r &= tb; opp_q &= tb; opp_k &= tb;
+    }
+    if (fl == MF_OO) {
+        if (us == C_WHITE) occ = (occ ^ (1ULL << 7)) | (1ULL << 5);
+        else               occ = (occ ^ (1ULL << 63)) | (1ULL << 61);
+    } else if (fl == MF_OOO) {
+        if (us == C_WHITE) occ = (occ ^ (1ULL << 0)) | (1ULL << 3);
+        else               occ = (occ ^ (1ULL << 56)) | (1ULL << 59);
+    }
+
+    uint64_t my_k = p->pieces[us][PT_KING];
+    int ksq = (pt == PT_KING) ? to : (my_k ? bp_ctz64(my_k) : -1);
+    if (ksq < 0) return 0;
+    if (g_pw_atk[us][ksq] & opp_p) return 1;
+    if (g_kn_atk[ksq] & opp_n) return 1;
+    if (g_kg_atk[ksq] & opp_k) return 1;
+    if ((opp_r | opp_q) && (rook_atk(ksq, occ) & (opp_r | opp_q))) return 1;
+    if ((opp_b | opp_q) && (bishop_atk(ksq, occ) & (opp_b | opp_q))) return 1;
+    return 0;
+}
+
+static int ch_has_legal_ep(const GameState* p) {
+    if (p->ep_sq < 0) return 0;
+    int us = p->stm, them = us ^ 1;
+    uint64_t atk = g_pw_atk[them][p->ep_sq] & p->pieces[us][PT_PAWN];
+    while (atk) {
+        int fr = bp_ctz64(atk); atk &= atk - 1;
+        if (!ch_leaves_in_check(p, MV_MAKE(fr, p->ep_sq, MF_EP_CAPTURE))) return 1;
+    }
+    return 0;
+}
+
 static void ch_make_move_raw(GameState* p, uint32_t mv) {
     int fr = MV_FROM(mv), to = MV_TO(mv);
     uint32_t fl = MV_FL(mv);
@@ -225,14 +277,16 @@ static void ch_make_move_raw(GameState* p, uint32_t mv) {
     p->halfmove = irrev ? 0 : (uint8_t)(p->halfmove + 1);
     p->ply++;
     p->stm = (uint8_t)them;
+    // FIDE Art. 9.2.2(a): only retain/hash en-passant square if an enemy pawn can legally capture e.p.
+    if (p->ep_sq >= 0 && !ch_has_legal_ep(p)) p->ep_sq = -1;
     p->hash ^= g_zc[p->castling] ^ g_zside;
     if (p->ep_sq >= 0) p->hash ^= g_zep[p->ep_sq & 7];
 
     if (irrev) { p->rep_len = 1; p->rep_ring[0] = p->hash; }
-    else if (p->rep_len < 16) { p->rep_ring[p->rep_len++] = p->hash; }
+    else if (p->rep_len < 104) { p->rep_ring[p->rep_len++] = p->hash; }
     else {
-        for (int i = 0; i < 15; ++i) p->rep_ring[i] = p->rep_ring[i + 1];
-        p->rep_ring[15] = p->hash;
+        for (int i = 0; i < 103; ++i) p->rep_ring[i] = p->rep_ring[i + 1];
+        p->rep_ring[103] = p->hash;
     }
 }
 
@@ -343,27 +397,12 @@ static int ch_gen_legal(const GameState* p, uint32_t* out) {
         }
     }
 
-    // Filter for strict king safety
+    // Filter for strict king safety (fast zero-copy bitboard check)
     int nl = 0;
-    for (int i = 0; i < np; ++i) {
-        GameState tmp = *p;
-        ch_make_move_raw(&tmp, pseudo[i]);
-        if (!ch_in_check(&tmp, us)) out[nl++] = pseudo[i];
+    for (int i = 0; i < np && nl < GAME_MAX_LEGAL; ++i) {
+        if (!ch_leaves_in_check(p, pseudo[i])) out[nl++] = pseudo[i];
     }
     return nl;
-}
-
-static int ch_has_legal_ep(const GameState* p) {
-    if (p->ep_sq < 0) return 0;
-    int us = p->stm, them = us ^ 1;
-    uint64_t atk = g_pw_atk[them][p->ep_sq] & p->pieces[us][PT_PAWN];
-    while (atk) {
-        int fr = bp_ctz64(atk); atk &= atk - 1;
-        GameState tmp = *p;
-        ch_make_move_raw(&tmp, MV_MAKE(fr, p->ep_sq, MF_EP_CAPTURE));
-        if (!ch_in_check(&tmp, us)) return 1;
-    }
-    return 0;
 }
 
 static int ch_is_insuff(const GameState* p) {
@@ -374,9 +413,10 @@ static int ch_is_insuff(const GameState* p) {
     int wb = bp_popcnt64(p->pieces[0][PT_BISHOP]), bb = bp_popcnt64(p->pieces[1][PT_BISHOP]);
     int tot = wn + bn + wb + bb;
     if (tot <= 1) return 1;
-    if (tot == 2 && wb == 1 && bb == 1) {
-        int s1 = bp_ctz64(p->pieces[0][PT_BISHOP]), s2 = bp_ctz64(p->pieces[1][PT_BISHOP]);
-        if ((((s1 >> 3) + (s1 & 7)) & 1) == (((s2 >> 3) + (s2 & 7)) & 1)) return 1;
+    // All remaining bishops on a single square color (no knights) => mate impossible (FIDE Art. 5.2.2)
+    if (wn == 0 && bn == 0) {
+        uint64_t ab = p->pieces[0][PT_BISHOP] | p->pieces[1][PT_BISHOP];
+        if (!(ab & 0x55AA55AA55AA55AAULL) || !(ab & 0xAA55AA55AA55AA55ULL)) return 1;
     }
     return 0;
 }
@@ -387,15 +427,21 @@ static int ch_rep_count(const GameState* p) {
     return c;
 }
 
+static inline int ch_is_draw_state(const GameState* p) {
+    return p->halfmove >= 100 || ch_is_insuff(p) || ch_rep_count(p) >= 3;
+}
+
 // --- MCTS Hooks ---
+// FIDE precedence: insufficient material -> checkmate/stalemate -> 50-move / 3-fold draw
 static inline int game_is_terminal(const GameState* p, float* out_val) {
-    if (p->halfmove >= 100 || ch_is_insuff(p) || ch_rep_count(p) >= 3) {
-        *out_val = 0.0f; return 1;
-    }
+    if (ch_is_insuff(p)) { *out_val = 0.0f; return 1; }
     uint32_t mvs[GAME_MAX_LEGAL];
     if (ch_gen_legal(p, mvs) == 0) {
         *out_val = ch_in_check(p, p->stm) ? -1.0f : 0.0f;
         return 1;
+    }
+    if (p->halfmove >= 100 || ch_rep_count(p) >= 3) {
+        *out_val = 0.0f; return 1;
     }
     return 0;
 }
@@ -504,13 +550,14 @@ static uint32_t ch_find_mate2(const GameState* p, int* node_budget) {
             if (ch_in_check(&nxt, nxt.stm)) return mvs[i];
             continue;
         }
+        if (ch_is_draw_state(&nxt)) continue;
         if (onm > 12) continue; // focus on forcing checks / tight replies
         int all_mated = 1;
         for (int j = 0; j < onm; ++j) {
             GameState nxt2 = nxt;
             ch_make_move_raw(&nxt2, opp_mvs[j]);
             --(*node_budget);
-            if (ch_find_mate1(&nxt2) == 0) { all_mated = 0; break; }
+            if (ch_is_draw_state(&nxt2) || ch_find_mate1(&nxt2) == 0) { all_mated = 0; break; }
         }
         if (all_mated) return mvs[i];
     }
@@ -521,12 +568,25 @@ static uint32_t ch_find_mate2(const GameState* p, int* node_budget) {
 // Live Game State & JS Exports
 // -----------------------------------------------------------------------------
 static GameState g_live;
+static int       g_live_inited = 0;
 static int32_t   g_state_out[320]; // [header(10), mailbox(64), legal_moves(220)]
 
-BP_EXPORT void wasm_game_reset(void) { chess_set_startpos(&g_live); }
+static inline void chess_ensure_live(void) {
+    chess_init_tables();
+    if (!g_live_inited) {
+        chess_set_startpos(&g_live);
+        g_live_inited = 1;
+    }
+}
+
+BP_EXPORT void wasm_game_reset(void) {
+    chess_set_startpos(&g_live);
+    g_live_inited = 1;
+}
 
 BP_EXPORT int wasm_game_play(uint32_t mv) {
-    chess_init_tables();
+    chess_ensure_live();
+    if (ch_is_draw_state(&g_live)) return 0;
     uint32_t mvs[GAME_MAX_LEGAL];
     int nm = ch_gen_legal(&g_live, mvs);
     for (int i = 0; i < nm; ++i) {
@@ -536,13 +596,13 @@ BP_EXPORT int wasm_game_play(uint32_t mv) {
 }
 
 BP_EXPORT uintptr_t wasm_game_get_state(void) {
-    chess_init_tables();
+    chess_ensure_live();
     uint32_t mvs[GAME_MAX_LEGAL];
     int nm = ch_gen_legal(&g_live, mvs);
     int in_chk = ch_in_check(&g_live, g_live.stm);
     int status = 0; // 0=ongoing, 1=white wins, 2=black wins, 3=draw
     if (nm == 0) status = in_chk ? (g_live.stm == C_WHITE ? 2 : 1) : 3;
-    else if (g_live.halfmove >= 100 || ch_is_insuff(&g_live) || ch_rep_count(&g_live) >= 3) status = 3;
+    else if (ch_is_draw_state(&g_live)) status = 3;
 
     g_state_out[0] = g_live.stm;
     g_state_out[1] = g_live.castling;
@@ -561,15 +621,20 @@ BP_EXPORT uintptr_t wasm_game_get_state(void) {
     return (uintptr_t)g_state_out;
 }
 
-BP_EXPORT int wasm_game_reset_mcts(int reuse) { return bp_mcts_reset_to_state(&g_live, reuse); }
+BP_EXPORT int wasm_game_reset_mcts(int reuse) {
+    chess_ensure_live();
+    return bp_mcts_reset_to_state(&g_live, reuse);
+}
 
 BP_EXPORT void wasm_game_prepare_root_eval(void) {
+    chess_ensure_live();
     game_encode_planes(&g_live, g_batch_planes_u8);
     ctrl_pack_batch_planes_gpu(1);
 }
 
 BP_EXPORT uint32_t wasm_game_try_solver(int solver_mode) {
-    if (solver_mode <= 0) return 0;
+    chess_ensure_live();
+    if (solver_mode <= 0 || ch_is_draw_state(&g_live)) return 0;
     uint32_t m1 = ch_find_mate1(&g_live);
     if (m1) return m1;
     if (solver_mode >= 2) {

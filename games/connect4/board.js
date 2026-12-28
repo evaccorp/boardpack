@@ -9,9 +9,21 @@ window.BoardAdapter = (() => {
   let hoverCol = -1;
   let cachedState = null;
   let pendingDrop = null;
+  const dropTimers = new Map();
+
+  function clearAllDrops() {
+    dropTimers.forEach((id) => clearTimeout(id));
+    dropTimers.clear();
+    for (let i = 0; i < holeEls.length; i++) holeEls[i].el.classList.remove('dropping');
+  }
+
+  function clearSelection() {
+    hoverCol = -1;
+    updateHoverVisuals(false);
+  }
 
   function formatMove(col) {
-    if (col < 0 || col >= C) return '—';
+    if (typeof col !== 'number' || !Number.isInteger(col) || col < 0 || col >= C) return '—';
     return 'Col ' + COLS[col];
   }
 
@@ -21,17 +33,20 @@ window.BoardAdapter = (() => {
     updateHoverVisuals();
   }
 
-  function updateHoverVisuals() {
+  function updateHoverVisuals(humanCanActOverride) {
     const st = cachedState;
-    const canAct = st && !st.terminal && cbs.isHumanTurn();
+    const canAct = (humanCanActOverride !== undefined)
+      ? (!!humanCanActOverride && !!st && !st.terminal)
+      : (!!st && !st.terminal && cbs && cbs.isHumanTurn());
     const gCls = st && st.turn === 1 ? 'p1' : 'p2';
     for (let c = 0; c < C; c++) {
       const ok = canAct && st.heights[c] < R;
-      hdrEls[c].classList.toggle('hovered', ok && hoverCol === c);
+      if (hdrEls[c]) hdrEls[c].classList.toggle('hovered', ok && hoverCol === c);
     }
     for (let r = 0; r < R; r++) {
       for (let c = 0; c < C; c++) {
         const el = holeEls[r * C + c];
+        if (!el) continue;
         const ok = canAct && st.heights[c] < R;
         const dropRow = ok ? (R - 1 - st.heights[c]) : -1;
         el.el.classList.toggle('col-hover', ok && hoverCol === c);
@@ -39,6 +54,23 @@ window.BoardAdapter = (() => {
         el.ghost.className = 'c4-ghost ' + gCls;
       }
     }
+  }
+
+  function isWinDrop(board, heights, col, side) {
+    if (col < 0 || col >= C || heights[col] >= R) return false;
+    const r0 = R - 1 - heights[col];
+    const dirs = [[0, 1], [1, 0], [1, 1], [1, -1]];
+    for (const [dr, dc] of dirs) {
+      let cnt = 1;
+      for (let s = -1; s <= 1; s += 2) {
+        let r = r0 + dr * s, c = col + dc * s;
+        while (r >= 0 && r < R && c >= 0 && c < C && board[r * C + c] === side) {
+          cnt++; r += dr * s; c += dc * s;
+        }
+      }
+      if (cnt >= 4) return true;
+    }
+    return false;
   }
 
   function init(wasm, config, mount, callbacks) {
@@ -51,15 +83,16 @@ window.BoardAdapter = (() => {
         '<div class="c4-rack" id="c4Rack" role="grid" aria-label="Connect Four 6x7 board"></div>' +
       '</div>';
 
+    const stage = mountEl.querySelector('.c4-stage');
     const hdr = mountEl.querySelector('#c4Hdr');
     const rack = mountEl.querySelector('#c4Rack');
+    stage.addEventListener('pointerleave', () => setHover(-1));
     hdrEls = [];
     for (let c = 0; c < C; c++) {
       const h = document.createElement('div');
       h.className = 'c4-col-hdr';
       h.textContent = COLS[c];
-      h.addEventListener('mouseenter', () => setHover(c));
-      h.addEventListener('mouseleave', () => setHover(-1));
+      h.addEventListener('pointerenter', (e) => { if (e.pointerType !== 'touch') setHover(c); });
       h.addEventListener('click', () => cbs.onHumanMove(c));
       hdr.appendChild(h);
       hdrEls.push(h);
@@ -74,8 +107,7 @@ window.BoardAdapter = (() => {
         const disc = document.createElement('div'); disc.className = 'c4-disc';
         const mind = document.createElement('div'); mind.className = 'c4-mind-pill';
         el.appendChild(ghost); el.appendChild(disc); el.appendChild(mind);
-        el.addEventListener('mouseenter', () => setHover(c));
-        el.addEventListener('mouseleave', () => setHover(-1));
+        el.addEventListener('pointerenter', (e) => { if (e.pointerType !== 'touch') setHover(c); });
         el.addEventListener('click', () => cbs.onHumanMove(c));
         rack.appendChild(el);
         holeEls.push({ el, ghost, mind });
@@ -86,7 +118,10 @@ window.BoardAdapter = (() => {
 
   function reset() {
     W.wasm_game_reset();
+    clearAllDrops();
+    hoverCol = -1;
     pendingDrop = null;
+    getState();
   }
 
   function getState() {
@@ -121,18 +156,30 @@ window.BoardAdapter = (() => {
   }
 
   function playMove(col) {
-    const prevH = (cachedState && col >= 0 && col < C) ? cachedState.heights[col] : 0;
+    if (typeof col !== 'number' || !Number.isInteger(col) || col < 0 || col >= C) return { ok: false };
+    const stBefore = getState();
+    if (stBefore.terminal || stBefore.heights[col] >= R) return { ok: false };
+    const prevH = stBefore.heights[col];
     const dropRow = Math.max(0, R - 1 - prevH);
     const ok = W.wasm_game_play(col);
     if (!ok) return { ok: false };
-    pendingDrop = { sq: dropRow * C + col, rows: dropRow + 1 };
-    return { ok: true, notation: formatMove(col), soundType: 'drop', soundMeta: { rows: dropRow + 1 } };
+    pendingDrop = { sq: dropRow * C + col, rows: dropRow + 1, side: stBefore.turn };
+    getState();
+    return { ok: true, notation: formatMove(col), soundType: 'drop', soundMeta: { rows: dropRow + 1 }, fxHandled: true };
   }
 
   function replayHistory(mvs) {
     reset();
-    for (const m of mvs) W.wasm_game_play(m);
+    let applied = 0, ok = true;
+    for (const m of mvs) {
+      if (typeof m !== 'number' || !Number.isInteger(m) || m < 0 || m >= C || !W.wasm_game_play(m)) {
+        ok = false; break;
+      }
+      applied++;
+    }
     pendingDrop = null;
+    getState();
+    return { ok, applied };
   }
 
   function render(st, ui) {
@@ -142,8 +189,7 @@ window.BoardAdapter = (() => {
     for (let c = 0; c < C; c++) {
       const ok = !st.terminal && ui.humanCanAct && st.heights[c] < R;
       hdrEls[c].classList.toggle('legal', ok);
-      const md = ui.showMind && ui.mindMap ? ui.mindMap.get(c) : null;
-      hdrEls[c].textContent = (md && ok) ? `${Math.round(md.share * 100)}%` : COLS[c];
+      hdrEls[c].textContent = COLS[c];
     }
     for (let r = 0; r < R; r++) {
       for (let c = 0; c < C; c++) {
@@ -178,30 +224,81 @@ window.BoardAdapter = (() => {
     if (drop && holeEls[drop.sq]) {
       const el = holeEls[drop.sq].el;
       const dur = 185 + (drop.rows - 1) * 44;
+      if (dropTimers.has(drop.sq)) {
+        clearTimeout(dropTimers.get(drop.sq));
+        dropTimers.delete(drop.sq);
+      }
       el.classList.remove('dropping');
       el.style.setProperty('--drop-y', `-${Math.round(drop.rows * 116)}%`);
       el.style.setProperty('--drop-dur', `${dur}ms`);
       void el.offsetWidth;
       el.classList.add('dropping');
-      setTimeout(() => { el.classList.remove('dropping'); }, dur + 90);
+      dropTimers.set(drop.sq, setTimeout(() => {
+        el.classList.remove('dropping');
+        dropTimers.delete(drop.sq);
+      }, dur + 90));
+      if (cbs && cbs.fx) {
+        const isP1 = drop.side === 1;
+        cbs.fx.burstEl(el, {
+          delay: Math.round(dur * 0.72),
+          count: 13,
+          colors: isP1 ? ['#ff7878', '#fae09c', '#fff0d8'] : ['#ffe07a', '#f7be42', '#fff7d6'],
+          speed: 1.9, gravity: 0.085, vyBias: -1.25, size: 2.8, life: 520, shape: 'mixed',
+          ring: { color: isP1 ? '#ff8a8a' : '#fae09c', radius: 30, width: 1.8, alpha: 0.55 },
+        });
+      }
     }
-    updateHoverVisuals();
+    updateHoverVisuals(ui.humanCanAct);
   }
 
   function prepareMctsReset(r) { return W.wasm_game_reset_mcts(r ? 1 : 0); }
   function prepareRootEval() { W.wasm_game_prepare_root_eval(); }
 
-  function trySolver(mode, st) {
+  function trySolver(mode, st, evalOneFn) {
     if (mode <= 0 || st.terminal) return { found: false };
     const col = W.wasm_game_try_solver(mode);
     if (col < 0) return { found: false };
-    return { found: true, move: col, label: '1-Ply Win / Block', evalP1: st.turn === 1 ? 0.99 : -0.99, marginText: 'Tactical Forced' };
+    if (isWinDrop(st.board, st.heights, col, st.turn)) {
+      return {
+        found: true, move: col,
+        label: '1-Ply Connect Four!',
+        evalP1: st.turn === 1 ? 0.99 : -0.99,
+        marginText: 'Instant Win',
+      };
+    }
+    // Forced block: check whether opponent still has an unstoppable fork after our block
+    const b2 = st.board.slice();
+    const h2 = st.heights.slice();
+    const rDrop = R - 1 - h2[col];
+    b2[rDrop * C + col] = st.turn;
+    h2[col] += 1;
+    const opp = 3 - st.turn;
+    let oppStillWins = false;
+    for (let c = 0; c < C; c++) {
+      if (isWinDrop(b2, h2, c, opp)) { oppStillWins = true; break; }
+    }
+    if (oppStillWins) {
+      return {
+        found: true, move: col,
+        label: 'Forced Block (Fork)',
+        evalP1: st.turn === 1 ? -0.99 : 0.99,
+        marginText: 'Opponent Fork',
+      };
+    }
+    let evalP1 = 0.0;
+    if (evalOneFn) {
+      prepareRootEval();
+      evalOneFn();
+      const qSide = new Float32Array(W.memory.buffer, W.wasm_get_ptr(104), 1)[0];
+      evalP1 = evalFromP1(Math.max(-0.99, Math.min(0.99, qSide)), st);
+    }
+    return { found: true, move: col, label: 'Forced Threat Block', evalP1, marginText: 'Forced Block' };
   }
 
   function evalFromP1(q, st) { return st.turn === 1 ? q : -q; }
   function formatMargin(mar, qP1) {
     const pct = Math.round((qP1 + 1) * 50);
-    return `Red ${pct}% · Gold ${100 - pct}%`;
+    return `${cfg.p1Label} ${pct}% · ${cfg.p2Label} ${100 - pct}%`;
   }
 
   function runParityTest(gpu) {
@@ -227,7 +324,7 @@ window.BoardAdapter = (() => {
   }
 
   return {
-    init, reset, getState, playMove, replayHistory, render, formatMove,
+    init, reset, getState, playMove, replayHistory, render, formatMove, clearSelection,
     prepareMctsReset, prepareRootEval, trySolver, evalFromP1, formatMargin, runParityTest,
   };
 })();

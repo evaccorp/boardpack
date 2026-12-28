@@ -10,10 +10,23 @@ window.BoardAdapter = (() => {
   let N = 9, CELLS = 81;
   let cellEls = [];
   let pendingSq = -1;
+  let activeAnimSq = -1;
+  let animTimer = null;
+  let animGen = 0;
+
+  function clearAnim() {
+    if (animTimer) { clearTimeout(animTimer); animTimer = null; }
+    animGen++;
+    if (activeAnimSq >= 0 && cellEls[activeAnimSq]) {
+      const stEl = cellEls[activeAnimSq].stone;
+      stEl.setAttribute('class', stEl.getAttribute('class').replace(/\s*just-placed\b/g, ''));
+    }
+    activeAnimSq = -1;
+  }
 
   function formatMove(mv) {
     if (mv === HEX_SWAP) return 'SWAP';
-    if (mv < 0 || mv >= CELLS) return '—';
+    if (typeof mv !== 'number' || !Number.isInteger(mv) || mv < 0 || mv >= CELLS) return '—';
     const r = Math.floor(mv / N), c = mv % N;
     return COLS[c] + String(r + 1);
   }
@@ -58,8 +71,10 @@ window.BoardAdapter = (() => {
     const minLy = -R;
     const maxLy = (N - 1) * dy + R;
 
+    const s3 = Math.sqrt(3);
     const railT = R * 0.92;   // Sculpted outer rail thickness outside the hex peaks
-    const padX = railT * 2.15;
+    const sideShiftX = railT * 1.38;
+    const padX = sideShiftX + (R + railT) / s3 + railT * 0.65;
     const padY = railT * 1.65;
     const ox = padX - minLx;
     const oy = padY - minLy;
@@ -150,7 +165,6 @@ window.BoardAdapter = (() => {
     //    - Bottom horizontal line: y = yBot
     //    - West slanted line:      slope dy/dx = sqrt(3) (60 deg), offset outward left from V(0,0,4)
     //    - East slanted line:      slope dy/dx = sqrt(3) (60 deg), offset outward right from V(0,N-1,0)
-    const s3 = Math.sqrt(3);
     const yTop = oy + minLy - railT;
     const yBot = oy + maxLy + railT;
     const cTL = V(0, 0, 4);
@@ -159,7 +173,6 @@ window.BoardAdapter = (() => {
     const cBL = V(N - 1, 0, 3);
 
     // Slanted lines anchored to row-0 cell center y=oy so rail width is 100% uniform on every row 0..N-1!
-    const sideShiftX = railT * 1.38;
     const xWestAt = (y) => (cTL[0] - sideShiftX) + (y - oy) / s3;
     const xEastAt = (y) => (cTR[0] + sideShiftX) + (y - oy) / s3;
 
@@ -304,6 +317,7 @@ window.BoardAdapter = (() => {
 
   function reset() {
     W.wasm_game_reset();
+    clearAnim();
     pendingSq = -1;
   }
 
@@ -323,6 +337,7 @@ window.BoardAdapter = (() => {
       else if (board[i] === 2) nB++;
       else if (!term) legalMoves.push(i);
     }
+    if (!term && swapAvail) legalMoves.push(HEX_SWAP);
 
     let goTitle = 'Match Complete', goScore = `${nR} — ${nB}`, goSub = '';
     if (winner === 1) { goTitle = 'Red Connects!'; goSub = `Crimson Red connected North ↔ South in ${ply} plies.`; }
@@ -344,27 +359,73 @@ window.BoardAdapter = (() => {
     if (mv === HEX_SWAP) {
       const ok = W.wasm_game_swap();
       if (!ok) return { ok: false };
+      clearAnim();
       pendingSq = -1;
-      return { ok: true, notation: 'SWAP', soundType: 'swap' };
+      if (cbs && cbs.fx) {
+        const stNow = getState();
+        const swapIdx = stNow.board.findIndex(v => v !== 0);
+        const tgt = swapIdx >= 0 ? cellEls[swapIdx]?.poly : mountEl;
+        if (tgt) {
+          cbs.fx.burstEl(tgt, {
+            count: 18, colors: ['#ff8585', '#7ec8ff', '#fae09c', '#ffffff'],
+            speed: 2.1, size: 3.0, life: 600, shape: 'diamond',
+            ring: { color: '#fae09c', radius: 38, width: 2.2 },
+          });
+        }
+      }
+      return { ok: true, notation: 'SWAP', soundType: 'swap', fxHandled: true };
     }
+    if (typeof mv !== 'number' || !Number.isInteger(mv) || mv < 0 || mv >= CELLS) return { ok: false };
     const ok = W.wasm_game_play(mv);
     if (!ok) return { ok: false };
     pendingSq = mv;
-    return { ok: true, notation: formatMove(mv), soundType: 'stone' };
+    return { ok: true, notation: formatMove(mv), soundType: 'stone', fxHandled: true };
   }
 
   function replayHistory(moveIds) {
     reset();
+    let applied = 0, ok = true;
     for (const mv of moveIds) {
-      if (mv === HEX_SWAP) W.wasm_game_swap();
-      else W.wasm_game_play(mv);
+      if (mv === HEX_SWAP) {
+        if (!W.wasm_game_swap()) { ok = false; break; }
+      } else if (typeof mv === 'number' && Number.isInteger(mv) && mv >= 0 && mv < CELLS) {
+        if (!W.wasm_game_play(mv)) { ok = false; break; }
+      } else {
+        ok = false; break;
+      }
+      applied++;
     }
     pendingSq = -1;
+    return { ok, applied };
   }
 
   function render(state, uiCtx) {
-    const animSq = pendingSq;
+    const newAnimSq = pendingSq;
     pendingSq = -1;
+    if (newAnimSq >= 0) {
+      clearAnim();
+      activeAnimSq = newAnimSq;
+      if (cbs && cbs.fx && cellEls[newAnimSq]) {
+        const sideV = state.board[newAnimSq];
+        cbs.fx.burstEl(cellEls[newAnimSq].poly, {
+          count: 11,
+          colors: sideV === 1 ? ['#ff8888', '#fae09c', '#fff0d8'] : ['#7fd2ff', '#fae09c', '#eaf7ff'],
+          speed: 1.65, size: 2.6, life: 450, shape: 'mixed',
+          ring: { color: sideV === 1 ? '#ff9494' : '#85d6ff', radius: 26, width: 1.6, alpha: 0.52 },
+        });
+      }
+      const myGen = animGen;
+      animTimer = setTimeout(() => {
+        if (myGen !== animGen) return;
+        animTimer = null;
+        const sqDone = activeAnimSq;
+        activeAnimSq = -1;
+        if (sqDone >= 0 && cellEls[sqDone]) {
+          const stEl = cellEls[sqDone].stone;
+          stEl.setAttribute('class', stEl.getAttribute('class').replace(/\s*just-placed\b/g, ''));
+        }
+      }, 270);
+    }
     const legSet = new Set(state.legalMoves);
     for (let sq = 0; sq < CELLS; sq++) {
       const c = cellEls[sq];
@@ -378,10 +439,7 @@ window.BoardAdapter = (() => {
         c.stone.setAttribute('fill', v === 1 ? 'url(#hxRed)' : 'url(#hxBlue)');
         c.stone.setAttribute('stroke', isWin ? '#ffe89c' : (v === 1 ? '#5e0f14' : '#0f275c'));
         c.stone.setAttribute('stroke-width', isWin ? '2.8' : '1.1');
-        c.stone.setAttribute('class', 'hex-stone' + (isWin ? ' win-pulse' : '') + (animSq === sq ? ' just-placed' : ''));
-        if (animSq === sq) {
-          setTimeout(() => c.stone.setAttribute('class', 'hex-stone' + (isWin ? ' win-pulse' : '')), 260);
-        }
+        c.stone.setAttribute('class', 'hex-stone' + (isWin ? ' win-pulse' : '') + (activeAnimSq === sq ? ' just-placed' : ''));
         c.poly.setAttribute('fill', isWin ? 'rgba(242,207,136,0.28)' : 'url(#hxTile)');
         c.poly.setAttribute('stroke', isWin ? '#ffe596' : 'rgba(218, 178, 108, 0.30)');
         c.poly.setAttribute('stroke-width', isWin ? '2.0' : '1.05');
@@ -389,6 +447,7 @@ window.BoardAdapter = (() => {
         c.mindTxt.textContent = '';
       } else {
         c.stone.setAttribute('visibility', 'hidden');
+        c.stone.setAttribute('class', 'hex-stone');
         c.ring.setAttribute('visibility', 'hidden');
         const md = (uiCtx.showMind && uiCtx.mindMap) ? uiCtx.mindMap.get(sq) : null;
         if (uiCtx.hintMove === sq) {
@@ -416,12 +475,26 @@ window.BoardAdapter = (() => {
   function prepareMctsReset(reuse) { return W.wasm_game_reset_mcts(reuse ? 1 : 0); }
   function prepareRootEval() { W.wasm_game_prepare_root_eval(); }
 
-  function trySolver(solverMode, state) {
+  function trySolver(solverMode, state, evalOneFn) {
     if (solverMode <= 0 || state.terminal) return { found: false };
-    const sq = W.wasm_game_try_solver(solverMode);
-    if (sq < 0) return { found: false };
-    const evalP1 = state.turn === 1 ? 0.99 : -0.99;
-    return { found: true, move: sq, label: '1-Ply Win / Bridge Block', evalP1, marginText: 'Tactical Forced' };
+    const raw = W.wasm_game_try_solver(solverMode);
+    if (raw < 0) return { found: false };
+    const isBlock = raw >= CELLS;
+    const sq = isBlock ? (raw - CELLS) : raw;
+    let evalP1 = state.turn === 1 ? 0.99 : -0.99;
+    if (isBlock && evalOneFn) {
+      prepareRootEval();
+      evalOneFn();
+      const qSide = new Float32Array(W.memory.buffer, W.wasm_get_ptr(104), 1)[0];
+      evalP1 = evalFromP1(Math.max(-0.99, Math.min(0.99, qSide)), state);
+    }
+    return {
+      found: true,
+      move: sq,
+      label: isBlock ? 'Forced Bridge Block' : '1-Ply Winning Connection!',
+      evalP1,
+      marginText: isBlock ? 'Forced Block' : '1-Ply Win',
+    };
   }
 
   function evalFromP1(qSide, state) { return state.turn === 1 ? qSide : -qSide; }

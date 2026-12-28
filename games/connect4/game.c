@@ -26,8 +26,8 @@ typedef struct {
 static inline int c4_has_won(uint64_t m) {
     uint64_t y;
     y = m & (m >> 7); if (y & (y >> 14)) return 1; // horizontal
-    y = m & (m >> 6); if (y & (y >> 12)) return 1; // diag up-right
-    y = m & (m >> 8); if (y & (y >> 16)) return 1; // diag down-right
+    y = m & (m >> 6); if (y & (y >> 12)) return 1; // diag down-right
+    y = m & (m >> 8); if (y & (y >> 16)) return 1; // diag up-right
     y = m & (m >> 1); if (y & (y >> 2))  return 1; // vertical
     return 0;
 }
@@ -51,7 +51,7 @@ static int game_is_terminal(const GameState* s, float* out_val) {
 }
 
 static int game_gen_moves(const GameState* s, uint32_t* out_moves) {
-    if (s->winner != 0 || s->ply >= C4_N) return 0;
+    if ((s->turn != 1 && s->turn != 2) || s->winner != 0 || s->ply >= C4_N) return 0;
     static const uint32_t order[7] = {3, 2, 4, 1, 5, 0, 6}; // center-first ordering
     int n = 0;
     for (int i = 0; i < 7; ++i) {
@@ -62,7 +62,7 @@ static int game_gen_moves(const GameState* s, uint32_t* out_moves) {
 }
 
 static int game_apply_move(GameState* s, uint32_t mv) {
-    if (mv >= C4_C || s->winner != 0 || s->height[mv] >= C4_R) return 0;
+    if ((s->turn != 1 && s->turn != 2) || mv >= C4_C || s->winner != 0 || s->ply >= C4_N || s->height[mv] >= C4_R) return 0;
     int col = (int)mv;
     int r_bot = (int)s->height[col];
     uint64_t bit = 1ULL << (col * 7 + r_bot);
@@ -86,6 +86,7 @@ static uint64_t game_hash(const GameState* s) {
 // Encode canonical [3, 6, 7] planes: [0]=my discs, [1]=opp discs, [2]=playable drop cells
 static void game_encode_planes(const GameState* s, uint8_t* out_u8) {
     bp_zero(out_u8, (size_t)(3 * C4_N));
+    if (s->turn != 1 && s->turn != 2) return;
     uint64_t my  = s->bb[s->turn - 1];
     uint64_t opp = s->bb[2 - s->turn];
     for (int c = 0; c < C4_C; ++c) {
@@ -120,7 +121,7 @@ static inline void game_compute_priors(const GameState* s, int b, const uint32_t
 
 // Fast 1-ply immediate win & forced block tactical solver!
 static inline int32_t game_try_solver(const GameState* s, int mode) {
-    if (mode <= 0 || s->winner != 0 || s->ply >= C4_N) return -1;
+    if (mode <= 0 || (s->turn != 1 && s->turn != 2) || s->winner != 0 || s->ply >= C4_N) return -1;
     int us = (int)s->turn - 1, them = 1 - us;
     // 1. Immediate winning drop
     for (int c = 0; c < C4_C; ++c) {

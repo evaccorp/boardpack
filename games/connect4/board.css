@@ -15,7 +15,7 @@
 }
 .board-cabinet.c4-cabinet {
   max-width: 604px;
-  aspect-ratio: 1.12 / 1;
+  aspect-ratio: auto;
   padding: 12px;
 }
 .c4-stage {
@@ -55,7 +55,8 @@
   color: var(--gold-bright);
 }
 .c4-rack {
-  flex: 1;
+  width: 100%;
+  aspect-ratio: 7 / 6;
   border-radius: 14px;
   padding: 12px;
   background:

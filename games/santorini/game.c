@@ -198,9 +198,9 @@ static int game_apply_move(GameState* s, uint32_t mv) {
     int me = (int)s->turn - 1;
 
     if (s->ply < 4) {
-        if (MV_IS_STEP(mv)) return 0;
-        int sq = (int)(mv & 31u);
-        if (sq < 0 || sq >= SAN_CELLS || (occ & (1u << (uint32_t)sq))) return 0;
+        if (mv >= (uint32_t)SAN_CELLS) return 0;
+        int sq = (int)mv;
+        if (occ & (1u << (uint32_t)sq)) return 0;
         int slot = (s->workers[me][0] < 0) ? 0 : 1;
         s->workers[me][slot] = (int8_t)sq;
         s->last_from = -1;
@@ -211,7 +211,7 @@ static int game_apply_move(GameState* s, uint32_t mv) {
         return 1;
     }
 
-    if (!MV_IS_STEP(mv)) return 0;
+    if ((mv & ~0xFFFFu) != 0u || !MV_IS_STEP(mv)) return 0;
     int fr = MV_FR(mv), to = MV_TO(mv), bld = MV_BLD(mv);
     if (fr < 0 || fr >= SAN_CELLS || to < 0 || to >= SAN_CELLS) return 0;
     int w_idx = (s->workers[me][0] == fr) ? 0 : ((s->workers[me][1] == fr) ? 1 : -1);
@@ -394,7 +394,7 @@ static int32_t game_try_solver(const GameState* s, int mode) {
                 last_safe = moves[i];
             }
         }
-        if (safe_cnt == 1) return (int32_t)last_safe;
+        if (safe_cnt == 1) return (int32_t)(last_safe | 0x10000u); // bit 16 marks Forced Dome Defense (non-winning)
     }
     return -1;
 }

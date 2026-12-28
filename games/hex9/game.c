@@ -71,6 +71,7 @@ typedef struct {
     uint64_t hash;
     uint8_t  turn;      // 1 = Red (Top-Bot), 2 = Blue (Left-Right)
     uint8_t  ply;
+    uint8_t  stones;    // stones currently on board (equals ply, or ply - 1 after swap)
     uint8_t  winner;    // 0 = ongoing, 1 = P1, 2 = P2
     int16_t  last_move;
 } GameState;
@@ -95,12 +96,13 @@ static void hex_reset(GameState* s) {
     s->hash = 0ULL;
     s->turn = 1;
     s->ply = 0;
+    s->stones = 0;
     s->winner = 0;
     s->last_move = -1;
 }
 
 static int hex_play(GameState* s, int sq) {
-    if (s->winner != 0 || sq < 0 || sq >= HEX_CELLS || s->board[sq] != 0) return 0;
+    if ((s->turn != 1 && s->turn != 2) || s->winner != 0 || sq < 0 || sq >= HEX_CELLS || s->board[sq] != 0) return 0;
     uint8_t p = s->turn;
     s->board[sq] = p;
     const uint8_t* nb = g_hex_neigh[sq];
@@ -122,17 +124,19 @@ static int hex_play(GameState* s, int sq) {
     s->hash ^= g_hex_zob[p][sq] ^ g_hex_zturn;
     s->turn = (uint8_t)(3 - p);
     s->ply++;
+    s->stones++;
     s->last_move = (int16_t)sq;
     return 1;
 }
 
 // Swap/Pie rule on ply 1: transposes P1's first move (r,c)->(c,r) into P2's stone, P1 to move!
 static int hex_swap(GameState* s) {
-    if (s->ply != 1 || s->last_move < 0 || s->last_move >= HEX_CELLS) return 0;
+    if (s->winner != 0 || s->ply != 1 || s->last_move < 0 || s->last_move >= HEX_CELLS) return 0;
     int tsq = g_hex_trans[s->last_move];
     hex_reset(s);
     s->turn = 2;
-    hex_play(s, tsq);
+    s->hash ^= g_hex_zturn; // maintain invariant: zturn XORed iff turn == 2
+    hex_play(s, tsq);       // places Blue at tsq, XORs zturn back off, sets turn = 1, stones = 1
     s->ply = 2;
     return 1;
 }
@@ -143,7 +147,7 @@ static inline int game_is_terminal(const GameState* s, float* out_val) {
         *out_val = (s->winner == s->turn) ? 1.0f : -1.0f;
         return 1;
     }
-    if (s->ply >= HEX_CELLS) { *out_val = 0.0f; return 1; }
+    if (s->stones >= HEX_CELLS) { *out_val = 0.0f; return 1; }
     return 0;
 }
 
@@ -228,14 +232,23 @@ static int hex_find_one_ply_wins(const GameState* s, uint8_t player, int* out_al
 }
 
 static GameState g_live;
+static int       g_live_inited = 0;
 static int32_t   g_state_out[8 + 2 * HEX_CELLS];
 
-BP_EXPORT void wasm_game_reset(void) { hex_reset(&g_live); }
-BP_EXPORT int  wasm_game_play(int sq) { hex_init_tables(); return hex_play(&g_live, sq); }
-BP_EXPORT int  wasm_game_swap(void)   { hex_init_tables(); return hex_swap(&g_live); }
+static inline void hex_ensure_live(void) {
+    hex_init_tables();
+    if (!g_live_inited || (g_live.turn != 1 && g_live.turn != 2)) {
+        hex_reset(&g_live);
+        g_live_inited = 1;
+    }
+}
+
+BP_EXPORT void wasm_game_reset(void) { hex_reset(&g_live); g_live_inited = 1; }
+BP_EXPORT int  wasm_game_play(int sq) { hex_ensure_live(); return hex_play(&g_live, sq); }
+BP_EXPORT int  wasm_game_swap(void)   { hex_ensure_live(); return hex_swap(&g_live); }
 
 BP_EXPORT uintptr_t wasm_game_get_state(void) {
-    hex_init_tables();
+    hex_ensure_live();
     g_state_out[0] = g_live.turn;
     g_state_out[1] = g_live.ply;
     g_state_out[2] = g_live.winner;
@@ -243,7 +256,7 @@ BP_EXPORT uintptr_t wasm_game_get_state(void) {
     g_state_out[4] = HEX_N;
     g_state_out[5] = (g_live.ply == 1 && g_live.winner == 0) ? 1 : 0; // swap available
     g_state_out[6] = 0;
-    g_state_out[7] = (g_live.winner != 0 || g_live.ply >= HEX_CELLS) ? 1 : 0;
+    g_state_out[7] = (g_live.winner != 0 || g_live.stones >= HEX_CELLS) ? 1 : 0;
     for (int i = 0; i < HEX_CELLS; ++i) g_state_out[8 + i] = g_live.board[i];
     // Mark winning connected component cells for UI glow!
     int32_t* wmask = &g_state_out[8 + HEX_CELLS];
@@ -258,21 +271,24 @@ BP_EXPORT uintptr_t wasm_game_get_state(void) {
     return (uintptr_t)g_state_out;
 }
 
-BP_EXPORT int wasm_game_reset_mcts(int reuse) { return bp_mcts_reset_to_state(&g_live, reuse); }
+BP_EXPORT int wasm_game_reset_mcts(int reuse) { hex_ensure_live(); return bp_mcts_reset_to_state(&g_live, reuse); }
 
 BP_EXPORT void wasm_game_prepare_root_eval(void) {
+    hex_ensure_live();
     game_encode_planes(&g_live, g_batch_planes_u8);
     ctrl_pack_batch_planes_gpu(1);
 }
 
 BP_EXPORT int wasm_game_try_solver(int solver_mode) {
-    if (solver_mode <= 0 || g_live.winner != 0) return -1;
+    hex_ensure_live();
+    if (solver_mode <= 0 || g_live.winner != 0 || g_live.stones >= HEX_CELLS) return -1;
     // 1. Immediate 1-ply winning connection!
     int w1 = hex_find_one_ply_wins(&g_live, g_live.turn, 0, 0);
     if (w1 >= 0) return w1;
     // 2. If opponent has a unique 1-ply winning threat, block it immediately!
+    // Encode forced block as opp_wins[0] + HEX_CELLS so UI distinguishes block from 1-ply win!
     int opp_wins[HEX_CELLS], ocnt = 0;
     hex_find_one_ply_wins(&g_live, (uint8_t)(3 - g_live.turn), opp_wins, &ocnt);
-    if (ocnt == 1) return opp_wins[0];
+    if (ocnt == 1) return opp_wins[0] + HEX_CELLS;
     return -1;
 }

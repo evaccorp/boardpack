@@ -1,5 +1,5 @@
 // =============================================================================
-// BoardPack :: Go 9x9 Freestanding WASM Engine (Chinese / Tromp-Taylor, 7.5 Komi)
+// BoardPack :: Go 9x9 Freestanding WASM Engine (Chinese Area, 7.5 Komi, Simple Ko)
 // Links ctrl1_common.h + ctrl1_mcts.h (zero external imports!)
 // =============================================================================
 
@@ -123,7 +123,12 @@ static float go_score_black(const GameState* s) {
     return (float)(b_area - w_area) - GO_KOMI;
 }
 
+static inline int go_is_over(const GameState* s) {
+    return (s->passes >= 2 || s->ply >= 200) ? 1 : 0;
+}
+
 static int go_is_legal(const GameState* s, int act) {
+    if (go_is_over(s)) return 0;
     if (act == GO_PASS) return 1;
     if (act < 0 || act >= GO_PTS || act == s->ko_point) return 0;
     u128 bit = u128_bit(act);
@@ -149,6 +154,7 @@ static int go_is_legal(const GameState* s, int act) {
 }
 
 static int go_play(GameState* s, int act) {
+    if (go_is_over(s)) return 0;
     if (act == GO_PASS) {
         s->ko_point = -1;
         if (s->passes < 255) s->passes++;
@@ -225,6 +231,7 @@ static inline int game_is_terminal(const GameState* s, float* out_val) {
 }
 
 static inline int game_gen_moves(const GameState* s, uint32_t* out_moves) {
+    if (go_is_over(s)) return 0;
     u128 occ = u128_or(s->black, s->white);
     u128 emp = u128_xor(g_board_mask, occ);
     // Any empty intersection adjacent to another empty intersection is immediately legal (modulo ko)!
@@ -292,19 +299,29 @@ static inline void game_compute_priors(const GameState* s, int b, const uint32_t
 // Live Game State & JS Exports
 // -----------------------------------------------------------------------------
 static GameState g_live;
+static int       g_live_inited = 0;
 static int32_t   g_state_out[200];
+
+static inline void go_ensure_live(void) {
+    go_init_masks();
+    if (!g_live_inited) {
+        go_reset(&g_live);
+        g_live_inited = 1;
+    }
+}
 
 BP_EXPORT void wasm_game_reset(void) {
     go_reset(&g_live);
+    g_live_inited = 1;
 }
 
 BP_EXPORT int wasm_game_play(int act) {
-    go_init_masks();
+    go_ensure_live();
     return go_play(&g_live, act);
 }
 
 BP_EXPORT uintptr_t wasm_game_get_state(void) {
-    go_init_masks();
+    go_ensure_live();
     float sb = go_score_black(&g_live);
     float tv = 0.0f;
     int term = game_is_terminal(&g_live, &tv);
@@ -326,31 +343,37 @@ BP_EXPORT uintptr_t wasm_game_get_state(void) {
 }
 
 BP_EXPORT int wasm_game_reset_mcts(int reuse) {
+    go_ensure_live();
     return bp_mcts_reset_to_state(&g_live, reuse);
 }
 
 BP_EXPORT void wasm_game_prepare_root_eval(void) {
+    go_ensure_live();
     game_encode_planes(&g_live, g_batch_planes_u8);
     ctrl_pack_batch_planes_gpu(1);
 }
 
 // Returns packed solver action (>=0) or -1 if MCTS should search
 BP_EXPORT int wasm_game_try_solver(int solver_mode) {
-    if (solver_mode <= 0) return -1;
+    go_ensure_live();
+    if (solver_mode <= 0 || go_is_over(&g_live)) return -1;
     // 1. If opponent just passed and passing immediately wins by Chinese score, PASS!
     if (g_live.passes >= 1 && g_live.ply >= 24) {
         float sb = go_score_black(&g_live);
         float sm = (g_live.to_move == 1) ? sb : -sb;
         if (sm > 0.0f) return GO_PASS;
     }
-    // 2. If every legal board point is our own true simple eye, PASS!
-    int non_eye = 0;
-    for (int i = 0; i < GO_PTS; ++i) {
-        if (go_is_legal(&g_live, i) && !go_is_true_eye(&g_live, i, g_live.to_move)) {
-            ++non_eye;
-            break;
+    // 2. If no Ko is active and every legal board point is our own true simple eye, PASS!
+    // (When a Ko is active, filling a surplus eye can clear Ko and win the Ko fight.)
+    if (g_live.ko_point < 0) {
+        int non_eye = 0;
+        for (int i = 0; i < GO_PTS; ++i) {
+            if (go_is_legal(&g_live, i) && !go_is_true_eye(&g_live, i, g_live.to_move)) {
+                ++non_eye;
+                break;
+            }
         }
+        if (non_eye == 0) return GO_PASS;
     }
-    if (non_eye == 0) return GO_PASS;
     return -1;
 }

@@ -10,7 +10,7 @@ window.BoardAdapter = (() => {
   let pendingAnim = null;
 
   function formatMove(act) {
-    if (act === GO_PASS || act < 0 || act >= 81) return 'PASS';
+    if (!Number.isInteger(act) || act === GO_PASS || act < 0 || act >= 81) return 'PASS';
     const r = Math.floor(act / 9), c = act % 9;
     return COLS[c] + String(9 - r);
   }
@@ -74,8 +74,20 @@ window.BoardAdapter = (() => {
     reset();
   }
 
+  let animTimers = [];
+  let activeFxNodes = [];
+
+  function clearAllAnims() {
+    for (const id of animTimers) clearTimeout(id);
+    animTimers = [];
+    for (const node of activeFxNodes) node.remove();
+    activeFxNodes = [];
+    for (let i = 0; i < pts.length; i++) pts[i].pt.classList.remove('just-placed');
+  }
+
   function reset() {
     W.wasm_game_reset();
+    clearAllAnims();
     prevBoard = null;
     pendingAnim = null;
   }
@@ -124,7 +136,8 @@ window.BoardAdapter = (() => {
   }
 
   function playMove(act) {
-    const before = prevBoard ? prevBoard.slice() : null;
+    if (typeof act !== 'number' || !Number.isInteger(act) || act < 0 || act > GO_PASS) return { ok: false };
+    const before = prevBoard ? prevBoard.slice() : getState().board.slice();
     const ok = W.wasm_game_play(act);
     if (!ok) return { ok: false };
     const post = getState();
@@ -138,13 +151,21 @@ window.BoardAdapter = (() => {
       pendingAnim = null;
     }
     const soundType = act === GO_PASS ? 'pass' : (captured.length > 0 ? 'capture' : 'stone');
-    return { ok: true, notation: formatMove(act), soundType, soundMeta: { count: captured.length } };
+    return { ok: true, notation: formatMove(act), soundType, soundMeta: { count: captured.length }, fxHandled: act !== GO_PASS };
   }
 
   function replayHistory(moveIds) {
     reset();
-    for (const act of moveIds) W.wasm_game_play(act);
+    let applied = 0, ok = true;
+    for (const act of moveIds) {
+      if (typeof act !== 'number' || !Number.isInteger(act) || act < 0 || act > GO_PASS || !W.wasm_game_play(act)) {
+        ok = false; break;
+      }
+      applied++;
+    }
     pendingAnim = null;
+    getState();
+    return { ok, applied };
   }
 
   function render(state, uiCtx) {
@@ -189,7 +210,15 @@ window.BoardAdapter = (() => {
         pEl.classList.remove('just-placed');
         void pEl.offsetWidth;
         pEl.classList.add('just-placed');
-        setTimeout(() => pEl.classList.remove('just-placed'), 260);
+        animTimers.push(setTimeout(() => pEl.classList.remove('just-placed'), 260));
+        if (cbs && cbs.fx) {
+          const isW = state.board[anim.placedSq] === 2;
+          cbs.fx.burstEl(pEl, {
+            count: 8,
+            colors: isW ? ['#fffaf0', '#ffe4ee', '#fae09c'] : ['#fae09c', '#ffe4ee', '#d8d0c4'],
+            speed: 1.25, size: 2.3, life: 390, shape: 'mixed',
+          });
+        }
       }
       if (anim.captured.length > 0) {
         anim.captured.forEach((cap, idx) => {
@@ -200,14 +229,25 @@ window.BoardAdapter = (() => {
           const dly = Math.min(idx, 8) * 32;
           g.style.setProperty('--cap-delay', dly + 'ms');
           cPt.appendChild(g);
-          setTimeout(() => g.remove(), 520 + dly);
+          activeFxNodes.push(g);
+          animTimers.push(setTimeout(() => g.remove(), 520 + dly));
+          if (cbs && cbs.fx) {
+            cbs.fx.burstEl(cPt, {
+              delay: dly + 45,
+              count: 8,
+              colors: ['#ffe0eb', '#f5a8c4', '#9bf0c2', '#fff4d4'],
+              speed: 1.35, gravity: -0.04, vyBias: -1.05, size: 2.8, life: 680, shape: 'petal',
+            });
+          }
         });
         if (pEl) {
           const pop = document.createElement('div');
           pop.className = 'go-cap-pop';
+          if (anim.placedSq < 9) pop.style.top = '62%';
           pop.textContent = `+${anim.captured.length}`;
           pEl.appendChild(pop);
-          setTimeout(() => pop.remove(), 900);
+          activeFxNodes.push(pop);
+          animTimers.push(setTimeout(() => pop.remove(), 900));
         }
       }
     }
@@ -216,12 +256,23 @@ window.BoardAdapter = (() => {
   function prepareMctsReset(reuse) { return W.wasm_game_reset_mcts(reuse ? 1 : 0); }
   function prepareRootEval() { W.wasm_game_prepare_root_eval(); }
 
-  function trySolver(solverMode, state) {
+  function trySolver(solverMode, state, evalOneFn) {
     if (solverMode <= 0 || state.terminal) return { found: false };
     const act = W.wasm_game_try_solver(solverMode);
     if (act < 0) return { found: false };
-    const evalP1 = state.scoreB > 0 ? 0.96 : -0.96;
-    return { found: true, move: act, label: 'Auto-Pass (Winning/Eyes)', evalP1, marginText: state.scoreB >= 0 ? `B +${state.scoreB.toFixed(1)}` : `W +${Math.abs(state.scoreB).toFixed(1)}` };
+    const marginText = state.scoreB >= 0 ? `B +${state.scoreB.toFixed(1)}` : `W +${Math.abs(state.scoreB).toFixed(1)}`;
+    if (state.passes >= 1) {
+      const evalP1 = state.scoreB > 0 ? 0.99 : -0.99;
+      return { found: true, move: act, label: 'Auto-Pass (Wins Now)', evalP1, marginText };
+    }
+    let evalP1 = state.scoreB > 0 ? 0.5 : -0.5;
+    if (evalOneFn) {
+      prepareRootEval();
+      evalOneFn();
+      const qSide = new Float32Array(W.memory.buffer, W.wasm_get_ptr(104), 1)[0];
+      evalP1 = evalFromP1(Math.max(-0.99, Math.min(0.99, qSide)), state);
+    }
+    return { found: true, move: act, label: 'Auto-Pass (Eyes Only)', evalP1, marginText };
   }
 
   function evalFromP1(qSide, state) { return state.turn === 1 ? qSide : -qSide; }

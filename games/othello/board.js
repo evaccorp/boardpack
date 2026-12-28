@@ -52,7 +52,9 @@ window.BoardAdapter = (() => {
   function previewFlips(sq) {
     clearFlipPreview();
     if (!cbs.isHumanTurn()) return;
+    if (!Number.isInteger(sq) || sq < 0 || sq >= 64) return;
     const [my, opp] = myOpp();
+    if (((my | opp) & bit64(sq)) !== 0n) return;
     const fl = flipsBB(my, opp, sq);
     if (!fl) return;
     for (let i = 0; i < 64; i++) {
@@ -156,15 +158,20 @@ window.BoardAdapter = (() => {
   }
 
   function playMove(sq) {
+    if (!Number.isInteger(sq)) return { ok: false };
     const [my, opp] = myOpp();
-    if (sq < 0) {
-      if (legalBB(my, opp) !== 0n) return { ok: false };
+    if (sq === -1) {
+      if (legalBB(my, opp) !== 0n || legalBB(opp, my) === 0n) return { ok: false };
       turn = 3 - turn;
       pendingAnim = null;
+      clearFlipPreview();
       return { ok: true, notation: 'PASS', flippedCount: 0, soundType: 'pass' };
     }
+    if (sq < 0 || sq >= 64) return { ok: false };
+    if (((my | opp) & bit64(sq)) !== 0n) return { ok: false };
     const fl = flipsBB(my, opp, sq);
     if (!fl) return { ok: false };
+    clearFlipPreview();
     const pr = sq >> 3, pc = sq & 7;
     const flippedList = [];
     for (let i = 0; i < 64; i++) {
@@ -187,18 +194,27 @@ window.BoardAdapter = (() => {
       flippedCount: flippedList.length,
       soundType: 'place',
       soundMeta: { flipDelays: flippedList.map(x => x.delay) },
+      fxHandled: true,
     };
   }
 
   function replayHistory(moveIds) {
     reset();
-    for (const mv of moveIds) playMove(mv);
+    let applied = 0;
+    let ok = true;
+    for (const mv of moveIds) {
+      const r = playMove(mv);
+      if (!r || !r.ok) { ok = false; break; }
+      applied++;
+    }
     clearAllAnims();
     snapAllNext = true;
+    return { ok, applied };
   }
 
   function render(state, uiCtx) {
     feltEl.classList.toggle('show-mind', !!uiCtx.showMind);
+    if (!uiCtx.humanCanAct || state.terminal) clearFlipPreview();
     const anim = pendingAnim;
     pendingAnim = null;
     const snap = snapAllNext;
@@ -227,15 +243,35 @@ window.BoardAdapter = (() => {
         c.disc.classList.remove('no-anim');
         c.sqEl.classList.add('just-placed');
         animTimers.set(sq, setTimeout(() => clearCellAnim(sq), 280));
+        if (cbs && cbs.fx) {
+          cbs.fx.burstEl(c.sqEl, {
+            count: 9,
+            colors: isW ? ['#fffaf0', '#fae09c', '#7cebb0'] : ['#fae09c', '#7cebb0', '#d8d0c4'],
+            speed: 1.45, size: 2.5, life: 410, shape: 'mixed',
+          });
+        }
       } else if (anim && anim.flipped.has(sq) && has) {
         // Staggered radial 3D wave flip with mid-air hop & golden ring glint!
+        // Snap disc cleanly to its pre-flip face before starting the new wave so rapid re-flips never freeze sideways.
         const delay = anim.flipped.get(sq);
         clearCellAnim(sq);
+        c.disc.classList.add('no-anim');
+        c.disc.classList.toggle('is-white', !isW);
+        void c.sqEl.offsetWidth;
+        c.disc.classList.remove('no-anim');
         c.sqEl.style.setProperty('--flip-delay', delay + 'ms');
         c.sqEl.classList.add('flipping');
         void c.sqEl.offsetWidth;
         c.disc.classList.toggle('is-white', isW);
         animTimers.set(sq, setTimeout(() => clearCellAnim(sq), delay + 560));
+        if (cbs && cbs.fx) {
+          cbs.fx.burstEl(c.sqEl, {
+            delay: delay + 95,
+            count: 6,
+            colors: isW ? ['#fffaf0', '#fae09c', '#7cebb0'] : ['#fae09c', '#7cebb0', '#c8c4bc'],
+            speed: 1.35, size: 2.4, life: 420, shape: 'diamond',
+          });
+        }
       } else if (has) {
         c.disc.classList.toggle('is-white', isW);
       }
@@ -246,7 +282,7 @@ window.BoardAdapter = (() => {
       c.sqEl.classList.toggle('hint-sq', uiCtx.hintMove === sq);
 
       const md = uiCtx.mindMap ? uiCtx.mindMap.get(sq) : null;
-      if (md && legSet.has(sq)) {
+      if (!state.terminal && md && legSet.has(sq)) {
         c.mind.classList.add('has-data');
         const pct = Math.round(md.share * 100);
         c.mindPct.textContent = pct >= 1 ? (pct + '%') : '<1%';
@@ -287,13 +323,22 @@ window.BoardAdapter = (() => {
     const s32 = new Int32Array(W.memory.buffer, ptr, 5);
     if (s32[2] !== 1 || s32[0] < 0) return { found: false };
     const score = s32[1];
+    const scoreB = (state.turn === 1) ? score : -score;
     const nodes = (s32[3] >>> 0) + (s32[4] >>> 0) * 4294967296;
     const label = wdlOnly
-      ? `WDL ${score > 0 ? 'Win' : score < 0 ? 'Loss' : 'Draw'} (${nodes.toLocaleString()} nds)`
-      : `Exact ${score >= 0 ? '+' : ''}${score} (${nodes.toLocaleString()} nds)`;
+      ? `WDL ${scoreB > 0 ? 'Black Win' : scoreB < 0 ? 'White Win' : 'Draw'} (${nodes.toLocaleString()} nds)`
+      : `Exact ${scoreB >= 0 ? '+' : ''}${scoreB} (B) (${nodes.toLocaleString()} nds)`;
     const qSide = wdlOnly ? (score > 0 ? 0.99 : score < 0 ? -0.99 : 0) : Math.max(-0.99, Math.min(0.99, score / 24));
     const evalP1 = (state.turn === 1) ? qSide : -qSide;
-    return { found: true, move: s32[0], label, evalP1, marginText: wdlOnly ? (score > 0 ? 'Solved Win' : score < 0 ? 'Solved Loss' : 'Solved Draw') : `Exact ${score >= 0 ? '+' : ''}${score} discs` };
+    return {
+      found: true,
+      move: s32[0],
+      label,
+      evalP1,
+      marginText: wdlOnly
+        ? (scoreB > 0 ? 'Solved Black Win' : scoreB < 0 ? 'Solved White Win' : 'Solved Draw')
+        : `Exact ${scoreB >= 0 ? '+' : ''}${scoreB} discs (B)`,
+    };
   }
 
   function evalFromP1(qSide, state) { return state.turn === 1 ? qSide : -qSide; }

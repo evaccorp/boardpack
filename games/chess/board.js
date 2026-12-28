@@ -53,11 +53,23 @@ window.BoardAdapter = (() => {
 
   let W, cfg, mountEl, cbs;
   let boardEl, mindSvgEl, cT, cB, cL, cR;
-  let sqEls = []; // indexed by visual slot 0..63 (top-left to bottom-right)
+  let sqEls = []; // indexed by visual slot 0..63 ({ el, pieceEl, ovEl, fxEl })
+  const renderedPieces = new Int32Array(64).fill(-1);
+  let fxTimers = [];
   let selectedSq = -1;
   let flipped = false;
   let cachedState = null;
   let pendingAnim = null;
+
+  function clearFx() {
+    for (const id of fxTimers) clearTimeout(id);
+    fxTimers = [];
+    for (let i = 0; i < sqEls.length; i++) {
+      sqEls[i].fxEl.innerHTML = '';
+      const p = sqEls[i].pieceEl.querySelector('.ch-piece');
+      if (p) { p.style.transition = ''; p.style.transform = ''; p.style.zIndex = ''; }
+    }
+  }
 
   function sqToVisIdx(sq) {
     const rank = sq >> 3, file = sq & 7;
@@ -74,7 +86,7 @@ window.BoardAdapter = (() => {
   const sqName = (sq) => FILES[sq & 7] + String((sq >> 3) + 1);
 
   function formatMove(m) {
-    if (m === null || m === undefined || m <= 0) return '—';
+    if (typeof m !== 'number' || !Number.isInteger(m) || m <= 0 || m > 0xFFFF) return '—';
     const fl = mvFl(m);
     if (fl === 2) return 'O-O';
     if (fl === 3) return 'O-O-O';
@@ -106,9 +118,19 @@ window.BoardAdapter = (() => {
     return [vc * 100 + 50, vr * 100 + 50];
   }
 
+  function hidePromoPicker() {
+    const ov = document.getElementById('promoOverlay');
+    if (ov) ov.classList.remove('visible');
+  }
+  function clearSelection() {
+    selectedSq = -1;
+    hidePromoPicker();
+  }
+
   function showPromoPicker(promoMoves, color) {
     const ov = document.getElementById('promoOverlay');
     const row = document.getElementById('promoChoices');
+    if (!ov || !row) return;
     row.innerHTML = '';
     // Order Q, R, B, N
     const order = [3, 2, 1, 0];
@@ -120,12 +142,29 @@ window.BoardAdapter = (() => {
       btn.title = 'Promote to ' + ['Knight','Bishop','Rook','Queen'][pIdx];
       btn.innerHTML = pieceSvg(color, PROMO_PT[pIdx]);
       btn.addEventListener('click', () => {
-        ov.classList.remove('visible');
+        hidePromoPicker();
         selectedSq = -1;
+        if (!cbs.isHumanTurn()) { cbs.requestRender(); return; }
         cbs.onHumanMove(mv);
       });
       row.appendChild(btn);
     }
+    const cancelBtn = document.createElement('button');
+    cancelBtn.className = 'promo-choice promo-cancel';
+    cancelBtn.title = 'Cancel promotion (Esc)';
+    cancelBtn.style.gridColumn = '1 / -1';
+    cancelBtn.style.aspectRatio = 'auto';
+    cancelBtn.style.padding = '7px 10px';
+    cancelBtn.style.fontSize = '0.78rem';
+    cancelBtn.style.fontWeight = '600';
+    cancelBtn.style.color = '#d8c7a6';
+    cancelBtn.textContent = '✕ Cancel (Esc)';
+    cancelBtn.addEventListener('click', () => {
+      hidePromoPicker();
+      selectedSq = -1;
+      cbs.requestRender();
+    });
+    row.appendChild(cancelBtn);
     ov.classList.add('visible');
   }
 
@@ -181,11 +220,38 @@ window.BoardAdapter = (() => {
       const vr = i >> 3, vc = i & 7;
       const el = document.createElement('div');
       el.className = 'ch-sq ' + (((vr + vc) & 1) === 0 ? 'light' : 'dark');
+      const pieceEl = document.createElement('div');
+      pieceEl.style.cssText = 'position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;pointer-events:none;z-index:4;';
+      const ovEl = document.createElement('div');
+      ovEl.style.cssText = 'position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;z-index:6;';
+      const fxEl = document.createElement('div');
+      fxEl.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:7;';
+      el.appendChild(pieceEl);
+      el.appendChild(ovEl);
+      el.appendChild(fxEl);
       el.addEventListener('click', () => onSquareClick(i));
       boardEl.insertBefore(el, mindSvgEl);
-      sqEls.push(el);
+      sqEls.push({ el, pieceEl, ovEl, fxEl });
     }
     updateCoords();
+    const promoOv = document.getElementById('promoOverlay');
+    if (promoOv) {
+      promoOv.addEventListener('click', (e) => {
+        if (e.target === promoOv) {
+          hidePromoPicker();
+          selectedSq = -1;
+          cbs.requestRender();
+        }
+      });
+    }
+    document.addEventListener('keydown', (e) => {
+      const ov = document.getElementById('promoOverlay');
+      if (e.key === 'Escape' && ov && ov.classList.contains('visible')) {
+        hidePromoPicker();
+        selectedSq = -1;
+        cbs.requestRender();
+      }
+    });
     reset();
   }
 
@@ -193,7 +259,10 @@ window.BoardAdapter = (() => {
     W.wasm_game_reset();
     selectedSq = -1;
     pendingAnim = null;
-    document.getElementById('promoOverlay')?.classList.remove('visible');
+    renderedPieces.fill(-1);
+    clearFx();
+    hidePromoPicker();
+    getState();
   }
 
   function getState() {
@@ -215,7 +284,7 @@ window.BoardAdapter = (() => {
     for (let i = 0; i < nm; i++) legalMoves.push(s[74 + i] >>> 0);
 
     const terminal = status !== 0;
-    let winner = 0, goTitle = 'Draw', goScore = '½ — ½', goSub = 'Drawn by stalemate, repetition, or 50-move rule.';
+    let winner = 0, goTitle = 'Draw', goScore = '½ — ½', goSub = 'Drawn by stalemate, insufficient material, repetition, or 50-move rule.';
     if (status === 1) { winner = 1; goTitle = 'White Wins'; goScore = '1 — 0'; goSub = 'Checkmate! White wins the match.'; }
     else if (status === 2) { winner = 2; goTitle = 'Black Wins'; goScore = '0 — 1'; goSub = 'Checkmate! Black wins the match.'; }
 
@@ -237,11 +306,14 @@ window.BoardAdapter = (() => {
   }
 
   function playMove(mv) {
-    const prevMb = cachedState ? cachedState.mailbox.slice() : null;
+    if (typeof mv !== 'number' || !Number.isInteger(mv) || mv <= 0 || mv > 0xFFFF) return { ok: false };
+    const preSt = cachedState || getState();
+    const prevMb = preSt.mailbox.slice();
     const u = mv >>> 0;
     const ok = W.wasm_game_play(u);
     if (!ok) return { ok: false };
     selectedSq = -1;
+    hidePromoPicker();
     const fr = mvFrom(u), to = mvTo(u), fl = mvFl(u);
     const isCap = mvIsCap(u), isPromo = mvIsPromo(u);
     const isCastle = (fl === 2 || fl === 3);
@@ -250,44 +322,73 @@ window.BoardAdapter = (() => {
     const rookFr = isCastle ? (fl === 2 ? fr + 3 : fr - 4) : -1;
     const rookTo = isCastle ? (fl === 2 ? fr + 1 : fr - 1) : -1;
     const post = getState();
-    pendingAnim = { fr, to, isCastle, rookFr, rookTo, capSq: (isCap && capPiece !== 6) ? capSq : -1, capPiece };
+    pendingAnim = { fr, to, isCastle, isPromo, inChk: post.inChk, rookFr, rookTo, capSq: (isCap && capPiece !== 6) ? capSq : -1, capPiece };
     const soundType = isPromo ? 'promote' : (isCastle ? 'castle' : (isCap ? 'capture' : 'place'));
-    return { ok: true, notation: formatMove(u), isCapture: isCap, soundType, soundMeta: { check: post.inChk } };
+    return { ok: true, notation: formatMove(u), isCapture: isCap, soundType, soundMeta: { check: post.inChk }, fxHandled: true };
   }
 
   function replayHistory(moveIds) {
     reset();
-    for (const mv of moveIds) W.wasm_game_play(mv >>> 0);
+    let applied = 0, ok = true;
+    for (const mv of moveIds) {
+      if (typeof mv !== 'number' || !Number.isInteger(mv) || mv <= 0 || mv > 0xFFFF || !W.wasm_game_play(mv >>> 0)) {
+        ok = false; break;
+      }
+      applied++;
+    }
     pendingAnim = null;
+    getState();
+    return { ok, applied };
   }
 
   function glidePiece(fromSq, toSq) {
     const fVis = sqToVisIdx(fromSq), tVis = sqToVisIdx(toSq);
-    const piece = sqEls[tVis]?.querySelector('.ch-piece');
-    if (!piece) return;
-    const dx = ((fVis & 7) - (tVis & 7)) * 100;
-    const dy = ((fVis >> 3) - (tVis >> 3)) * 100;
+    const fCell = sqEls[fVis], tCell = sqEls[tVis];
+    const piece = tCell?.pieceEl.querySelector('.ch-piece');
+    if (!piece || !fCell) return;
+    const frR = fCell.el.getBoundingClientRect();
+    const toR = tCell.el.getBoundingClientRect();
+    let xStr, yStr;
+    if (toR.width > 1 && toR.height > 1) {
+      xStr = `${(frR.left - toR.left).toFixed(1)}px`;
+      yStr = `${(frR.top - toR.top).toFixed(1)}px`;
+    } else {
+      xStr = `${(((fVis & 7) - (tVis & 7)) * (100 / 0.86)).toFixed(1)}%`;
+      yStr = `${(((fVis >> 3) - (tVis >> 3)) * (100 / 0.86)).toFixed(1)}%`;
+    }
     piece.style.transition = 'none';
-    piece.style.transform = `translate(${dx}%, ${dy}%) scale(1.08)`;
+    piece.style.transform = `translate(${xStr}, ${yStr}) scale(1.08)`;
     piece.style.zIndex = '9';
     void piece.offsetWidth;
     piece.style.transition = 'transform 0.22s cubic-bezier(0.22, 1, 0.36, 1)';
-    piece.style.transform = 'translate(0%, 0%) scale(1)';
-    setTimeout(() => {
+    piece.style.transform = 'translate(0px, 0px) scale(1)';
+    fxTimers.push(setTimeout(() => {
       if (piece.isConnected) { piece.style.transition = ''; piece.style.transform = ''; piece.style.zIndex = ''; }
-    }, 240);
+    }, 240));
   }
 
   function render(state, uiCtx) {
     const anim = pendingAnim;
     pendingAnim = null;
+    if (!uiCtx.humanCanAct || state.terminal) {
+      selectedSq = -1;
+      hidePromoPicker();
+    }
     const wantFlip = (uiCtx.gameMode === 'p2');
-    if (wantFlip !== flipped) { flipped = wantFlip; updateCoords(); }
+    let forcePieces = false;
+    if (wantFlip !== flipped) {
+      flipped = wantFlip;
+      forcePieces = true;
+      renderedPieces.fill(-1);
+      clearFx();
+      updateCoords();
+    }
 
-    const lastFr = (uiCtx.lastMove && uiCtx.lastMove > 0) ? mvFrom(uiCtx.lastMove) : -1;
-    const lastTo = (uiCtx.lastMove && uiCtx.lastMove > 0) ? mvTo(uiCtx.lastMove) : -1;
-    const hintFr = (uiCtx.hintMove && uiCtx.hintMove > 0) ? mvFrom(uiCtx.hintMove) : -1;
-    const hintTo = (uiCtx.hintMove && uiCtx.hintMove > 0) ? mvTo(uiCtx.hintMove) : -1;
+    const validMv = (m) => (typeof m === 'number' && Number.isInteger(m) && m > 0 && m <= 0xFFFF);
+    const lastFr = validMv(uiCtx.lastMove) ? mvFrom(uiCtx.lastMove) : -1;
+    const lastTo = validMv(uiCtx.lastMove) ? mvTo(uiCtx.lastMove) : -1;
+    const hintFr = validMv(uiCtx.hintMove) ? mvFrom(uiCtx.hintMove) : -1;
+    const hintTo = validMv(uiCtx.hintMove) ? mvTo(uiCtx.hintMove) : -1;
     const stmColor = state.turn === 1 ? 0 : 1;
     const chkSq = state.inChk ? (stmColor === 0 ? state.wkSq : state.bkSq) : -1;
 
@@ -318,7 +419,8 @@ window.BoardAdapter = (() => {
 
     for (let vis = 0; vis < 64; vis++) {
       const sq = visToSq(vis);
-      const el = sqEls[vis];
+      const cell = sqEls[vis];
+      const el = cell.el;
       const pc = state.mailbox[sq];
       const vr = vis >> 3, vc = vis & 7;
       const isLight = ((vr + vc) & 1) === 0;
@@ -334,31 +436,61 @@ window.BoardAdapter = (() => {
         + (sq === hintFr ? ' hint-fr' : '')
         + (sq === hintTo ? ' hint-to' : '');
 
-      let html = '';
-      if (pc !== 6) html += pieceSvg((pc >> 3) & 1, pc & 7);
-      if (isTarget) html += targetMap.get(sq) ? '<div class="ch-cap-ring"></div>' : '<div class="ch-dot"></div>';
+      const isAnimDest = !!(anim && (sq === anim.to || (anim.isCastle && sq === anim.rookTo)));
+      if (forcePieces || isAnimDest || renderedPieces[vis] !== pc) {
+        renderedPieces[vis] = pc;
+        cell.pieceEl.innerHTML = (pc !== 6) ? pieceSvg((pc >> 3) & 1, pc & 7) : '';
+      }
+
+      let ovHtml = '';
+      if (isTarget) ovHtml += targetMap.get(sq) ? '<div class="ch-cap-ring"></div>' : '<div class="ch-dot"></div>';
       if (uiCtx.showMind && destMind.has(sq)) {
         const pct = Math.round(destMind.get(sq) * 100);
-        if (pct >= 4) html += `<div class="ch-mind-tag">${pct}%</div>`;
+        if (pct >= 4) ovHtml += `<div class="ch-mind-tag">${pct}%</div>`;
       }
-      el.innerHTML = html;
+      cell.ovEl.innerHTML = ovHtml;
     }
 
-    // Play crisp piece glide, castling rook slide & capture dissolve animations
+    // Play crisp piece glide, castling rook slide & capture dissolve animations in non-wiped FX slots
     if (anim) {
       glidePiece(anim.fr, anim.to);
       if (anim.isCastle) glidePiece(anim.rookFr, anim.rookTo);
       if (anim.capSq >= 0 && anim.capPiece !== 6) {
-        const capEl = sqEls[sqToVisIdx(anim.capSq)];
-        if (capEl) {
+        const capCell = sqEls[sqToVisIdx(anim.capSq)];
+        if (capCell) {
           const ring = document.createElement('div');
           ring.className = 'ch-cap-burst';
           const ghost = document.createElement('div');
           ghost.className = 'ch-cap-ghost';
           ghost.innerHTML = pieceSvg((anim.capPiece >> 3) & 1, anim.capPiece & 7);
-          capEl.appendChild(ring);
-          capEl.appendChild(ghost);
-          setTimeout(() => { ring.remove(); ghost.remove(); }, 400);
+          capCell.fxEl.appendChild(ring);
+          capCell.fxEl.appendChild(ghost);
+          fxTimers.push(setTimeout(() => { ring.remove(); ghost.remove(); }, 400));
+        }
+      }
+      if (cbs && cbs.fx) {
+        const toCell = sqEls[sqToVisIdx(anim.to)];
+        if (anim.isPromo && toCell) {
+          cbs.fx.burstEl(toCell.el, {
+            delay: 95, count: 22, colors: ['#fae09c', '#fff4d4', '#f2b84b', '#7cebb0'],
+            speed: 2.35, size: 3.3, life: 680, shape: 'diamond',
+            ring: { color: '#f7dc8e', radius: 38, width: 2.2 },
+          });
+        } else if (anim.capSq >= 0) {
+          const capCell = sqEls[sqToVisIdx(anim.capSq)];
+          if (capCell) {
+            cbs.fx.burstEl(capCell.el, {
+              delay: 85, count: 16, colors: ['#fae09c', '#ff9d66', '#fff2d0'],
+              speed: 2.15, size: 3.1, life: 540, shape: 'mixed',
+              ring: { color: '#f2c268', radius: 34, width: 2.0 },
+            });
+          }
+        } else if (anim.isCastle) {
+          const rkCell = sqEls[sqToVisIdx(anim.rookTo)];
+          if (toCell) cbs.fx.burstEl(toCell.el, { delay: 90, count: 10, colors: ['#fae09c', '#fff4d4'], speed: 1.5, size: 2.6, life: 480, shape: 'diamond' });
+          if (rkCell) cbs.fx.burstEl(rkCell.el, { delay: 120, count: 10, colors: ['#fae09c', '#fff4d4'], speed: 1.5, size: 2.6, life: 480, shape: 'diamond' });
+        } else if (toCell) {
+          cbs.fx.burstEl(toCell.el, { delay: 95, count: 7, colors: ['#f5e6c8', '#fae09c'], speed: 1.15, size: 2.3, life: 360, shape: 'dust' });
         }
       }
     }
@@ -431,7 +563,7 @@ window.BoardAdapter = (() => {
   }
 
   return {
-    init, reset, getState, playMove, replayHistory, render, formatMove,
+    init, reset, getState, playMove, replayHistory, render, formatMove, clearSelection,
     prepareMctsReset, prepareRootEval, trySolver, evalFromP1, formatMargin, runParityTest,
   };
 })();
