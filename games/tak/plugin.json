@@ -9,7 +9,7 @@
   "extra_css": "board.css",
   "default_checkpoint": "model.ctrl1",
   "default_model_name": "Poincaré H3",
-  "mcts_max_legal": 384,
+  "mcts_max_legal": 640,
   "unsigned_moves": true,
   "p1_label": "Ivory",
   "p2_label": "Ebony",

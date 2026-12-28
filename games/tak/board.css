@@ -65,11 +65,36 @@
   color: var(--gold-bright);
   box-shadow: 0 0 10px rgba(223, 182, 107, 0.18);
 }
+.tak-pbtn.hint-pbtn {
+  border-color: #67f0a6;
+  box-shadow: 0 0 12px rgba(70, 214, 138, 0.55);
+  color: #c9ffe0;
+}
 .tak-pbtn:disabled { opacity: 0.35; cursor: not-allowed; }
 .tak-pbtn .cnt {
   font-family: var(--mono);
   font-size: 0.67rem;
   opacity: 0.85;
+}
+
+.tak-swatch {
+  display: inline-block;
+  width: 14px;
+  height: 10px;
+  border-radius: 3px;
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+.tak-swatch.sm { width: 10px; height: 8px; margin-right: 4px; }
+.tak-swatch.w {
+  background: linear-gradient(145deg, #fffdf8, #d4bc92);
+  border: 1px solid #7d5d36;
+  box-shadow: 0 1.5px 0 #9c7d52;
+}
+.tak-swatch.b {
+  background: linear-gradient(145deg, #524944, #141110);
+  border: 1px solid #d4ae6a;
+  box-shadow: 0 1.5px 0 #090706;
 }
 
 .tak-swap-banner {
@@ -78,12 +103,13 @@
   gap: 6px;
   padding: 4px 10px;
   border-radius: 8px;
-  background: linear-gradient(90deg, rgba(223, 182, 107, 0.22), rgba(223, 182, 107, 0.08));
-  border: 1px solid rgba(242, 207, 136, 0.55);
+  background: linear-gradient(90deg, rgba(223, 182, 107, 0.24), rgba(223, 182, 107, 0.10));
+  border: 1px solid rgba(242, 207, 136, 0.62);
   color: var(--gold-bright);
-  font-size: 0.74rem;
+  font-size: 0.73rem;
   font-weight: 600;
 }
+.tak-swap-banner strong { color: #fff6db; }
 
 .tak-hint-lbl {
   font-size: 0.70rem;
@@ -113,10 +139,16 @@
   border-color: rgba(242, 166, 90, 0.68);
   color: #ffe3ba;
 }
-.tak-ctx-bar.welcome-tip {
-  background: rgba(46, 33, 21, 0.85);
-  border-color: rgba(223, 182, 107, 0.42);
+.tak-ctx-bar.welcome-tip,
+.tak-ctx-bar.swap-tip {
+  background: rgba(52, 36, 18, 0.88);
+  border-color: rgba(242, 207, 136, 0.52);
   color: var(--cream);
+}
+.tak-ctx-bar.hint-tip {
+  background: rgba(18, 56, 36, 0.86);
+  border-color: rgba(103, 240, 166, 0.68);
+  color: #e6fff0;
 }
 .tak-carry-pills {
   display: inline-flex;
@@ -211,6 +243,15 @@
 }
 .tak-sq.clickable { cursor: pointer; }
 .tak-sq.clickable:hover { filter: brightness(1.07); }
+.tak-sq.last-sq {
+  box-shadow: inset 0 0 0 2.5px rgba(214, 152, 54, 0.82);
+}
+.tak-sq.hint-sq {
+  box-shadow: inset 0 0 0 3.5px #46c884, inset 0 0 18px rgba(70, 200, 132, 0.55);
+}
+.tak-sq.step-path {
+  box-shadow: inset 0 0 0 2.5px rgba(242, 207, 136, 0.85), inset 0 0 12px rgba(242, 207, 136, 0.25);
+}
 .tak-sq.selected {
   box-shadow: inset 0 0 0 3px #f2cf88, inset 0 0 18px rgba(242, 207, 136, 0.48);
   z-index: 5;
@@ -218,15 +259,6 @@
 .tak-sq.step-target {
   box-shadow: inset 0 0 0 3px #5ae098, inset 0 0 18px rgba(70, 200, 132, 0.42);
   cursor: pointer;
-}
-.tak-sq.step-path {
-  box-shadow: inset 0 0 0 2.5px rgba(242, 207, 136, 0.85), inset 0 0 12px rgba(242, 207, 136, 0.25);
-}
-.tak-sq.last-sq {
-  box-shadow: inset 0 0 0 2.5px rgba(214, 152, 54, 0.82);
-}
-.tak-sq.hint-sq {
-  box-shadow: inset 0 0 0 3.5px #46c884, inset 0 0 18px rgba(70, 200, 132, 0.55);
 }
 .tak-sq.win-road {
   background: radial-gradient(circle at 50% 50%, #fff0b3 0%, #e0ab43 78%, #a67118 100%) !important;
@@ -349,6 +381,149 @@
   font-weight: 700;
   z-index: 11;
   pointer-events: none;
+}
+
+/* Live Hover Ghost Preview (shows exact piece & opponent color on Turn 1 Swap!) */
+.tak-ghost {
+  position: relative;
+  width: 78%;
+  height: 78%;
+  pointer-events: none;
+  opacity: 0;
+  transform: scale(0.90) translateY(-4%);
+  transition: opacity 0.13s ease, transform 0.13s ease;
+  z-index: 5;
+}
+.tak-sq.clickable:hover .tak-ghost {
+  opacity: 0.56;
+  transform: scale(0.98) translateY(0);
+}
+.tak-ghost.hinted {
+  opacity: 0.58;
+  transform: scale(0.96) translateY(0);
+}
+.tak-ghost-opp {
+  position: absolute;
+  left: 50%;
+  bottom: 24%;
+  transform: translateX(-50%);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(18, 12, 8, 0.88);
+  border: 1px solid rgba(242, 207, 136, 0.72);
+  color: #ffe8a8;
+  font-family: var(--mono);
+  font-size: 0.54rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  z-index: 12;
+}
+
+/* Directional Slide Wake & Hint Arrow SVG + Floating Gliding Stack FX Layer */
+.tak-arrow-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 13;
+}
+#takWakeG.fading {
+  animation: takWakeFade 0.9s ease-out forwards;
+}
+@keyframes takWakeFade {
+  0% { opacity: 1; }
+  55% { opacity: 0.85; }
+  100% { opacity: 0; }
+}
+.tak-fx-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 15;
+}
+.tak-glider {
+  position: absolute;
+  width: 20%;
+  height: 20%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: left 0.145s cubic-bezier(0.24, 0.9, 0.34, 1), top 0.145s cubic-bezier(0.24, 0.9, 0.34, 1), transform 0.14s ease, opacity 0.16s ease;
+  filter: drop-shadow(0 9px 10px rgba(0, 0, 0, 0.58));
+  z-index: 16;
+}
+.tak-glider.lifted {
+  transform: translateY(-9%) scale(1.09);
+}
+.tak-glider.done {
+  opacity: 0;
+  transform: translateY(0) scale(0.95);
+}
+.tak-fx-pop {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(20, 14, 9, 0.92);
+  border: 1px solid #f7da8c;
+  color: #fff2c6;
+  font-family: var(--mono);
+  font-size: 0.64rem;
+  font-weight: 700;
+  white-space: nowrap;
+  z-index: 18;
+  animation: takFxPop 0.65s ease-out forwards;
+}
+.tak-fx-pop.swap {
+  border-color: #f4c96b;
+  color: #ffe8a8;
+  animation-duration: 0.92s;
+}
+.tak-fx-pop.crush {
+  background: rgba(88, 30, 12, 0.95);
+  border-color: #ffcf72;
+  color: #fff4c2;
+  box-shadow: 0 0 12px rgba(255, 198, 86, 0.7);
+  animation-duration: 0.85s;
+}
+@keyframes takFxPop {
+  0% { transform: translate(-50%, 0) scale(0.76); opacity: 0; }
+  20% { transform: translate(-50%, -8px) scale(1.06); opacity: 1; }
+  75% { transform: translate(-50%, -18px) scale(1.0); opacity: 1; }
+  100% { transform: translate(-50%, -26px) scale(0.94); opacity: 0; }
+}
+
+/* Explicit On-Board Hint Badges (SWAP / FLAT / WALL / CAP / PICK N / +d) */
+.tak-hint-pill {
+  position: absolute;
+  left: 50%;
+  top: 5px;
+  transform: translateX(-50%);
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(14, 64, 38, 0.94);
+  border: 1.4px solid #7ef5b4;
+  color: #eafff2;
+  font-family: var(--mono);
+  font-size: 0.60rem;
+  font-weight: 700;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.55);
+  z-index: 14;
+  pointer-events: none;
+}
+.tak-hint-pill.origin {
+  background: rgba(58, 38, 12, 0.94);
+  border-color: #f7dc8e;
+  color: #fff3c6;
+}
+.tak-hint-pill.drop {
+  background: rgba(20, 96, 56, 0.95);
+  border-color: #9df8c8;
+  color: #ffffff;
 }
 
 .tak-mind-tag {

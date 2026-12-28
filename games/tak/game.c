@@ -10,15 +10,15 @@
 //     Flat Count when reserves empty or all 25 squares occupied.
 //   - Built-in 1-ply Road Win ("Tinue/Tak!") & Tak-threat tactical solver!
 // =============================================================================
-#define BP_GAME_UI_INTS 440
+#define BP_GAME_UI_INTS 704
 #include "bp_sdk.h"
 
 #define TAK_N          5
 #define TAK_CELLS      25
 #define TAK_INIT_ST    21
 #define TAK_INIT_CAP   1
-#define TAK_MAX_STACK  28
-#define GAME_MAX_LEGAL 384
+#define TAK_MAX_STACK  43
+#define GAME_MAX_LEGAL 640
 #define BP_CUSTOM_PRIORS
 #define BP_HAS_SOLVER
 
@@ -83,7 +83,7 @@ static void tak_init_tables(void) {
 }
 
 typedef struct {
-    uint32_t stack[TAK_CELLS];  // bit i (0..h-1): color (0=White/P1, 1=Black/P2), bottom=0, top=h-1
+    uint64_t stack[TAK_CELLS];  // bit i (0..h-1): color (0=White/P1, 1=Black/P2), bottom=0, top=h-1
     uint8_t  height[TAK_CELLS]; // 0..TAK_MAX_STACK
     uint8_t  top_pt[TAK_CELLS]; // PT_FLAT / PT_WALL / PT_CAP (meaningful when height>0)
     uint8_t  stones[2];         // remaining flat/wall stones [0]=P1, [1]=P2
@@ -97,7 +97,7 @@ typedef struct {
 } GameState;
 
 static inline uint8_t tak_top_col(const GameState* s, int sq) {
-    return (uint8_t)((s->stack[sq] >> (s->height[sq] - 1)) & 1u);
+    return (uint8_t)((s->stack[sq] >> (s->height[sq] - 1)) & 1ULL);
 }
 
 static inline uint32_t tak_road_mask_for(const GameState* s, uint8_t col) {
@@ -127,7 +127,17 @@ static int tak_check_road(uint32_t m, uint32_t* out_chain) {
             vis = nxt;
         }
         if (vis & ROW4) {
-            if (out_chain) *out_chain = vis;
+            if (out_chain) {
+                uint32_t rev = vis & ROW4;
+                for (;;) {
+                    uint32_t nxt = rev
+                        | ((rev << 5) & vis) | ((rev >> 5) & vis)
+                        | (((rev & NOT_C4) << 1) & vis) | (((rev & NOT_C0) >> 1) & vis);
+                    if (nxt == rev) break;
+                    rev = nxt;
+                }
+                *out_chain = rev;
+            }
             return 1;
         }
     }
@@ -143,7 +153,17 @@ static int tak_check_road(uint32_t m, uint32_t* out_chain) {
             vis = nxt;
         }
         if (vis & COL4) {
-            if (out_chain) *out_chain = vis;
+            if (out_chain) {
+                uint32_t rev = vis & COL4;
+                for (;;) {
+                    uint32_t nxt = rev
+                        | ((rev << 5) & vis) | ((rev >> 5) & vis)
+                        | (((rev & NOT_C4) << 1) & vis) | (((rev & NOT_C0) >> 1) & vis);
+                    if (nxt == rev) break;
+                    rev = nxt;
+                }
+                *out_chain = rev;
+            }
             return 1;
         }
     }
@@ -209,6 +229,7 @@ static int game_is_terminal(const GameState* s, float* out_val) {
 }
 
 static int tak_slide_legal(const GameState* s, int fr, int dir, int cnt, uint32_t dmask) {
+    if (fr < 0 || fr >= TAK_CELLS || dir < 0 || dir >= 4) return 0;
     int h = s->height[fr];
     if (h <= 0 || tak_top_col(s, fr) != s->turn) return 0;
     if (cnt < 1 || cnt > 5 || cnt > h) return 0;
@@ -217,7 +238,8 @@ static int tak_slide_legal(const GameState* s, int fr, int dir, int cnt, uint32_
     int rem = cnt;
     uint8_t top_is_cap = (s->top_pt[fr] == PT_CAP);
 
-    for (int step = 0; step < 4 && rem > 0; ++step) {
+    int step = 0;
+    for (; step < 4 && rem > 0; ++step) {
         int drop = (int)((dmask >> (step * 3)) & 7u);
         if (drop <= 0 || drop > rem) return 0;
         r += dr; c += dc;
@@ -234,7 +256,9 @@ static int tak_slide_legal(const GameState* s, int fr, int dir, int cnt, uint32_
             }
         }
     }
-    return (rem == 0) ? 1 : 0;
+    if (rem != 0) return 0;
+    if (step < 4 && (dmask >> (step * 3)) != 0u) return 0;
+    return 1;
 }
 
 static int game_gen_moves(const GameState* s, uint32_t* out_moves) {
@@ -291,6 +315,7 @@ static int game_apply_move(GameState* s, uint32_t mv) {
     uint8_t mover = s->turn;
 
     if (!MV_IS_SLIDE(mv)) {
+        if ((mv & ~0x0003001Fu) != 0u) return 0;
         int sq = MV_PLACE_SQ(mv);
         uint8_t pt = MV_PLACE_PT(mv);
         if (sq < 0 || sq >= TAK_CELLS || s->height[sq] != 0) return 0;
@@ -299,7 +324,7 @@ static int game_apply_move(GameState* s, uint32_t mv) {
             uint8_t placed_col = (uint8_t)(1 - mover);
             if (s->stones[placed_col] == 0) return 0;
             s->stones[placed_col] -= 1;
-            s->stack[sq] = (uint32_t)placed_col;
+            s->stack[sq] = (uint64_t)placed_col;
             s->height[sq] = 1;
             s->top_pt[sq] = PT_FLAT;
         } else {
@@ -312,27 +337,27 @@ static int game_apply_move(GameState* s, uint32_t mv) {
             } else {
                 return 0;
             }
-            s->stack[sq] = (uint32_t)mover;
+            s->stack[sq] = (uint64_t)mover;
             s->height[sq] = 1;
             s->top_pt[sq] = pt;
         }
         s->last_fr = (int8_t)sq;
         s->last_to = (int8_t)sq;
     } else {
-        if (s->ply < 2) return 0;
+        if (s->ply < 2 || (mv & ~0x013FFFFFu) != 0u) return 0;
         int fr = MV_SL_FR(mv), dir = MV_SL_DIR(mv), cnt = MV_SL_CNT(mv);
         uint32_t dmask = MV_SL_DMASK(mv);
         if (!tak_slide_legal(s, fr, dir, cnt, dmask)) return 0;
 
         int h = s->height[fr];
-        uint32_t carried = s->stack[fr] >> (h - cnt);
+        uint64_t carried = s->stack[fr] >> (h - cnt);
         uint8_t carried_top_pt = s->top_pt[fr];
         s->height[fr] = (uint8_t)(h - cnt);
         if (s->height[fr] == 0) {
-            s->stack[fr] = 0u;
+            s->stack[fr] = 0ULL;
             s->top_pt[fr] = PT_FLAT;
         } else {
-            s->stack[fr] &= (1u << s->height[fr]) - 1u;
+            s->stack[fr] &= (1ULL << s->height[fr]) - 1ULL;
             s->top_pt[fr] = PT_FLAT; // Uncovered buried stone is ALWAYS a Flat Stone!
         }
 
@@ -343,7 +368,7 @@ static int game_apply_move(GameState* s, uint32_t mv) {
             int drop = (int)((dmask >> (step * 3)) & 7u);
             r += dr; c += dc;
             int sq = r * TAK_N + c;
-            uint32_t chunk = (carried >> shift) & ((1u << drop) - 1u);
+            uint64_t chunk = (carried >> shift) & ((1ULL << drop) - 1ULL);
             s->stack[sq] |= (chunk << s->height[sq]);
             s->height[sq] = (uint8_t)(s->height[sq] + drop);
             rem -= drop;
@@ -366,8 +391,9 @@ static uint64_t game_hash(const GameState* s) {
                         | ((uint64_t)s->stones[0] << 8) | ((uint64_t)s->stones[1] << 16));
     for (int sq = 0; sq < TAK_CELLS; ++sq) {
         if (s->height[sq] > 0) {
-            uint64_t v = ((uint64_t)s->stack[sq]) | ((uint64_t)s->height[sq] << 28) | ((uint64_t)s->top_pt[sq] << 34);
-            h ^= bp_mix64(v ^ ((uint64_t)(sq + 1) * 0x9E3779B97F4A7C15ULL));
+            uint64_t sh = bp_mix64(s->stack[sq] ^ ((uint64_t)(sq + 1) * 0x9E3779B97F4A7C15ULL));
+            uint64_t meta = ((uint64_t)s->height[sq] << 8) | ((uint64_t)s->top_pt[sq] << 16) | (uint64_t)(sq + 1);
+            h ^= bp_mix64(sh ^ meta);
         }
     }
     return h;
@@ -387,14 +413,14 @@ static void game_encode_planes(const GameState* s, uint8_t* out_u8) {
             uint8_t tp = s->top_pt[sq];
             int mine = (tc == me);
             out_u8[((mine ? 0 : 3) + tp) * TAK_CELLS + sq] = 1;
-            if (h >= 2) out_u8[(mine ? 7 : 8) * TAK_CELLS + sq] = 1;
-            uint32_t below = s->stack[sq] & ((1u << (h - 1)) - 1u);
             if (h >= 2) {
-                uint32_t mask_all = (1u << (h - 1)) - 1u;
-                uint32_t p1_below = below;
-                uint32_t p0_below = (~below) & mask_all;
-                if ((me == 0 ? p0_below : p1_below) != 0u) out_u8[9 * TAK_CELLS + sq] = 1;
-                if ((me == 0 ? p1_below : p0_below) != 0u) out_u8[10 * TAK_CELLS + sq] = 1;
+                out_u8[(mine ? 7 : 8) * TAK_CELLS + sq] = 1;
+                uint64_t mask_all = (1ULL << (h - 1)) - 1ULL;
+                uint64_t below = s->stack[sq] & mask_all;
+                uint64_t p1_below = below;
+                uint64_t p0_below = (~below) & mask_all;
+                if ((me == 0 ? p0_below : p1_below) != 0ULL) out_u8[9 * TAK_CELLS + sq] = 1;
+                if ((me == 0 ? p1_below : p0_below) != 0ULL) out_u8[10 * TAK_CELLS + sq] = 1;
             }
             if (tp != PT_WALL) out_u8[(mine ? 11 : 12) * TAK_CELLS + sq] = 1;
         }
@@ -487,7 +513,7 @@ static inline int32_t game_try_solver(const GameState* s, int mode) {
                 if (safe_cnt > 1) break; // Let MCTS pick the best among multiple defenses!
             }
         }
-        if (safe_cnt == 1) return (int32_t)safe_mv;
+        if (safe_cnt == 1) return (int32_t)(safe_mv | 0x20000000u); // bit 29 marks Forced Tak Block (non-winning)
     }
     return -1;
 }
@@ -497,7 +523,7 @@ static inline int32_t game_try_solver(const GameState* s, int mode) {
 //            terminal, stones0, caps0, stones1, caps1, flats0, flats1, last_fr, last_to,
 //            under_tak, num_legal, pad
 //   [16..40]: 25 packed square words:
-//            bits[0..19]=stack colors(bottom=0), bits[20..21]=top_pt, bits[22..26]=height(<=20), bit27=win_road
+//            bits[0..19]=top min(h,20) stack colors(bottom=0), bits[20..21]=top_pt, bits[22..27]=true height(0..43), bit28=win_road
 //   [41..41+num_legal-1]: all exact legal uint32_t move IDs!
 static void game_write_ui_state(const GameState* s, int32_t* out) {
     tak_init_tables();
@@ -529,16 +555,14 @@ static void game_write_ui_state(const GameState* s, int32_t* out) {
 
     for (int sq = 0; sq < TAK_CELLS; ++sq) {
         int h = s->height[sq];
-        uint32_t bits = s->stack[sq];
-        int show_h = h;
-        if (show_h > 20) {
+        uint64_t bits = s->stack[sq];
+        if (h > 20) {
             bits >>= (h - 20);
-            show_h = 20;
         }
-        uint32_t word = (bits & 0xFFFFFu)
+        uint32_t word = ((uint32_t)bits & 0xFFFFFu)
                       | (((uint32_t)s->top_pt[sq] & 3u) << 20)
-                      | (((uint32_t)show_h & 31u) << 22)
-                      | (((win_chain >> sq) & 1u) << 27);
+                      | (((uint32_t)h & 63u) << 22)
+                      | (((win_chain >> sq) & 1u) << 28);
         out[16 + sq] = (int32_t)word;
     }
     for (int i = 0; i < nm; ++i) out[41 + i] = (int32_t)mvs[i];
