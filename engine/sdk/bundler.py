@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import json
 import os
 import re
@@ -12,11 +13,124 @@ from typing import Any, Dict, List, Tuple
 
 
 def minify_css(s: str) -> str:
-    s = re.sub(r"/\*.*?\*/", "", s, flags=re.S)
-    s = re.sub(r"\s+", " ", s)
-    s = re.sub(r"\s*([{}:;,>+~])\s*", r"\1", s)
-    s = s.replace(";}", "}")
-    return s.strip()
+    """Spec-safe CSS minifier: preserves quoted strings, url(...), calc()/min()/max()/clamp() spacing,
+    and descendant pseudo-class selectors (e.g. `.parent :hover`)."""
+    out: List[str] = []
+    i, n = 0, len(s)
+    math_fn_depths: List[int] = []
+    paren_depth = 0
+
+    def last_word() -> str:
+        j = len(out) - 1
+        while j >= 0 and out[j] == " ":
+            j -= 1
+        chars: List[str] = []
+        while j >= 0 and (out[j].isalnum() or out[j] in ("-", "_")):
+            chars.append(out[j])
+            j -= 1
+        return "".join(reversed(chars)).lower()
+
+    while i < n:
+        ch = s[i]
+        if ch in ("'", '"'):
+            q = ch
+            buf = [ch]
+            i += 1
+            while i < n:
+                c = s[i]
+                buf.append(c)
+                if c == "\\" and i + 1 < n:
+                    buf.append(s[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == q:
+                    break
+            out.append("".join(buf))
+            continue
+        if ch == "/" and i + 1 < n and s[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (s[i] == "*" and s[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        if ch.isspace():
+            while i < n and s[i].isspace():
+                i += 1
+            if out and out[-1] != " ":
+                out.append(" ")
+            continue
+        if ch == "(":
+            w = last_word()
+            paren_depth += 1
+            if w in ("calc", "min", "max", "clamp"):
+                math_fn_depths.append(paren_depth)
+            if w == "url":
+                # Copy url(...) verbatim until matching ')'
+                buf = ["("]
+                i += 1
+                while i < n and s[i] != ")":
+                    c = s[i]
+                    if c in ("'", '"'):
+                        q = c
+                        buf.append(c)
+                        i += 1
+                        while i < n:
+                            cc = s[i]
+                            buf.append(cc)
+                            if cc == "\\" and i + 1 < n:
+                                buf.append(s[i + 1])
+                                i += 2
+                                continue
+                            i += 1
+                            if cc == q:
+                                break
+                    else:
+                        buf.append(c)
+                        i += 1
+                if i < n and s[i] == ")":
+                    buf.append(")")
+                    i += 1
+                paren_depth -= 1
+                out.append("".join(buf))
+                continue
+            out.append("(")
+            i += 1
+            continue
+        if ch == ")":
+            if math_fn_depths and math_fn_depths[-1] == paren_depth:
+                math_fn_depths.pop()
+            if paren_depth > 0:
+                paren_depth -= 1
+            if out and out[-1] == " ":
+                out.pop()
+            out.append(")")
+            i += 1
+            continue
+
+        in_math = bool(math_fn_depths)
+        if ch in ("{", "}", ";", ",", ">", "~") or (ch == "+" and not in_math):
+            if out and out[-1] == " ":
+                out.pop()
+            if ch == "}" and out and out[-1] == ";":
+                out.pop()
+            out.append(ch)
+            i += 1
+            while i < n and s[i].isspace():
+                i += 1
+            continue
+        if ch == ":":
+            # Never strip space BEFORE ':' (preserves `.parent :hover`), only strip space AFTER ':'
+            out.append(":")
+            i += 1
+            while i < n and s[i].isspace():
+                i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out).strip()
 
 
 def minify_html(s: str) -> str:
@@ -26,40 +140,192 @@ def minify_html(s: str) -> str:
     return s.strip()
 
 
+_REGEX_PREV_KEYWORDS = frozenset({
+    "return", "case", "throw", "in", "instanceof", "typeof", "void",
+    "delete", "new", "of", "yield", "await", "else", "do",
+})
+_REGEX_PREV_PUNCT = frozenset("=([{,;,:!?&|^~+-*/%<>")
+
+
 def safe_strip_js(src: str) -> str:
-    """Strip JS comments outside string/template literals and trim indentation.
-    Preserves newlines inside template literals (essential for GLSL #version 300 es)."""
+    """Lex-aware JS comment stripper: safely handles regex literals, nested `${...}` template
+    literals, block-comment token/ASI boundaries, and preserves multi-line template text verbatim."""
     out: List[str] = []
     i, n = 0, len(src)
-    in_str = None
+    # mode: 'code' or 'template'
+    mode = "code"
+    tpl_braces: List[int] = []
+    last_tok = ""  # last non-whitespace token (keyword/ident or single char)
+    at_line_start = True
+
     while i < n:
         ch = src[i]
-        if in_str:
+        if mode == "template":
             if ch == "\\" and i + 1 < n:
                 out.append(src[i : i + 2])
                 i += 2
                 continue
-            if ch == in_str:
-                in_str = None
+            if ch == "`":
+                out.append("`")
+                mode = "code"
+                last_tok = "`"
+                at_line_start = False
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and src[i + 1] == "{":
+                out.append("${")
+                tpl_braces.append(0)
+                mode = "code"
+                last_tok = "{"
+                at_line_start = False
+                i += 2
+                continue
             out.append(ch)
             i += 1
-        else:
-            if ch in ("'", '"', "`"):
-                in_str = ch
-                out.append(ch)
+            continue
+
+        # mode == "code"
+        if ch in (" ", "\t", "\r"):
+            if at_line_start:
                 i += 1
-            elif ch == "/" and i + 1 < n and src[i + 1] == "/":
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\n":
+            # Trim trailing spaces on the current code line & collapse blank lines
+            while out and out[-1] in (" ", "\t", "\r"):
+                out.pop()
+            if out and out[-1] != "\n":
+                out.append("\n")
+            at_line_start = True
+            i += 1
+            continue
+
+        # Quoted strings
+        if ch in ("'", '"'):
+            q = ch
+            buf = [ch]
+            i += 1
+            while i < n:
+                c = src[i]
+                buf.append(c)
+                if c == "\\" and i + 1 < n:
+                    buf.append(src[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == q:
+                    break
+            out.append("".join(buf))
+            last_tok = q
+            at_line_start = False
+            continue
+
+        # Template literal start
+        if ch == "`":
+            out.append("`")
+            mode = "template"
+            at_line_start = False
+            i += 1
+            continue
+
+        # Comments or regex literal or division
+        if ch == "/":
+            if i + 1 < n and src[i + 1] == "/":
+                i += 2
                 while i < n and src[i] != "\n":
                     i += 1
-            elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+                continue
+            if i + 1 < n and src[i + 1] == "*":
                 i += 2
+                has_nl = False
                 while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                    if src[i] == "\n":
+                        has_nl = True
                     i += 1
                 i += 2
-            else:
-                out.append(ch)
+                if has_nl:
+                    while out and out[-1] in (" ", "\t", "\r"):
+                        out.pop()
+                    if out and out[-1] != "\n":
+                        out.append("\n")
+                    at_line_start = True
+                elif not at_line_start and out and out[-1] not in (" ", "\t", "\n"):
+                    out.append(" ")
+                continue
+            # Regex literal vs division
+            if last_tok == "" or last_tok in _REGEX_PREV_PUNCT or last_tok in _REGEX_PREV_KEYWORDS:
+                buf = ["/"]
                 i += 1
-    return "\n".join(ln.strip() for ln in "".join(out).splitlines() if ln.strip())
+                in_cls = False
+                while i < n:
+                    c = src[i]
+                    buf.append(c)
+                    if c == "\\" and i + 1 < n:
+                        buf.append(src[i + 1])
+                        i += 2
+                        continue
+                    if c == "[":
+                        in_cls = True
+                    elif c == "]":
+                        in_cls = False
+                    elif c == "/" and not in_cls:
+                        i += 1
+                        while i < n and src[i].isalpha():
+                            buf.append(src[i])
+                            i += 1
+                        break
+                    i += 1
+                out.append("".join(buf))
+                last_tok = "REGEX"
+                at_line_start = False
+                continue
+
+        # Nested braces inside template expressions `${ ... }`
+        if ch == "{":
+            if tpl_braces:
+                tpl_braces[-1] += 1
+            out.append("{")
+            last_tok = "{"
+            at_line_start = False
+            i += 1
+            continue
+        if ch == "}":
+            if tpl_braces:
+                if tpl_braces[-1] == 0:
+                    tpl_braces.pop()
+                    out.append("}")
+                    mode = "template"
+                    at_line_start = False
+                    i += 1
+                    continue
+                tpl_braces[-1] -= 1
+            out.append("}")
+            last_tok = "}"
+            at_line_start = False
+            i += 1
+            continue
+
+        # Identifiers / keywords
+        if ch.isalpha() or ch in ("_", "$"):
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] in ("_", "$")):
+                j += 1
+            word = src[i:j]
+            out.append(word)
+            last_tok = word
+            at_line_start = False
+            i = j
+            continue
+
+        out.append(ch)
+        last_tok = ch
+        at_line_start = False
+        i += 1
+
+    res = "".join(out)
+    return res.strip()
 
 
 def audit_wasm_sections(wasm_bytes: bytes) -> List[str]:
@@ -112,6 +378,13 @@ def audit_pii(text: str, wasm_bytes: bytes = b"") -> List[str]:
             issues.append(f"{name}: {hits[:5]}")
     if wasm_bytes:
         issues.extend(audit_wasm_sections(wasm_bytes))
+        wasm_strings = "\n".join(
+            s.decode("ascii", errors="ignore") for s in re.findall(rb"[ -~]{6,}", wasm_bytes)
+        )
+        for name, pat in checks:
+            hits = re.findall(pat, wasm_strings, flags=re.IGNORECASE)
+            if hits:
+                issues.append(f"wasm_{name}: {hits[:5]}")
     return issues
 
 
@@ -152,7 +425,7 @@ def build_standalone_html(
     pack_b64 = base64.b64encode(def_bytes).decode("ascii")
 
     # Ultra-compact self-unpacking loader (native DecompressionStream('deflate-raw'), zero white flash)
-    safe_title = title.replace("<", "&lt;").replace(">", "&gt;")
+    safe_title = html.escape(title, quote=True)
     fav_tag = ""
     if favicon_svg:
         fav_b64 = base64.b64encode(minify_html(favicon_svg).encode("utf-8")).decode("ascii")
@@ -175,8 +448,9 @@ def build_standalone_html(
         f'const wb=r.slice(o,o+=lw),wp=r.slice(o,o+=lp);'
         f'window.__BP_BOOT={{cfg,wasmBytes:wb,weightsBytes:wp}};'
         f'const st=document.createElement("style");st.textContent=css;document.head.appendChild(st);'
-        f'document.body.innerHTML=htm;(0,eval)(js);'
-        f'}}catch(e){{document.body.innerHTML="<pre style=padding:24px;color:#f2cf88>Boot error: "+e+"</pre>";}}}})();</script></body></html>\n'
+        f'document.body.innerHTML=htm;await (0,eval)(js);'
+        f'}}catch(e){{const p=document.createElement("pre");p.style.cssText="padding:24px;color:#f2cf88;white-space:pre-wrap";'
+        f'p.textContent="Boot error: "+(e&&e.stack?e.stack:e);document.body.replaceChildren(p);}}}})();</script></body></html>\n'
     )
 
     outer_issues = audit_pii(html_out)

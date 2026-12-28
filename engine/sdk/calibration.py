@@ -100,8 +100,8 @@ def get_game_calibration(game: str, model_meta: Dict[str, Any]) -> Dict[str, Any
             "solverBonus": {"0": 0, "1": 30, "2": 55},
             "solverPills": [
                 {"val": 0, "label": "Pure NN"},
-                {"val": 1, "label": "+Mate2"},
-                {"val": 2, "label": "+Mate3/Tac"},
+                {"val": 1, "label": "+Mate1"},
+                {"val": 2, "label": "+Mate2"},
             ],
             "presets": [
                 {"id": "casual", "name": "Casual", "sims": 1, "solver": 0, "desc": "Raw 0-ply Poincaré H3 policy"},
@@ -147,7 +147,7 @@ def get_game_calibration(game: str, model_meta: Dict[str, Any]) -> Dict[str, Any
                 {"val": 1, "label": "+Eye/Pass"},
             ],
             "presets": [
-                {"id": "kyu10", "name": "10 kyu", "sims": 1, "solver": 1, "desc": "Raw 0-ply Poincaré H3 policy"},
+                {"id": "kyu10", "name": "10 kyu", "sims": 1, "solver": 1, "desc": "0-ply Poincaré H3 + Eye/Pass guard"},
                 {"id": "kyu5", "name": "5 kyu", "sims": 16, "solver": 1, "desc": "Beats GNU Go L0 (1542)"},
                 {"id": "kyu2", "name": "2 kyu", "sims": 64, "solver": 1, "desc": "Beats GNU Go L10 (1800)"},
                 {"id": "dan1", "name": "1 dan", "sims": 250, "solver": 1, "desc": "Strong amateur dan (~2110)"},
@@ -188,14 +188,14 @@ def get_game_calibration(game: str, model_meta: Dict[str, Any]) -> Dict[str, Any
                 {"val": 1, "label": "+Win1/Br"},
             ],
             "presets": [
-                {"id": "casual", "name": "Casual", "sims": 1, "solver": 1, "desc": "Raw 0-ply Poincaré H3 policy"},
+                {"id": "casual", "name": "Casual", "sims": 1, "solver": 1, "desc": "0-ply Poincaré H3 + 1-ply win/block"},
                 {"id": "amateur", "name": "Amateur", "sims": 16, "solver": 1, "desc": "Beats RAVE-4K (~1650)"},
                 {"id": "club", "name": "Club", "sims": 64, "solver": 1, "desc": "Beats RAVE-16K (~1830)"},
                 {"id": "expert", "name": "Expert", "sims": 250, "solver": 1, "desc": "Approaching MoHex (~1990)"},
                 {"id": "mohex", "name": "MoHex+", "sims": 1000, "solver": 1, "desc": "Benchmarked 2098 Elo (118-10)"},
                 {"id": "master", "name": "Master", "sims": 4000, "solver": 1, "desc": "Deep connection search (~2300)"},
                 {"id": "gm", "name": "Grandmaster", "sims": 10000, "solver": 1, "desc": "Elite pure-NN (~2400)"},
-                {"id": "champion", "name": "Champion", "sims": 16000, "solver": 1, "desc": "2416 pure-NN (95-1) & beats KataHex b28"},
+                {"id": "champion", "name": "Champion", "sims": 16000, "solver": 1, "desc": "2416 pure-NN (95-1) · 3W-13L vs KataHex b28"},
             ],
         }
 
@@ -227,7 +227,7 @@ def get_game_calibration(game: str, model_meta: Dict[str, Any]) -> Dict[str, Any
             {"val": 1, "label": "+Win1/Br"},
         ],
         "presets": [
-            {"id": "casual", "name": "Casual", "sims": 1, "solver": 1, "desc": "Raw 0-ply Poincaré H3 + Loxo2D"},
+            {"id": "casual", "name": "Casual", "sims": 1, "solver": 1, "desc": "0-ply Poincaré H3 + 1-ply win/block"},
             {"id": "amateur", "name": "Amateur", "sims": 16, "solver": 1, "desc": "Light 11×11 connection play"},
             {"id": "club", "name": "Club", "sims": 64, "solver": 1, "desc": "Beats RAVE-4K (~1700)"},
             {"id": "tourn", "name": "Tournament", "sims": 250, "solver": 1, "desc": "Strong club 11×11 (~1840)"},

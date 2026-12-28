@@ -11,10 +11,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from engine.compiler.ctrl1_fusion import compile_ctrl1_fused
+from engine.compiler.ctrl1_fusion import _detect_zero_bilinear, _int8_vec_round_scalar, compile_ctrl1_fused
 from engine.compiler.marsv4_fusion import compile_marsv4_fused
-from engine.sdk.bundler import audit_pii
-from engine.sdk.formats import CtrlSpec, MarsSpec
+from engine.sdk.bundler import audit_pii, minify_css, safe_strip_js
+from engine.sdk.formats import CtrlSpec, MarsSpec, pack_ctrl1_native_int8
 
 
 def _make_dummy_ctrl1(
@@ -154,6 +154,69 @@ class FusionCompilerTests(unittest.TestCase):
         self.assertIn("this.waveSlots = 3;", art.webgl_js)
         self.assertIn("#define MAX_BATCH 256", art.wasm_header)
         self.assertEqual(audit_pii(art.webgl_js + "\n" + art.wasm_header), [])
+
+    def test_persite_wdl3b_binds_vwdl2_and_bilinear_val0_omits_vwdl2(self):
+        # Regression: policy_mode != 2 with val_head_mode == 2 MUST declare & bind u_vwdl2
+        sp1, p1 = _make_dummy_ctrl1(
+            R=6, C=7, C_in=3, D=36, H=4, d_ff=72, K=4, se_r=12,
+            policy_mode=0, pol_rank=4, val_head_mode=2, val_hid=8,
+        )
+        art1 = compile_ctrl1_fused(sp1, p1, game_name="test_wdl3b", max_batch=64)
+        self.assertIn("uniform sampler2D u_vwdl2;", art1.webgl_js)
+        self.assertIn("['u_vwdl2', 7]", art1.webgl_js)
+        self.assertIn("this._bind(7, this.tVwdl2);", art1.webgl_js)
+        # Regression: policy_mode == 2 with val_head_mode == 0 MUST NOT bind undefined tVwdl2
+        sp2, p2 = _make_dummy_ctrl1(
+            R=8, C=8, C_in=18, D=48, H=4, d_ff=96, K=4, se_r=12,
+            policy_mode=2, pol_rank=8, val_head_mode=0, n_promo=4, promo_mode=1,
+        )
+        art2 = compile_ctrl1_fused(sp2, p2, game_name="test_bilin_v0", max_batch=64)
+        self.assertNotIn("uniform sampler2D u_vwdl2;", art2.webgl_js)
+        self.assertNotIn("this._bind(6, this.tVwdl2);", art2.webgl_js)
+
+    def test_zero_pol_rank_and_subnormal_int8_scalar_round(self):
+        sp, params = _make_dummy_ctrl1(
+            R=5, C=5, C_in=4, D=36, H=4, d_ff=72, K=4, se_r=12,
+            policy_mode=0, pol_rank=0, val_head_mode=0,
+        )
+        self.assertTrue(_detect_zero_bilinear(sp, params))
+        # Tiny bias in (1e-12, 3.78e-6) must NOT ZeroDivisionError and must match pack_ctrl1_native_int8
+        params[sp.offsets["bpol"]] = np.float32(1.5e-6)
+        _, deq = pack_ctrl1_native_int8(sp, params)
+        self.assertEqual(_int8_vec_round_scalar(1.5e-6), float(deq[sp.offsets["bpol"]]))
+        art = compile_ctrl1_fused(sp, params, game_name="test_pr0", max_batch=64)
+        self.assertTrue(art.report.fused_val_into_out)
+        self.assertNotIn("texelFetch(u_aux, ivec2(1, b), 0)", art.webgl_js)
+
+    def test_marsv4_clamps_silu_and_checks_max_tex_3072(self):
+        sp = MarsSpec()
+        params = np.zeros(sp.nparams, dtype=np.float32)
+        art = compile_marsv4_fused(sp, params, max_batch=256)
+        self.assertIn("if (maxTex < 3072) return;", art.webgl_js)
+        self.assertNotIn("exp(-a)", art.webgl_js)
+        self.assertNotIn("exp(-zr)", art.webgl_js)
+        self.assertNotIn("exp(-z)", art.webgl_js)
+        self.assertIn("exp(-clamp(", art.webgl_js)
+
+    def test_bundler_minifiers_preserve_css_and_js_edge_cases(self):
+        css = ".parent :hover { width: calc(100% + 8px); content: 'a + b /* c */'; }"
+        mc = minify_css(css)
+        self.assertIn(".parent :hover{", mc)
+        self.assertIn("calc(100% + 8px)", mc)
+        self.assertIn("'a + b /* c */'", mc)
+
+        js = (
+            'const re = /["\']/g; const s = "ok";\n'
+            'const x = `${a ? `b\'c` : "d"}`; // trailing\n'
+            'return/*c*/1;\n'
+            'const glsl = `#version 300 es\n  vec2 p = vec2(1.0);\n`;\n'
+        )
+        sj = safe_strip_js(js)
+        self.assertIn('const re = /["\']/g; const s = "ok";', sj)
+        self.assertIn('const x = `${a ? `b\'c` : "d"}`;', sj)
+        self.assertNotIn("// trailing", sj)
+        self.assertIn("return 1;", sj)
+        self.assertIn("#version 300 es\n  vec2 p = vec2(1.0);\n", sj)
 
 
 if __name__ == "__main__":

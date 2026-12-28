@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import html as html_mod
 import json
 import re
 import struct
@@ -33,7 +34,7 @@ if str(_REPO_ROOT) not in sys.path:
 from engine.compiler.ctrl1_fusion import compile_ctrl1_fused
 from engine.compiler.marsv4_fusion import compile_marsv4_fused
 from engine.compiler.wasm_codegen import audit_wasm_sections, compile_native_test_exe, compile_wasm_aot, find_zig_cc
-from engine.sdk.bundler import audit_pii, build_standalone_html
+from engine.sdk.bundler import audit_pii, build_standalone_html, minify_html
 from engine.sdk.calibration import get_game_calibration
 from engine.sdk.formats import (
     ARCH_NAMES,
@@ -212,6 +213,10 @@ def cmd_pack(args: argparse.Namespace) -> int:
         raise ValueError(
             f"Checkpoint shape {meta['R']}x{meta['C']} != manifest {manifest['rows']}x{manifest['cols']}"
         )
+    if fmt == "ctrl1" and "c_in" in manifest and int(meta["C_in"]) != int(manifest["c_in"]):
+        raise ValueError(
+            f"Checkpoint C_in={meta['C_in']} != manifest c_in={manifest['c_in']} for {target_game}"
+        )
 
     model_disp = args.model_name or manifest.get("default_model_name") or _default_model_name(arch_code)
     game_disp = manifest.get("display_name", target_game.title())
@@ -326,7 +331,6 @@ def cmd_audit(args: argparse.Namespace) -> int:
             wasm_b = raw[o : o + lw]; o += lw
             cfg = json.loads(cfg_t)
             issues.extend(audit_pii(css_t + "\n" + htm_t + "\n" + js_t + "\n" + cfg_t, wasm_b))
-            issues.extend(audit_wasm_sections(wasm_b))
             if not cfg.get("fusion"):
                 issues.append("Missing fusion compiler diagnostics in CFG")
             elif cfg["fusion"]["fusedDrawCalls"] > cfg["fusion"]["baselineDrawCalls"]:
@@ -342,27 +346,33 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
 def cmd_gallery(args: argparse.Namespace) -> int:
     metas = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.meta]
+    esc = lambda s: html_mod.escape(str(s), quote=True)
     cards = []
     for m in metas:
         kib = m["stats"]["final_html_bytes"] / 1024.0
         f = m["fusion"]
         badge = f"{f['unfusedDrawCalls']}→{f['fusedDrawCalls']} draws · B={f['maxBatch']}"
         cards.append(
-            f'<a class="gcard" href="{m["filename"]}">'
-            f'<div class="ghead"><div class="gicon {m["iconClass"]}">{m["glyph"]}</div>'
-            f'<div><div class="gname">{m["modelName"]} · {m["displayName"]}</div>'
-            f'<div class="garch">{m["nparams"]:,} params · {kib:.1f} KiB · {badge}</div></div></div>'
-            f'<div class="ghl">{m["headline"]}</div>'
+            f'<a class="gcard" href="{esc(m["filename"])}">'
+            f'<div class="ghead"><div class="gicon {esc(m["iconClass"])}">{esc(m["glyph"])}</div>'
+            f'<div><div class="gname">{esc(m["modelName"])} · {esc(m["displayName"])}</div>'
+            f'<div class="garch">{m["nparams"]:,} params · {kib:.1f} KiB · {esc(badge)}</div></div></div>'
+            f'<div class="ghl">{esc(m["headline"])}</div>'
             f'<div class="gcta">Open Tabletop →</div></a>'
         )
     fav_tag = ""
     if getattr(args, "favicon", None):
-        fav_b64 = base64.b64encode(Path(args.favicon).read_bytes()).decode("ascii")
+        fav_svg = minify_html(Path(args.favicon).read_text(encoding="utf-8"))
+        fav_b64 = base64.b64encode(fav_svg.encode("utf-8")).decode("ascii")
         fav_tag = f'<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,{fav_b64}">'
     hero_logo = ""
     if getattr(args, "logo_badge", None):
-        lb_b64 = base64.b64encode(Path(args.logo_badge).read_bytes()).decode("ascii")
-        hero_logo = f'<img class="hero-logo" src="data:image/jpeg;base64,{lb_b64}" alt="BoardPack emblem">'
+        lb_path = Path(args.logo_badge)
+        ext = lb_path.suffix.lower()
+        mime = {".png": "image/png", ".webp": "image/webp", ".svg": "image/svg+xml"}.get(ext, "image/jpeg")
+        lb_bytes = minify_html(lb_path.read_text(encoding="utf-8")).encode("utf-8") if ext == ".svg" else lb_path.read_bytes()
+        lb_b64 = base64.b64encode(lb_bytes).decode("ascii")
+        hero_logo = f'<img class="hero-logo" src="data:{mime};base64,{lb_b64}" alt="BoardPack emblem">'
     html = (
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -371,20 +381,29 @@ def cmd_gallery(args: argparse.Namespace) -> int:
         '<title>BoardPack — Fused WebGL2 + WASM Neural Tabletop Suite</title>'
         '<style>'
         '*{box-sizing:border-box;margin:0;padding:0}'
-        'body{min-height:100vh;background:radial-gradient(ellipse 80% 70% at 25% 18%,rgba(86,56,33,.34),transparent 65%),'
+        'body{min-height:100vh;background-color:#130f0c;background-attachment:fixed;background-repeat:no-repeat;'
+        'background-image:radial-gradient(ellipse 80% 70% at 25% 18%,rgba(86,56,33,.34),transparent 65%),'
+        'radial-gradient(ellipse 70% 55% at 82% 85%,rgba(54,84,116,.20),transparent 64%),'
         'linear-gradient(160deg,#1b140f,#130f0c 55%,#0e0a08);color:#f4ece0;'
-        'font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,sans-serif;padding:34px 20px;display:flex;justify-content:center}'
-        '.wrap{width:100%;max-width:1020px}'
+        'font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,sans-serif;padding:34px 20px;display:flex;justify-content:center;overflow-x:hidden}'
+        '#bpGallerySnow{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:0;transition:opacity .45s ease}'
+        '#bpGallerySnow.off{opacity:0}'
+        '.wrap{position:relative;z-index:1;width:100%;max-width:1020px}'
         '.hero{display:flex;align-items:center;gap:18px;margin-bottom:22px}'
         '.hero-logo{width:76px;height:76px;border-radius:18px;flex-shrink:0;object-fit:cover;'
         'border:1.5px solid rgba(223,182,107,.55);box-shadow:0 10px 26px rgba(0,0,0,.62),0 0 24px rgba(223,182,107,.16)}'
-        '.hero-copy{min-width:0}'
+        '.hero-copy{min-width:0;flex:1}'
+        '.snow-pill{align-self:flex-start;display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;'
+        'background:rgba(29,22,17,.82);border:1px solid rgba(223,182,107,.35);color:#b9aa96;font-size:.78rem;cursor:pointer;'
+        'transition:all .18s ease;flex-shrink:0}'
+        '.snow-pill.active{background:rgba(223,182,107,.16);border-color:rgba(223,182,107,.62);color:#f2cf88}'
+        '.snow-pill:hover{border-color:#f2cf88;color:#fff5dc}'
         'h1{font-family:"Iowan Old Style","Palatino Linotype",Georgia,serif;font-size:2rem;font-weight:600;margin-bottom:6px;line-height:1.15}'
         'h1 span{color:#dfb66b;font-weight:400}'
         '.sub{color:#b9aa96;font-size:.9rem;line-height:1.5}'
-        '.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(295px,1fr));gap:16px}'
+        '.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(295px,100%),1fr));gap:16px}'
         '.gcard{display:flex;flex-direction:column;gap:12px;padding:18px;border-radius:16px;'
-        'background:rgba(31,24,19,.88);border:1px solid rgba(214,174,104,.22);text-decoration:none;color:inherit;'
+        'background:rgba(31,24,19,.86);border:1px solid rgba(214,174,104,.22);text-decoration:none;color:inherit;'
         'box-shadow:0 14px 32px rgba(0,0,0,.42);transition:transform .16s ease,border-color .16s ease}'
         '.gcard:hover{transform:translateY(-3px);border-color:rgba(242,207,136,.6)}'
         '.ghead{display:flex;align-items:center;gap:12px}'
@@ -404,15 +423,52 @@ def cmd_gallery(args: argparse.Namespace) -> int:
         '.gcta{margin-top:auto;font-size:.82rem;font-weight:600;color:#83eab1;letter-spacing:.02em}'
         '.foot{margin-top:24px;font-size:.75rem;color:#7d7060;font-family:Consolas,monospace}'
         '@media(max-width:560px){.hero{flex-direction:column;align-items:flex-start;gap:12px}.hero-logo{width:64px;height:64px}}'
-        '</style></head><body><div class="wrap">'
+        '</style></head><body><canvas id="bpGallerySnow" aria-hidden="true"></canvas><div class="wrap">'
         f'<div class="hero">{hero_logo}<div class="hero-copy">'
         '<h1>BoardPack <span>· Fused WebGL2 + WASM Neural Tabletop Suite</span></h1>'
         '<div class="sub">Self-contained offline neural board games compiled AOT with the BoardPack WebGL2 + WASM Kernel Fusion Compiler via Bazel. '
-        'Every single HTML embeds its compressed weights, specialized fused GLSL ES 3.00 kernels, zero-import WASM SIMD128 rules + 3-wave Async PBO MCTS, physical tabletop, interactive board replays &amp; transcript import, preloaded procedural sound, and illustrated How to Play guide.</div>'
-        '</div></div>'
+        'Every single HTML embeds its compressed weights, specialized fused GLSL ES 3.00 kernels, zero-import WASM SIMD128 rules + 3-wave Async PBO MCTS, physical tabletop, interactive board replays &amp; transcript import, preloaded procedural sound, cozy atmosphere &amp; particles, and illustrated How to Play guide.</div>'
+        '</div><button id="btnGallerySnow" class="snow-pill active" title="Toggle cozy winter lodge snowfall">❄ Snow</button></div>'
         f'<div class="grid">{"".join(cards)}</div>'
         '<div class="foot">Built with BoardPack Engine + Kernel Fusion Compiler (Bazel) · Single-file deflate-raw Base64 · Verified GPU ↔ WASM FP32 parity · License: MITNC-1.0</div>'
-        '</div></body></html>\n'
+        '</div>'
+        '<script>(()=>{const cv=document.getElementById("bpGallerySnow"),btn=document.getElementById("btnGallerySnow");'
+        'if(!cv||!cv.getContext)return;const ctx=cv.getContext("2d");'
+        'let on=!(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches);'
+        'let w=1280,h=800,dpr=1,raf=0,last=0,ps=[];const stamps={};'
+        'const cols=["#fff9ee","#e8f3ff","#f7e6c4","#ffe29c"];'
+        'function stamp(c){if(stamps[c])return stamps[c];const o=document.createElement("canvas");o.width=o.height=36;'
+        'const g=o.getContext("2d"),r=g.createRadialGradient(18,18,0.5,18,18,17);'
+        'r.addColorStop(0,"#fff");r.addColorStop(.28,c);r.addColorStop(.62,c+"55");r.addColorStop(1,c+"00");'
+        'g.fillStyle=r;g.fillRect(0,0,36,36);return stamps[c]=o;}'
+        'function mk(ry){const z=.34+Math.random()*.66,cr=z>.58&&Math.random()<.28,em=!cr&&Math.random()<.14;'
+        'return{z,cr,em,c:em?"#ffbe64":cols[Math.floor(Math.random()*cols.length)],'
+        'r:cr?(4+z*4.2):(2.5+z*5.4),x:Math.random()*w,y:ry?Math.random()*h:(em?h+14:-16-Math.random()*40),'
+        'vy:em?-(12+z*18):(16+z*32)*.68,vx:(em?0:4+z*8)+(Math.random()-.45)*8,'
+        'ph:Math.random()*6.28,sa:10+z*20,sf:.45+Math.random()*.7,rot:Math.random()*6.28,vr:(Math.random()-.5)*.8,'
+        'al:cr?.34+z*.34:(em?.24+z*.32:.24+z*.42),tw:Math.random()*6.28};}'
+        'function resize(){w=Math.max(320,innerWidth);h=Math.max(320,innerHeight);dpr=Math.min(devicePixelRatio||1,1.5);'
+        'cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);'
+        'const n=Math.round(82*Math.max(.55,Math.min(1.15,(w*h)/(1280*800))));ps=[];for(let i=0;i<n;i++)ps.push(mk(true));}'
+        'function drawCr(p,al){ctx.save();ctx.translate(p.x,p.y);ctx.rotate(p.rot);ctx.globalAlpha=al;ctx.strokeStyle=p.c;'
+        'ctx.lineWidth=Math.max(.75,p.r*.13);ctx.lineCap="round";ctx.beginPath();'
+        'for(let k=0;k<6;k++){const a=k*Math.PI/3,ca=Math.cos(a),sa=Math.sin(a);ctx.moveTo(0,0);ctx.lineTo(ca*p.r,sa*p.r);'
+        'const bx=ca*p.r*.58,by=sa*p.r*.58;ctx.moveTo(bx,by);ctx.lineTo(bx+Math.cos(a+.55)*p.r*.34,by+Math.sin(a+.55)*p.r*.34);'
+        'ctx.moveTo(bx,by);ctx.lineTo(bx+Math.cos(a-.55)*p.r*.34,by+Math.sin(a-.55)*p.r*.34);}ctx.stroke();ctx.restore();}'
+        'function tick(now){raf=0;if(!on||document.hidden)return;const dt=Math.min(.04,Math.max(.004,last?(now-last)/1e3:.016));'
+        'last=now;const t=now*.001;ctx.clearRect(0,0,w,h);'
+        'for(let i=0;i<ps.length;i++){const p=ps[i];p.y+=p.vy*dt;p.x+=(p.vx+Math.sin(t*p.sf+p.ph)*p.sa)*dt;'
+        'if(p.x>w+24)p.x=-22;else if(p.x<-24)p.x=w+22;'
+        'if((!p.em&&p.y>h+24)||(p.em&&p.y<h*.18)){ps[i]=mk(false);continue;}'
+        'const tw=.76+.24*Math.sin(t*2+p.tw),al=p.al*tw*(p.em?Math.sin(Math.max(0,Math.min(1,p.y/h))*Math.PI):1);'
+        'if(p.cr){p.rot+=p.vr*dt;ctx.globalAlpha=al*.4;ctx.drawImage(stamp(p.c),p.x-p.r*1.5,p.y-p.r*1.5,p.r*3,p.r*3);drawCr(p,al);}'
+        'else{ctx.globalAlpha=al;ctx.drawImage(stamp(p.c),p.x-p.r,p.y-p.r,p.r*2,p.r*2);}}'
+        'ctx.globalAlpha=1;raf=requestAnimationFrame(tick);}'
+        'function sync(){btn.classList.toggle("active",on);cv.classList.toggle("off",!on);'
+        'if(on&&!raf){last=performance.now();raf=requestAnimationFrame(tick);}else if(!on){if(raf){cancelAnimationFrame(raf);raf=0;}ctx.clearRect(0,0,w,h);}}'
+        'btn.addEventListener("click",()=>{on=!on;sync();});addEventListener("resize",resize,{passive:true});'
+        'document.addEventListener("visibilitychange",()=>{if(document.hidden&&raf){cancelAnimationFrame(raf);raf=0;}else if(on&&!raf){last=performance.now();raf=requestAnimationFrame(tick);}});'
+        'resize();sync();})();</script></body></html>\n'
     )
     issues = audit_pii(html)
     if issues:

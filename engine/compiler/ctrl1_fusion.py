@@ -38,6 +38,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from .ir import FusionArtifacts, FusionGraph, FusionPassRecord, FusionReport, KernelOp, TensorDesc
+from engine.sdk.formats import _float_to_fp16_u16, _fp16_u16_to_float
 
 COMPILER_VERSION = "BoardPack-Fusion-3.0"
 
@@ -55,15 +56,26 @@ def _f32_lit(v: float) -> str:
 
 def _fp16_round_arr(arr: np.ndarray) -> np.ndarray:
     """Round array through IEEE-754 binary16 identically to pack_ctrl1_native_int8 + bp_fp16_to_f32."""
-    return np.asarray(arr, dtype=np.float16).astype(np.float32)
+    flat = np.asarray(arr, dtype=np.float32).ravel()
+    out = np.empty(flat.shape, dtype=np.float32)
+    for i, x in enumerate(flat):
+        out[i] = _fp16_u16_to_float(_float_to_fp16_u16(float(x)))
+    return out.reshape(np.asarray(arr).shape)
 
 
 def _int8_vec_round_scalar(val: float) -> float:
-    """Round a 1-element UNPACK_VEC_I8 scalar identically to pack_ctrl1_native_int8."""
+    """Round a 1-element UNPACK_VEC_I8 scalar bit-identically to pack_ctrl1_native_int8."""
     v = float(np.float32(val))
     mx = abs(v)
-    sc = float(np.float16(mx / 127.0 if mx > 1e-12 else 1.0).astype(np.float32))
-    q = int(np.clip(np.rint(v / sc), -127, 127))
+    if mx <= 1e-12:
+        return 0.0
+    s16 = _float_to_fp16_u16(mx / 127.0)
+    sc = _fp16_u16_to_float(s16)
+    if sc <= 0.0:
+        s16 = 0x0001
+        sc = _fp16_u16_to_float(s16)
+    scaled = max(-127.0, min(127.0, float(v) / sc))
+    q = int(math.floor(scaled + 0.5)) if scaled >= 0.0 else int(math.ceil(scaled - 0.5))
     return float(np.float32(q) * np.float32(sc))
 
 
@@ -83,8 +95,10 @@ def _spf(x: float) -> float:
 
 
 def _detect_zero_bilinear(sp: Any, params: np.ndarray) -> bool:
-    if sp.policy_mode == 2 or sp.pol_rank <= 0:
+    if sp.policy_mode == 2:
         return False
+    if sp.pol_rank <= 0:
+        return True
     u = params[sp.offsets["upol"] : sp.offsets["upol"] + sp.pol_rank * sp.D]
     v = params[sp.offsets["vpol"] : sp.offsets["vpol"] + sp.pol_rank * sp.D]
     vg = params[sp.offsets["vgap"] : sp.offsets["vgap"] + sp.pol_rank * sp.C_in]
@@ -212,6 +226,7 @@ def _build_ctrl1_ir_and_passes(
         "Vertically fuse Pointwise 1x1 into W_o projection (eliminates K draws & tPwOut VRAM round-trip)",
         _pass_pw_wo,
         tex_elim=1,
+        applied=dual_spinor,
     )
 
     # Pass 3: Vertical Fusion SE2 + SpatialUpd (-K draws, removes tSeGb!)
@@ -236,6 +251,7 @@ def _build_ctrl1_ir_and_passes(
         "Fuse SE2 gating into SpatialUpd (eliminates K tiny FBO switches & tSeGb allocation)",
         _pass_se2_upd,
         tex_elim=1,
+        applied=dual_spinor,
     )
 
     # Pass 3b: Vertical Fusion PoolStats + SE1 -> FusedPoolSE1 (-K draws, eliminates tick PoolStats!)
@@ -262,6 +278,7 @@ def _build_ctrl1_ir_and_passes(
         "Fuse channel mean/std reduction directly into warp-uniform SE1 (eliminates K PoolStats FBO switches)",
         _pass_pool_se1,
         tex_elim=4 if fused_val_into_out else 0,
+        applied=dual_spinor,
     )
 
     # Pass 4: Dual-Query Shared-KV 4-MRT Attention + j4-vectorized rel / precomputed Loxo2D trig LUT
@@ -325,10 +342,11 @@ def _build_ctrl1_ir_and_passes(
         _pass_const_fold_dce,
         tex_elim=(1 if sp.use_loxo_rel else 0) + (1 if fused_val_into_out else 0),
         unif_elim=2 * K + (1 if sp.use_loxo_rel else 0),
+        applied=dual_spinor,
     )
 
     # Pass 7: Static Texture-Unit Register Allocation & GL State Elision
-    pinned_units = 10  # Units 6..15 hold tDw5,tWpw,tWqkv,tRel,tWo,tSe1,tSe2,tWgu,tWdn,tSched
+    pinned_units = 10 if dual_spinor else 0  # Units 6..15 hold tDw5,tWpw,tWqkv,tRel,tWo,tSe1,tSe2,tWgu,tWdn,tSched
     gl_binds_before = 3 + 1 + K * (2 + 2 + 2 + 5 + 4 + 1 + 3 + 2 + 4 + 2 + 8) + (1 + 6 + 3)
     # With FusedPoolSE1 + pinned static units + bind cache, only changing dynamic textures bind
     gl_binds_after = 4 + K * (2 + 0 + 3 + 6 + 2 + 5 + 0 + 6) + (2 if fused_val_into_out else 4)
@@ -337,13 +355,16 @@ def _build_ctrl1_ir_and_passes(
         "Pin all 10 tick-loop weight textures to dedicated units 6..15 & cache dynamic binds/programs/FBOs",
         lambda: None,
         unif_elim=gl_binds_before - gl_binds_after,
-        applied=True,
+        applied=dual_spinor,
     )
 
     # Shader count
-    shader_count = 11 if not fused_val_into_out else 9
-    if sp.ctrl_type == 13:
-        shader_count += 1  # specialized pMlpUpdFinal eliminates tick-end branch!
+    if not dual_spinor:
+        shader_count = 16 if sp.ctrl_type in (12, 13) else 18
+    else:
+        shader_count = 11 if not fused_val_into_out else 9
+        if sp.ctrl_type == 13:
+            shader_count += 1  # specialized pMlpUpdFinal eliminates tick-end branch!
 
     wasm_defs = {
         "BP_FUSED_ACTIVE": 1,
@@ -783,6 +804,9 @@ void main() {{
     gl.drawArrays(gl.TRIANGLES, 0, 3);"""
     elif pol_mode == 2:
         val_aux_w = 2
+        vwdl2_unif_2 = "uniform sampler2D u_vwdl2;\n" if val_mode == 2 else ""
+        vwdl2_samp_2 = ", ['u_vwdl2', 6]" if val_mode == 2 else ""
+        vwdl2_bind_2 = "\n    this._bind(6, this.tVwdl2);" if val_mode == 2 else ""
         val_aux_init_js = f"""    this.pValAux = this._makeProg(`${{HDR}}
 uniform sampler2D u_mu0;
 uniform sampler2D u_mu1;
@@ -790,8 +814,7 @@ uniform sampler2D u_std0;
 uniform sampler2D u_std1;
 uniform sampler2D u_gap;
 uniform sampler2D u_valw;
-uniform sampler2D u_vwdl2;
-layout(location=0) out vec4 out_aux;
+{vwdl2_unif_2}layout(location=0) out vec4 out_aux;
 {eval_feat_fn}
 void main() {{
   ivec2 fc = ivec2(gl_FragCoord.xy);
@@ -803,7 +826,7 @@ void main() {{
     return;
   }}
   out_aux = vec4(eval_feat_row(16, b), eval_feat_row(17, b), eval_feat_row(18, b), eval_feat_row(19, b));
-}}`, [['u_mu0', 0], ['u_mu1', 1], ['u_std0', 2], ['u_std1', 3], ['u_gap', 4], ['u_valw', 5], ['u_vwdl2', 6]]);"""
+}}`, [['u_mu0', 0], ['u_mu1', 1], ['u_std0', 2], ['u_std1', 3], ['u_gap', 4], ['u_valw', 5]{vwdl2_samp_2}]);"""
         out_init_js = """    // 4-Row Fused Bilinear Chess Readout (4x fewer u_u0/u_u1 loads!)
     this.pOut = this._makeProg(`${HDR}
 uniform sampler2D u_u0;
@@ -856,15 +879,14 @@ void main() {
     out_res = vec4(0.0);
   }
 }`, [['u_u0', 0], ['u_u1', 1], ['u_polw', 2], ['u_aux', 3]]);"""
-        epilogue_dispatch_js = """
+        epilogue_dispatch_js = f"""
     this._draw(this.fValAux, 2, B, this.pValAux);
     this._bind(0, this.tPoolMu0);
     this._bind(1, this.tPoolMu1);
     this._bind(2, this.tPoolStd0);
     this._bind(3, this.tPoolStd1);
     this._bind(4, this.tGap);
-    this._bind(5, this.tValW);
-    this._bind(6, this.tVwdl2);
+    this._bind(5, this.tValW);{vwdl2_bind_2}
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     this._draw(this.fOut, this.outW, B * 64, this.pOut);
@@ -905,6 +927,9 @@ void main() {
   }}
   out_aux = cv;"""
 
+        vwdl2_unif_p = "uniform sampler2D u_vwdl2;\n" if val_mode == 2 else ""
+        vwdl2_samp_p = ", ['u_vwdl2', 7]" if val_mode == 2 else ""
+        vwdl2_bind_p = "\n    this._bind(7, this.tVwdl2);" if val_mode == 2 else ""
         val_aux_init_js = f"""    this.pValAux = this._makeProg(`${{HDR}}
 uniform sampler2D u_mu0;
 uniform sampler2D u_mu1;
@@ -913,7 +938,7 @@ uniform sampler2D u_std1;
 uniform sampler2D u_gap;
 uniform sampler2D u_valw;
 uniform sampler2D u_polw;
-layout(location=0) out vec4 out_aux;
+{vwdl2_unif_p}layout(location=0) out vec4 out_aux;
 {eval_feat_fn}
 void main() {{
   ivec2 fc = ivec2(gl_FragCoord.xy);
@@ -927,7 +952,7 @@ void main() {{
     return;
   }}
 {ctx_block}
-}}`, [['u_mu0', 0], ['u_mu1', 1], ['u_std0', 2], ['u_std1', 3], ['u_gap', 4], ['u_valw', 5], ['u_polw', 6]]);"""
+}}`, [['u_mu0', 0], ['u_mu1', 1], ['u_std0', 2], ['u_std1', 3], ['u_gap', 4], ['u_valw', 5], ['u_polw', 6]{vwdl2_samp_p}]);"""
 
         if zero_bilinear:
             out_bilin_load = ""
@@ -985,7 +1010,7 @@ void main() {{
     this._bind(3, this.tPoolStd1);
     this._bind(4, this.tGap);
     this._bind(5, this.tValW);
-    this._bind(6, this.tPolW);
+    this._bind(6, this.tPolW);{vwdl2_bind_p}
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     this._draw(this.fOut, this.outW, B, this.pOut);
@@ -1024,7 +1049,6 @@ class Ctrl1WebGL {{
     this._vpH = -1;
     this._curProg = null;
     this._bound = new Array(16).fill(null);
-    this.fences = [null, null, null];
 
     const spPtr = wasm.wasm_get_spec_ptr();
     const s32 = new Int32Array(wasm.memory.buffer, spPtr, 32);
@@ -1046,6 +1070,7 @@ class Ctrl1WebGL {{
     }});
     if (!gl || !gl.getExtension('EXT_color_buffer_float')) return;
     this.gl = gl;
+    this.canvas.addEventListener('webglcontextlost', (e) => {{ e.preventDefault(); this.ready = false; }});
     const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     this.maxB = Math.max(1, Math.min({max_batch}, Math.floor(maxTex / {max_row_mult})));
     const dbg = gl.getExtension('WEBGL_debug_renderer_info');
@@ -1878,7 +1903,7 @@ void main() {{
   }}
 
   evalBatch(B) {{
-    if (!this.ready || B <= 0) return;
+    if (!this.ready || B <= 0 || B > this.maxB) return;
     const gl = this.gl;
     this._dispatchForward(B);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
@@ -1888,26 +1913,22 @@ void main() {{
   }}
 
   submitAsync(slot, B) {{
-    if (!this.ready || B <= 0) return;
+    if (!this.ready || B <= 0 || B > this.maxB) return;
     const gl = this.gl;
     slot = ((slot % 3) + 3) % 3;
-    if (this.fences[slot]) {{ gl.deleteSync(this.fences[slot]); this.fences[slot] = null; }}
     this._dispatchForward(B);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbos[slot]);
     gl.readPixels(0, 0, this.outW, B * this.outHMult, gl.RGBA, gl.FLOAT, 0);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    this.fences[slot] = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
     gl.flush();
   }}
 
   finishAsync(slot, B) {{
-    if (!this.ready || B <= 0) return;
+    if (!this.ready || B <= 0 || B > this.maxB) return;
     const gl = this.gl;
     slot = ((slot % 3) + 3) % 3;
     this._ensureViews();
-    const fc = this.fences[slot];
-    if (fc) {{ gl.deleteSync(fc); this.fences[slot] = null; }}
     const len = B * this.outHMult * this.outW * 4;
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbos[slot]);
     gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this._outView, 0, len);
@@ -1932,7 +1953,7 @@ def compile_ctrl1_fused(
     Hs = sp.D // 3
     zero_bilinear = _detect_zero_bilinear(sp, params)
     dual_spinor = (sp.ctrl_type == 13 and Hs % 2 == 0 and sp.head_dim == 8)
-    dual_query_attn = (sp.head_dim == 8)
+    dual_query_attn = bool(dual_spinor and sp.head_dim == 8)
     fused_val_into_out = bool(dual_spinor and sp.policy_mode == 0 and sp.val_head_mode == 0 and zero_bilinear)
 
     _, report = _build_ctrl1_ir_and_passes(

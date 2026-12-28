@@ -189,8 +189,10 @@ class MarsV4WebGL {{
       preserveDrawingBuffer: false, powerPreference: 'high-performance',
     }});
     if (!gl || !gl.getExtension('EXT_color_buffer_float')) return;
-    this.gl = gl;
     const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    if (maxTex < 3072) return; // tEfull requires height 3072; fall back cleanly to WASM SIMD CPU
+    this.gl = gl;
+    this.canvas.addEventListener('webglcontextlost', (e) => {{ e.preventDefault(); this.ready = false; }});
     this.maxB = Math.max(1, Math.min({max_batch}, Math.floor(maxTex / 24)));
     const dbg = gl.getExtension('WEBGL_debug_renderer_info');
     this.rendererInfo = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
@@ -537,7 +539,7 @@ void main() {{
             + dot(texelFetch(u_wup, ivec2(1, wu), 0), ax1)
             + dot(texelFetch(u_wup, ivec2(2, wu), 0), ax2)
             + dot(texelFetch(u_wup, ivec2(3, wu), 0), ax3);
-    float hu = a / (1.0 + exp(-a));
+    float hu = a / (1.0 + exp(-clamp(a, -40.0, 40.0)));
     dn0 += hu * texelFetch(u_wdn, ivec2(0, wd), 0);
     dn1 += hu * texelFetch(u_wdn, ivec2(1, wd), 0);
     dn2 += hu * texelFetch(u_wdn, ivec2(2, wd), 0);
@@ -765,7 +767,7 @@ void main() {{
             + dot(texelFetch(u_m_wup, ivec2(0, u), 0), ax0)
             + dot(texelFetch(u_m_wup, ivec2(1, u), 0), ax1)
             + dot(texelFetch(u_m_wup, ivec2(2, u), 0), ax2);
-    float hu = a / (1.0 + exp(-a));
+    float hu = a / (1.0 + exp(-clamp(a, -40.0, 40.0)));
     dn0 += hu * texelFetch(u_m_wdn, ivec2(0, u), 0);
     dn1 += hu * texelFetch(u_m_wdn, ivec2(1, u), 0);
     dn2 += hu * texelFetch(u_m_wdn, ivec2(2, u), 0);
@@ -859,7 +861,7 @@ void main() {{
     float fg = dot(texelFetch(u_vphi,ivec2(0,6+r),0),ph0)+dot(texelFetch(u_vphi,ivec2(1,6+r),0),ph1)+dot(texelFetch(u_vphi,ivec2(2,6+r),0),ph2)+texelFetch(u_vphi,ivec2(3,6+r),0).x*ph3.x;
     float fb = dot(texelFetch(u_vphi,ivec2(0,10+r),0),ph0)+dot(texelFetch(u_vphi,ivec2(1,10+r),0),ph1)+dot(texelFetch(u_vphi,ivec2(2,10+r),0),ph2)+texelFetch(u_vphi,ivec2(3,10+r),0).x*ph3.x;
     float zr = (1.0 + my_tanh(fg)) * acc[r] + fb;
-    vr += wv2r[r] * (zr / (1.0 + exp(-zr)));
+    vr += wv2r[r] * (zr / (1.0 + exp(-clamp(zr, -40.0, 40.0))));
   }}
   for (int r = 0; r < 2; ++r) {{
     float wm = texelFetch(u_vphi,ivec2(3,4+r),0).w+dot(texelFetch(u_vphi,ivec2(0,4+r),0),ph0)+dot(texelFetch(u_vphi,ivec2(1,4+r),0),ph1)+dot(texelFetch(u_vphi,ivec2(2,4+r),0),ph2)+texelFetch(u_vphi,ivec2(3,4+r),0).x*ph3.x;
@@ -989,7 +991,7 @@ void main() {{
         int j = (j4 << 2) + k;
         vec4 ps0 = texelFetch(u_pol_skip, ivec2(0, j), 0), ps1 = texelFetch(u_pol_skip, ivec2(1, j), 0);
         float z = psc[j] * (ps1.y + pmfin[j] + dot(ps0, sk03) + ps1.x * sk4 + uvec[j] + ctx[k]);
-        l += ps1.z * (z / (1.0 + exp(-z)));
+        l += ps1.z * (z / (1.0 + exp(-clamp(z, -40.0, 40.0))));
       }}
     }}
     lg4[t] = l - alpha_leg * my_softplus(-z_leg);
@@ -1262,7 +1264,7 @@ void main() {{
   }}
 
   evalBatch(B) {{
-    if (!this.ready || B <= 0) return;
+    if (!this.ready || B <= 0 || B > this.maxB) return;
     const gl = this.gl;
     this._dispatchForward(B);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
@@ -1272,25 +1274,22 @@ void main() {{
   }}
 
   submitAsync(slot, B) {{
-    if (!this.ready || B <= 0) return;
+    if (!this.ready || B <= 0 || B > this.maxB) return;
     const gl = this.gl;
     slot = ((slot % 3) + 3) % 3;
-    if (this.fences[slot]) {{ gl.deleteSync(this.fences[slot]); this.fences[slot] = null; }}
     this._dispatchForward(B);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbos[slot]);
     gl.readPixels(0, 0, 17, B, gl.RGBA, gl.FLOAT, 0);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    this.fences[slot] = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
     gl.flush();
   }}
 
   finishAsync(slot, B) {{
-    if (!this.ready || B <= 0) return;
+    if (!this.ready || B <= 0 || B > this.maxB) return;
     const gl = this.gl;
     slot = ((slot % 3) + 3) % 3;
     this._ensureViews();
-    if (this.fences[slot]) {{ gl.deleteSync(this.fences[slot]); this.fences[slot] = null; }}
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbos[slot]);
     gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this._pOut, 0, B * 17 * 4);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
