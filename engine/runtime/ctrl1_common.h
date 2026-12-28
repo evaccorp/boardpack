@@ -387,9 +387,21 @@ static int ctrl_build_layout_and_unpack(int wire_len) {
     uint32_t n_fp16    = h32[18];
     uint32_t n_int8    = h32[19];
 
+    if (wire_len < 80 || wire_len > BP_MAX_WIRE) return -1;
     if (g_sp.L != 1 || (g_sp.ctrl_type != 13 && g_sp.ctrl_type != 12 && g_sp.ctrl_type != 7)) return -2;
-    if (g_sp.D % 3 != 0 || g_sp.D > BP_MAX_D || g_sp.N > BP_MAX_N || g_sp.total_params > BP_MAX_PARAMS) return -3;
-    if (80 + (int)(n_fp16 * 2u + n_int8) > wire_len) return -4;
+    if (g_sp.stem_3x3 != 0) return -2;
+    if (g_sp.R <= 0 || g_sp.C <= 0 || g_sp.N <= 0 || g_sp.N != g_sp.R * g_sp.C || g_sp.N > BP_MAX_N) return -3;
+    if (g_sp.C_in <= 0 || g_sp.C_in > BP_MAX_CIN) return -3;
+    if (g_sp.D <= 0 || g_sp.D % 3 != 0 || g_sp.D > BP_MAX_D) return -3;
+    if (g_sp.H <= 0 || g_sp.H > BP_MAX_H || g_sp.d_h <= 0 || g_sp.d_h > BP_MAX_DH) return -3;
+    if (g_sp.H * g_sp.d_h > BP_MAX_DA || g_sp.d_ff <= 0 || g_sp.d_ff > BP_MAX_DFF) return -3;
+    if (g_sp.se_r <= 0 || g_sp.se_r > BP_MAX_SER || g_sp.K <= 0 || g_sp.K > BP_MAX_K) return -3;
+    if (g_sp.val_head_mode == 2 && (g_sp.val_hid <= 0 || g_sp.val_hid > BP_MAX_VAL_HID)) return -3;
+    if (g_sp.n_promo < 0 || g_sp.n_promo > BP_MAX_PROMO) return -3;
+    if (g_sp.pol_rank < 0 || g_sp.pol_rank > (g_sp.policy_mode == 2 ? BP_MAX_PRANK : 8)) return -3;
+    if (g_sp.total_params <= 0 || g_sp.total_params > BP_MAX_PARAMS) return -3;
+    if (n_fp16 > (uint32_t)BP_MAX_PARAMS || n_int8 > (uint32_t)BP_MAX_PARAMS) return -4;
+    if (80u + n_fp16 * 2u + n_int8 > (uint32_t)wire_len) return -4;
 
     g_sp.Hs    = g_sp.D / 3;
     g_sp.Da    = g_sp.H * g_sp.d_h;
@@ -1316,7 +1328,7 @@ static void ctrl_eval_one_cpu(int b) {
             bfb[sq] = bp_dot(&P[g_off.wbf], s, D);
             btb[sq] = bp_dot(&P[g_off.wbt], s, D);
         }
-        if (g_sp.n_promo > 0 && g_sp.promo_mode == 1) {
+        if (g_sp.n_promo > 0) {
             float glob_p[BP_MAX_PROMO];
             for (int pr = 0; pr < g_sp.n_promo; ++pr) {
                 const float* wp = &P[g_off.wpromo + pr * fd];
@@ -1326,8 +1338,13 @@ static void ctrl_eval_one_cpu(int b) {
             for (int sq = 0; sq < N; ++sq) {
                 const float* s = &u[sq * D];
                 for (int pr = 0; pr < g_sp.n_promo; ++pr) {
-                    prb[sq * BP_MAX_PROMO + pr]        = bp_dot(&P[g_off.wpromo_from + pr * D], s, D);
-                    prb[(N + sq) * BP_MAX_PROMO + pr]  = glob_p[pr] + bp_dot(&P[g_off.wpromo_to + pr * D], s, D);
+                    if (g_sp.promo_mode == 1) {
+                        prb[sq * BP_MAX_PROMO + pr]        = bp_dot(&P[g_off.wpromo_from + pr * D], s, D);
+                        prb[(N + sq) * BP_MAX_PROMO + pr]  = glob_p[pr] + bp_dot(&P[g_off.wpromo_to + pr * D], s, D);
+                    } else {
+                        prb[sq * BP_MAX_PROMO + pr]        = 0.0f;
+                        prb[(N + sq) * BP_MAX_PROMO + pr]  = glob_p[pr];
+                    }
                 }
             }
         }

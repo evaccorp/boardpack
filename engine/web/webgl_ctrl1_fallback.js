@@ -19,7 +19,6 @@ class Ctrl1WebGL {
     this._memBuf = null;
     this._vpW = -1;
     this._vpH = -1;
-    this.fences = [null, null];
 
     const spPtr = wasm.wasm_get_spec_ptr();
     const s32 = new Int32Array(wasm.memory.buffer, spPtr, 32);
@@ -32,7 +31,9 @@ class Ctrl1WebGL {
       Hs: s32[24], Da: s32[25], Da4: s32[26], dff4: s32[27], ser4: s32[28], C_in4: s32[29], N4: s32[30],
     };
     this.sp.dff16 = Math.ceil(this.sp.dff4 / 4);
+    this.sp.dh4 = this.sp.d_h >> 2;
     this.fusedScale = (this.sp.ctrl_type === 13 || this.sp.ctrl_type === 12);
+    if (this.sp.d_h <= 0 || (this.sp.d_h & 3) !== 0 || this.sp.dh4 > 4) return;
 
     this.canvas = document.createElement('canvas');
     this.canvas.width = 64;
@@ -43,6 +44,10 @@ class Ctrl1WebGL {
     });
     if (!gl || !gl.getExtension('EXT_color_buffer_float')) return;
     this.gl = gl;
+    this.canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); this.ready = false; });
+    const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    const maxRowMult = Math.max(this.sp.policy_mode === 2 ? 64 : 1, this.sp.Hs, this.sp.Da4, this.sp.dff16, this.sp.H, this.sp.C_in4);
+    this.maxB = Math.max(1, Math.min(this.maxB, Math.floor(maxTex / maxRowMult)));
     const dbg = gl.getExtension('WEBGL_debug_renderer_info');
     this.rendererInfo = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
 
@@ -386,23 +391,30 @@ void main() {
   out_q = q; out_k = k; out_v = v;
 }`, ['u_u', 'u_wqkv']);
 
-    // 8. Fused 2-MRT RelPos / 2D-Loxo MHA (W=N, H=B*H_DIM) -> 2.0x faster attention!
+    // 8. Parameterized DH4-MRT RelPos / 2D-Loxo MHA (supports d_h in {4, 8, 12, 16})
+    const attnOuts = Array.from({ length: dh4 }, (_, m) => `layout(location=${m}) out vec4 out_o${m};`).join('\n');
+    const attnLoadQ = Array.from({ length: dh4 }, (_, m) => `  vec4 qi${m} = texelFetch(u_q, ivec2(sq_i, row0 + ${m}), 0);`).join('\n');
+    const attnInitAcc = Array.from({ length: dh4 }, (_, m) => `  vec4 acc${m} = vec4(0.0);`).join('\n');
+    const attnLoadK = Array.from({ length: dh4 }, (_, m) => `    vec4 kj${m} = texelFetch(u_k, ivec2(j, row0 + ${m}), 0);`).join('\n');
+    const attnSdot = Array.from({ length: dh4 }, (_, m) => `dot(qi${m}, kj${m})`).join(' + ');
+    const attnKnorm = Array.from({ length: dh4 }, (_, m) => `dot(kj${m}, kj${m})`).join(' + ');
+    const attnLoadV = Array.from({ length: dh4 }, (_, m) => `    vec4 vj${m} = texelFetch(u_v, ivec2(j, row0 + ${m}), 0);`).join('\n');
+    const attnUpdAcc = Array.from({ length: dh4 }, (_, m) => `    acc${m} = acc${m} * alpha + vj${m} * beta;`).join('\n');
+    const attnEmit = Array.from({ length: dh4 }, (_, m) => `  out_o${m} = acc${m} * invl;`).join('\n');
     this.pAttn = this._makeProg(`${HDR}
 uniform sampler2D u_q;
 uniform sampler2D u_k;
 uniform sampler2D u_v;
 uniform sampler2D u_rel;
 uniform sampler2D u_loxo;
-layout(location=0) out vec4 out_o0;
-layout(location=1) out vec4 out_o1;
+${attnOuts}
 void main() {
   ivec2 fc = ivec2(gl_FragCoord.xy);
   int sq_i = fc.x;
   int b = fc.y / H_DIM;
   int h = fc.y - b * H_DIM;
-  int row0 = b * DA4_DIM + h * 2;
-  vec4 qi0 = texelFetch(u_q, ivec2(sq_i, row0 + 0), 0);
-  vec4 qi1 = texelFetch(u_q, ivec2(sq_i, row0 + 1), 0);
+  int row0 = b * DA4_DIM + h * DH4_DIM;
+${attnLoadQ}
   const float INV_SDH = 1.0 / sqrt(float(DH_DIM));
 #if USE_LOXO == 1
   vec2 lx = texelFetch(u_loxo, ivec2(h, 0), 0).xy;
@@ -412,12 +424,10 @@ void main() {
 #endif
   float m = -1e30;
   float l = 0.0;
-  vec4 acc0 = vec4(0.0);
-  vec4 acc1 = vec4(0.0);
+${attnInitAcc}
   for (int j = 0; j < N_DIM; ++j) {
-    vec4 kj0 = texelFetch(u_k, ivec2(j, row0 + 0), 0);
-    vec4 kj1 = texelFetch(u_k, ivec2(j, row0 + 1), 0);
-    float sdot = dot(qi0, kj0) + dot(qi1, kj1);
+${attnLoadK}
+    float sdot = ${attnSdot};
     int j4 = j >> 2;
     int jc = j & 3;
     float sc;
@@ -426,7 +436,7 @@ void main() {
     if (d2d == 0.0) {
       sc = sdot * INV_SDH;
     } else {
-      float Nj = sqrt(dot(kj0, kj0) + dot(kj1, kj1) + 1e-12);
+      float Nj = sqrt(${attnKnorm} + 1e-12);
       float uj = clamp(kj0.x / Nj, -0.999999, 0.999999);
       float phi = min(eta * d2d, 8.0);
       float e1 = exp(-phi), e2 = e1 * e1;
@@ -442,25 +452,30 @@ void main() {
     float er = texelFetch(u_rel, ivec2(j4, relRow), 0)[jc];
     sc = sdot * INV_SDH + er;
 #endif
-    vec4 vj0 = texelFetch(u_v, ivec2(j, row0 + 0), 0);
-    vec4 vj1 = texelFetch(u_v, ivec2(j, row0 + 1), 0);
+${attnLoadV}
     float m_new = max(m, sc);
     float alpha = exp(m - m_new);
     float beta = exp(sc - m_new);
-    acc0 = acc0 * alpha + vj0 * beta;
-    acc1 = acc1 * alpha + vj1 * beta;
+${attnUpdAcc}
     l = l * alpha + beta;
     m = m_new;
   }
   float invl = 1.0 / l;
-  out_o0 = acc0 * invl;
-  out_o1 = acc1 * invl;
+${attnEmit}
 }`, ['u_q', 'u_k', 'u_v', 'u_rel', 'u_loxo']);
 
-    // 9. W_o Projection (reads 2-MRT Attn0/Attn1) + Add PW Branch -> Ysp (W=N, H=B*Hs)
+    // 9. W_o Projection (reads DH4-MRT Attn0..dh4-1) + Add PW Branch -> Ysp (W=N, H=B*Hs)
+    const woUnifs = Array.from({ length: dh4 }, (_, m) => `uniform sampler2D u_o${m};`).join('\n');
+    const woBody = Array.from({ length: dh4 }, (_, m) =>
+      `    vec4 ov${m} = texelFetch(u_o${m}, ivec2(sq, bh + h), 0);\n` +
+      `    int c${m} = (h * DH4_DIM + ${m}) * 3;\n` +
+      `    acc.x += dot(texelFetch(u_wo, ivec2(c${m} + 0, ho), 0), ov${m});\n` +
+      `    acc.y += dot(texelFetch(u_wo, ivec2(c${m} + 1, ho), 0), ov${m});\n` +
+      `    acc.z += dot(texelFetch(u_wo, ivec2(c${m} + 2, ho), 0), ov${m});`
+    ).join('\n');
+    const woSamplers = [...Array.from({ length: dh4 }, (_, m) => `u_o${m}`), 'u_pw', 'u_wo'];
     this.pWoAdd = this._makeProg(`${HDR}
-uniform sampler2D u_o0;
-uniform sampler2D u_o1;
+${woUnifs}
 uniform sampler2D u_pw;
 uniform sampler2D u_wo;
 layout(location=0) out vec4 out_y;
@@ -472,16 +487,10 @@ void main() {
   int bh = b * H_DIM;
   vec3 acc = texelFetch(u_pw, fc, 0).xyz;
   for (int h = 0; h < H_DIM; ++h) {
-    vec4 ov0 = texelFetch(u_o0, ivec2(sq, bh + h), 0);
-    vec4 ov1 = texelFetch(u_o1, ivec2(sq, bh + h), 0);
-    int c0 = (h * 2 + 0) * 3;
-    int c1 = (h * 2 + 1) * 3;
-    acc.x += dot(texelFetch(u_wo, ivec2(c0 + 0, ho), 0), ov0) + dot(texelFetch(u_wo, ivec2(c1 + 0, ho), 0), ov1);
-    acc.y += dot(texelFetch(u_wo, ivec2(c0 + 1, ho), 0), ov0) + dot(texelFetch(u_wo, ivec2(c1 + 1, ho), 0), ov1);
-    acc.z += dot(texelFetch(u_wo, ivec2(c0 + 2, ho), 0), ov0) + dot(texelFetch(u_wo, ivec2(c1 + 2, ho), 0), ov1);
+${woBody}
   }
   out_y = vec4(acc, 0.0);
-}`, ['u_o0', 'u_o1', 'u_pw', 'u_wo']);
+}`, woSamplers);
 
     // 10. 1-Pass 2-MRT Channel Mean & Std Pool across N sites (W=1, H=B*Hs)
     this.pPoolStats = this._makeProg(`${HDR}
@@ -937,8 +946,7 @@ void main() {
     this.tQ       = this._makeTexF32(s.N,     B * s.Da4,   null);
     this.tK       = this._makeTexF32(s.N,     B * s.Da4,   null);
     this.tV       = this._makeTexF32(s.N,     B * s.Da4,   null);
-    this.tAttn0   = this._makeTexF32(s.N,     B * s.H,     null);
-    this.tAttn1   = this._makeTexF32(s.N,     B * s.H,     null);
+    this.tAttns   = Array.from({ length: s.dh4 }, () => this._makeTexF32(s.N, B * s.H, null));
     this.tYsp     = this._makeTexF32(s.N,     B * s.Hs,    null);
     this.tPoolMu  = this._makeTexF32(1,       B * s.Hs,    null);
     this.tPoolStd = this._makeTexF32(1,       B * s.Hs,    null);
@@ -964,7 +972,7 @@ void main() {
     this.fDw      = this._makeFbo([this.tDwOut]);
     this.fPw      = this._makeFbo([this.tPwOut]);
     this.fQkv     = this._makeFbo([this.tQ, this.tK, this.tV]);
-    this.fAttn    = this._makeFbo([this.tAttn0, this.tAttn1]);
+    this.fAttn    = this._makeFbo(this.tAttns);
     this.fYsp     = this._makeFbo([this.tYsp]);
     this.fPool    = this._makeFbo([this.tPoolMu, this.tPoolStd]);
     this.fSeH     = this._makeFbo([this.tSeH]);
@@ -1066,10 +1074,9 @@ void main() {
 
       // Wo + Add PW
       this._draw(this.fYsp, s.N, B * s.Hs, this.pWoAdd);
-      this._bind(0, this.tAttn0);
-      this._bind(1, this.tAttn1);
-      this._bind(2, this.tPwOut);
-      this._bind(3, this.tWo);
+      for (let m = 0; m < s.dh4; ++m) this._bind(m, this.tAttns[m]);
+      this._bind(s.dh4, this.tPwOut);
+      this._bind(s.dh4 + 1, this.tWo);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
       // 1-Pass 2-MRT PoolStats
@@ -1149,7 +1156,7 @@ void main() {
 
   // Synchronous batch eval (used for parity verification & small batches)
   evalBatch(B) {
-    if (!this.ready || B <= 0) return;
+    if (!this.ready || B <= 0 || B > this.maxB) return;
     const gl = this.gl;
     this._dispatchForward(B);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
@@ -1160,30 +1167,23 @@ void main() {
 
   // Non-blocking async GPU submit into PBO[slot] for 2-wave CPU<->GPU pipelining!
   submitAsync(slot, B) {
-    if (!this.ready || B <= 0) return;
+    if (!this.ready || B <= 0 || B > this.maxB) return;
     const gl = this.gl;
     slot &= 1;
-    if (this.fences[slot]) { gl.deleteSync(this.fences[slot]); this.fences[slot] = null; }
     this._dispatchForward(B);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbos[slot]);
     gl.readPixels(0, 0, this.outW, B * this.outHMult, gl.RGBA, gl.FLOAT, 0);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    this.fences[slot] = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
     gl.flush();
   }
 
   // Complete async PBO[slot] readback into WASM memory and unpack!
   finishAsync(slot, B) {
-    if (!this.ready || B <= 0) return;
+    if (!this.ready || B <= 0 || B > this.maxB) return;
     const gl = this.gl;
     slot &= 1;
     this._ensureViews();
-    const fc = this.fences[slot];
-    if (fc) {
-      gl.deleteSync(fc);
-      this.fences[slot] = null;
-    }
     const len = B * this.outHMult * this.outW * 4;
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbos[slot]);
     gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this._outView, 0, len);

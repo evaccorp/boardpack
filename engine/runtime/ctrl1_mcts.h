@@ -34,6 +34,7 @@ typedef struct {
     uint64_t hash;
     float    node_w;
     float    node_v;
+    float    node_mar;
     float    vis_pol;  // incrementally maintained sum of priors of visited edges (n > 0)
     int32_t  edge_off;
     int32_t  node_n;
@@ -46,6 +47,7 @@ typedef struct {
 typedef struct {
     uint64_t hash;
     float    val;
+    float    mar;
     uint16_t n_legal;
     uint16_t n_saved;
     uint32_t moves[MCTS_TT_MAX_MV];
@@ -64,9 +66,11 @@ static int        g_total_sims = 0;
 static int        g_cache_hits = 0;
 static int        g_neural_evals = 0;
 static int        g_in_flight = 0;
+static uint32_t   g_mcts_gen = 1;
 
 // 3-slot leaf banks enabling 3-wave async triple-buffered PBO CPU<->GPU pipelining!
 #define MCTS_WAVE_SLOTS 3
+static uint32_t   g_slot_gen[MCTS_WAVE_SLOTS];
 static int        g_leaf_node[MCTS_WAVE_SLOTS][BP_MAX_B];
 static GameState  g_leaf_state[MCTS_WAVE_SLOTS][BP_MAX_B];
 static int        g_path_len[MCTS_WAVE_SLOTS][BP_MAX_B];
@@ -99,6 +103,7 @@ static int bp_alloc_node(const GameState* st) {
     nd->hash = game_hash(st);
     nd->node_w = 0.0f;
     nd->node_v = 0.0f;
+    nd->node_mar = 0.0f;
     nd->vis_pol = 0.0f;
     nd->edge_off = 0;
     nd->node_n = 0;
@@ -116,9 +121,10 @@ static int bp_alloc_node(const GameState* st) {
     return nid;
 }
 
-static int bp_publish_edges(int nid, const uint32_t* moves, const float* priors, int nm, float val) {
+static int bp_publish_edges(int nid, const uint32_t* moves, const float* priors, int nm, float val, float mar) {
     BpMctsNode* nd = &g_nodes[nid];
     nd->node_v = val;
+    nd->node_mar = mar;
     if (nm <= 0) {
         nd->is_term = 1;
         nd->state = 2;
@@ -154,67 +160,127 @@ static int bp_probe_tt_and_expand(int nid, const GameState* st, float* out_val) 
     int nm = game_gen_moves(st, moves);
     if (nm <= 0 || nm != (int)ent->n_legal) return 0;
     float priors[GAME_MAX_LEGAL];
-    float psum = 0.0f;
+    float saved_sum = 0.0f;
+    int unsaved_cnt = 0;
     for (int i = 0; i < nm; ++i) {
-        float pr = 1e-5f;
+        float pr = -1.0f;
         for (int j = 0; j < (int)ent->n_saved; ++j) {
             if (ent->moves[j] == moves[i]) { pr = (float)ent->prior_q16[j] * (1.0f / 65535.0f); break; }
         }
         priors[i] = pr;
-        psum += pr;
+        if (pr >= 0.0f) saved_sum += pr;
+        else ++unsaved_cnt;
     }
+    if (unsaved_cnt > 0) {
+        float rem = 1.0f - saved_sum;
+        float fallback = (rem > 0.0f) ? (rem / (float)unsaved_cnt) : 1e-6f;
+        if (fallback < 1e-6f) fallback = 1e-6f;
+        for (int i = 0; i < nm; ++i) {
+            if (priors[i] < 0.0f) priors[i] = fallback;
+        }
+    }
+    float psum = 0.0f;
+    for (int i = 0; i < nm; ++i) psum += priors[i];
     float inv = 1.0f / (psum > 1e-12f ? psum : 1.0f);
     for (int i = 0; i < nm; ++i) priors[i] *= inv;
-    if (!bp_publish_edges(nid, moves, priors, nm, ent->val)) return 0;
+    if (!bp_publish_edges(nid, moves, priors, nm, ent->val, ent->mar)) return 0;
     *out_val = ent->val;
     return 1;
 }
 
-static void bp_store_tt(uint64_t h, float val, const uint32_t* moves, const float* priors, int nm) {
+static void bp_store_tt(uint64_t h, float val, float mar, const uint32_t* moves, const float* priors, int nm) {
     if (h == 0ULL || nm <= 0) return;
     BpTtEntry* ent = &g_tt[(uint32_t)(h & MCTS_TT_MASK)];
     ent->hash = h;
     ent->val = val;
+    ent->mar = mar;
     ent->n_legal = (uint16_t)nm;
-    int ns = nm < MCTS_TT_MAX_MV ? nm : MCTS_TT_MAX_MV;
-    ent->n_saved = (uint16_t)ns;
-    for (int i = 0; i < ns; ++i) {
-        ent->moves[i] = moves[i];
-        int q = (int)(priors[i] * 65535.0f + 0.5f);
+    if (nm <= MCTS_TT_MAX_MV) {
+        ent->n_saved = (uint16_t)nm;
+        for (int i = 0; i < nm; ++i) {
+            ent->moves[i] = moves[i];
+            int q = (int)(priors[i] * 65535.0f + 0.5f);
+            if (q < 0) q = 0; else if (q > 65535) q = 65535;
+            ent->prior_q16[i] = (uint16_t)q;
+        }
+        return;
+    }
+    // Keep the top MCTS_TT_MAX_MV moves by highest prior so wide-branching games (Tak/Chess) never drop top moves!
+    int top_idx[MCTS_TT_MAX_MV];
+    float top_p[MCTS_TT_MAX_MV];
+    int min_pos = 0;
+    for (int i = 0; i < MCTS_TT_MAX_MV; ++i) {
+        top_idx[i] = i;
+        top_p[i] = priors[i];
+        if (top_p[i] < top_p[min_pos]) min_pos = i;
+    }
+    for (int i = MCTS_TT_MAX_MV; i < nm; ++i) {
+        if (priors[i] > top_p[min_pos]) {
+            top_idx[min_pos] = i;
+            top_p[min_pos] = priors[i];
+            int mp = 0;
+            for (int j = 1; j < MCTS_TT_MAX_MV; ++j) if (top_p[j] < top_p[mp]) mp = j;
+            min_pos = mp;
+        }
+    }
+    ent->n_saved = (uint16_t)MCTS_TT_MAX_MV;
+    for (int i = 0; i < MCTS_TT_MAX_MV; ++i) {
+        int idx = top_idx[i];
+        ent->moves[i] = moves[idx];
+        int q = (int)(priors[idx] * 65535.0f + 0.5f);
         if (q < 0) q = 0; else if (q > 65535) q = 65535;
         ent->prior_q16[i] = (uint16_t)q;
     }
 }
 
+BP_EXPORT int wasm_mcts_get_max_legal(void) {
+    return GAME_MAX_LEGAL;
+}
+
 BP_EXPORT void wasm_mcts_clear_cache(void) {
     for (int i = 0; i < MCTS_TT_SIZE; ++i) g_tt[i].hash = 0ULL;
+    g_root_id = -1;
+    g_node_cnt = 0;
+    g_edge_cnt = 0;
+    g_in_flight = 0;
+    g_mcts_gen += 1u;
 }
 
 static int bp_mcts_reset_to_state(const GameState* st, int reuse) {
     g_root_state = *st;
     uint64_t target_h = game_hash(st);
+    float term_val = 0.0f;
+    uint8_t target_term = (uint8_t)(game_is_terminal(st, &term_val) ? 1 : 0);
+    int prev_in_flight = g_in_flight;
     g_total_sims = 0;
     g_cache_hits = 0;
     g_neural_evals = 0;
     g_in_flight = 0;
+    g_mcts_gen += 1u;
 
     int reused = 0;
-    if (reuse && g_root_id >= 0 && g_node_cnt > 0 &&
-        g_node_cnt < (MCTS_MAX_NODES * 7) / 8 && g_edge_cnt < (MCTS_MAX_EDGES * 7) / 8) {
+    if (reuse && prev_in_flight == 0 && g_root_id >= 0 && g_root_id < g_node_cnt &&
+        g_node_cnt > 0 &&
+        g_node_cnt < (MCTS_MAX_NODES / 2) && g_edge_cnt < (MCTS_MAX_EDGES / 2)) {
         int r = g_root_id;
-        if (g_nodes[r].hash == target_h) {
+        if (g_nodes[r].hash == target_h && g_nodes[r].state != 1 && g_nodes[r].is_term == target_term) {
             reused = 1;
         } else if (g_nodes[r].state == 2) {
             int nm = g_nodes[r].num_moves;
             for (int k = 0; k < nm && !reused; ++k) {
                 int c1 = g_edges[g_nodes[r].edge_off + k].child;
-                if (c1 < 0) continue;
-                if (g_nodes[c1].hash == target_h) { g_root_id = c1; reused = 1; break; }
+                if (c1 < 0 || c1 >= g_node_cnt) continue;
+                if (g_nodes[c1].hash == target_h && g_nodes[c1].state != 1 && g_nodes[c1].is_term == target_term) {
+                    g_root_id = c1; reused = 1; break;
+                }
                 if (g_nodes[c1].state == 2) {
                     int nm2 = g_nodes[c1].num_moves;
                     for (int j = 0; j < nm2 && !reused; ++j) {
                         int c2 = g_edges[g_nodes[c1].edge_off + j].child;
-                        if (c2 >= 0 && g_nodes[c2].hash == target_h) { g_root_id = c2; reused = 1; break; }
+                        if (c2 >= 0 && c2 < g_node_cnt && g_nodes[c2].hash == target_h &&
+                            g_nodes[c2].state != 1 && g_nodes[c2].is_term == target_term) {
+                            g_root_id = c2; reused = 1; break;
+                        }
                     }
                 }
             }
@@ -235,7 +301,7 @@ BP_EXPORT int wasm_mcts_select_batch_slot(int slot, int B_target, int max_sims,
     if (B_target > BP_MAX_B) B_target = BP_MAX_B;
     if (B_target < 1) B_target = 1;
     int root = g_root_id;
-    if (root < 0 || g_nodes[root].is_term) return 0;
+    if (root < 0 || root >= g_node_cnt || g_nodes[root].is_term) return 0;
 
     // Expand root first if unexpanded (don't pipeline before root is expanded!)
     if (g_nodes[root].state == 0) {
@@ -247,6 +313,7 @@ BP_EXPORT int wasm_mcts_select_batch_slot(int slot, int B_target, int max_sims,
             g_cache_hits += 1;
         } else {
             g_nodes[root].state = 1;
+            g_slot_gen[slot] = g_mcts_gen;
             g_leaf_node[slot][0] = root;
             g_leaf_state[slot][0] = g_root_state;
             g_path_len[slot][0] = 0;
@@ -356,8 +423,8 @@ BP_EXPORT int wasm_mcts_select_batch_slot(int slot, int B_target, int max_sims,
         if (aborted) {
             for (int d = depth - 1; d >= 0; --d) {
                 BpMctsNode* p = &g_nodes[pn[d]];
-                g_edges[p->edge_off + pe[d]].vl -= 1;
-                p->node_n -= 1;
+                if (g_edges[p->edge_off + pe[d]].vl > 0) g_edges[p->edge_off + pe[d]].vl -= 1;
+                if (p->node_n > 0) p->node_n -= 1;
             }
             continue;
         }
@@ -372,7 +439,8 @@ BP_EXPORT int wasm_mcts_select_batch_slot(int slot, int B_target, int max_sims,
                 BpMctsNode* p = &g_nodes[pn[d]];
                 BpMctsEdge* e = &g_edges[p->edge_off + pe[d]];
                 if (e->n == 0) p->vis_pol += e->prior;
-                e->vl -= 1; e->n += 1; e->w += v;
+                if (e->vl > 0) e->vl -= 1;
+                e->n += 1; e->w += v;
                 p->node_done += 1; p->node_w += v;
             }
             g_total_sims += 1;
@@ -387,7 +455,8 @@ BP_EXPORT int wasm_mcts_select_batch_slot(int slot, int B_target, int max_sims,
                     BpMctsNode* p = &g_nodes[pn[d]];
                     BpMctsEdge* e = &g_edges[p->edge_off + pe[d]];
                     if (e->n == 0) p->vis_pol += e->prior;
-                    e->vl -= 1; e->n += 1; e->w += v;
+                    if (e->vl > 0) e->vl -= 1;
+                    e->n += 1; e->w += v;
                     p->node_done += 1; p->node_w += v;
                 }
                 g_total_sims += 1;
@@ -405,13 +474,14 @@ BP_EXPORT int wasm_mcts_select_batch_slot(int slot, int B_target, int max_sims,
         } else {
             for (int d = depth - 1; d >= 0; --d) {
                 BpMctsNode* p = &g_nodes[pn[d]];
-                g_edges[p->edge_off + pe[d]].vl -= 1;
-                p->node_n -= 1;
+                if (g_edges[p->edge_off + pe[d]].vl > 0) g_edges[p->edge_off + pe[d]].vl -= 1;
+                if (p->node_n > 0) p->node_n -= 1;
             }
         }
     }
 
     if (bn > 0) {
+        g_slot_gen[slot] = g_mcts_gen;
         g_in_flight += bn;
     }
     return bn;
@@ -423,36 +493,44 @@ BP_EXPORT int wasm_mcts_select_batch(int B_target, int max_sims, float c_puct, f
 
 BP_EXPORT void wasm_mcts_expand_backprop_slot(int slot, int bn, float inv_pol_temp) {
     slot = ((slot % MCTS_WAVE_SLOTS) + MCTS_WAVE_SLOTS) % MCTS_WAVE_SLOTS;
+    if (g_slot_gen[slot] != g_mcts_gen) return;
+    if (bn < 0) return;
     if (bn > BP_MAX_B) bn = BP_MAX_B;
     if (inv_pol_temp <= 0.0f) inv_pol_temp = 1.0f;
     for (int b = 0; b < bn; ++b) {
         int nid = g_leaf_node[slot][b];
+        if (nid < 0 || nid >= g_node_cnt) continue;
         float val = g_batch_val[b];
+        float mar = g_batch_mar[b];
         if (val > 1.0f) val = 1.0f; else if (val < -1.0f) val = -1.0f;
         BpMctsNode* leaf = &g_nodes[nid];
+        int published = 1;
         if (!leaf->is_term && leaf->state == 1) {
             uint32_t moves[GAME_MAX_LEGAL];
             float priors[GAME_MAX_LEGAL];
             int nm = game_gen_moves(&g_leaf_state[slot][b], moves);
             if (nm > 0) {
                 game_compute_priors(&g_leaf_state[slot][b], b, moves, nm, priors, inv_pol_temp);
-                bp_store_tt(leaf->hash, val, moves, priors, nm);
+                bp_store_tt(leaf->hash, val, mar, moves, priors, nm);
             }
-            bp_publish_edges(nid, moves, priors, nm, val);
+            published = bp_publish_edges(nid, moves, priors, nm, val, mar);
         }
         float v = val;
-        leaf->node_done += 1;
-        leaf->node_w += v;
+        if (published || nid != g_root_id) {
+            leaf->node_done += 1;
+            leaf->node_w += v;
+        }
         int plen = g_path_len[slot][b];
         for (int d = plen - 1; d >= 0; --d) {
             v = -v;
             BpMctsNode* p = &g_nodes[g_path_node[slot][b][d]];
             BpMctsEdge* e = &g_edges[p->edge_off + g_path_edge[slot][b][d]];
             if (e->n == 0) p->vis_pol += e->prior;
-            e->vl -= 1; e->n += 1; e->w += v;
+            if (e->vl > 0) e->vl -= 1;
+            e->n += 1; e->w += v;
             p->node_done += 1; p->node_w += v;
         }
-        g_total_sims += 1;
+        if (published || nid != g_root_id) g_total_sims += 1;
         g_neural_evals += 1;
     }
     g_in_flight -= bn;
@@ -469,16 +547,43 @@ BP_EXPORT int wasm_mcts_get_total_sims(void) {
 
 BP_EXPORT uintptr_t wasm_mcts_get_result(int use_lcb) {
     int root = g_root_id;
-    BpMctsNode* nd = &g_nodes[root];
-    int nm = nd->num_moves;
     g_mcts_res.total_sims = g_total_sims;
     g_mcts_res.cache_hits = g_cache_hits;
     g_mcts_res.neural_evals = g_neural_evals;
     g_mcts_res.nodes = g_node_cnt;
+    if (root < 0 || root >= g_node_cnt) {
+        g_mcts_res.root_done = 0;
+        g_mcts_res.num_root_moves = 0;
+        g_mcts_res.best_move = -1;
+        g_mcts_res.root_q = 0.0f;
+        g_mcts_res.root_mar = 0.0f;
+        g_mcts_res.pv_len = 0;
+        return (uintptr_t)&g_mcts_res;
+    }
+    BpMctsNode* nd = &g_nodes[root];
+    g_mcts_res.root_mar = nd->node_mar;
+    int nm = nd->num_moves;
+    if (nm > GAME_MAX_LEGAL) nm = GAME_MAX_LEGAL;
     g_mcts_res.root_done = nd->node_done;
-    g_mcts_res.root_mar = g_batch_mar[0];
     g_mcts_res.num_root_moves = nm;
     if (nm <= 0) {
+        float tv = 0.0f;
+        if (!nd->is_term && !game_is_terminal(&g_root_state, &tv)) {
+            uint32_t tmp[GAME_MAX_LEGAL];
+            int nfb = game_gen_moves(&g_root_state, tmp);
+            if (nfb > 0) {
+                g_mcts_res.num_root_moves = 1;
+                g_mcts_res.move_id[0] = tmp[0];
+                g_mcts_res.move_n[0] = 0;
+                g_mcts_res.move_q[0] = nd->node_v;
+                g_mcts_res.move_prior[0] = 1.0f;
+                g_mcts_res.best_move = (int32_t)tmp[0];
+                g_mcts_res.root_q = nd->node_v;
+                g_mcts_res.pv_moves[0] = (int32_t)tmp[0];
+                g_mcts_res.pv_len = 1;
+                return (uintptr_t)&g_mcts_res;
+            }
+        }
         g_mcts_res.best_move = -1;
         g_mcts_res.root_q = nd->node_v;
         g_mcts_res.pv_len = 0;

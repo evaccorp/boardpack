@@ -34,32 +34,50 @@ static inline int32_t game_try_solver(const GameState* s, int mode) {
 // Standard WASM Live Game Exports consumed by BoardPack Web Shell
 // -----------------------------------------------------------------------------
 static GameState g_live;
+static int       g_live_inited = 0;
 static int32_t   g_state_out[BP_GAME_UI_INTS];
+
+static inline void bp_ensure_live(void) {
+    if (!g_live_inited) {
+        game_reset(&g_live);
+        g_live_inited = 1;
+    }
+}
 
 BP_EXPORT void wasm_game_reset(void) {
     game_reset(&g_live);
+    g_live_inited = 1;
 }
 
 BP_EXPORT int wasm_game_play(uint32_t mv) {
+    bp_ensure_live();
+    float tv = 0.0f;
+    if (game_is_terminal(&g_live, &tv)) return 0;
     return game_apply_move(&g_live, mv);
 }
 
 BP_EXPORT uintptr_t wasm_game_get_state(void) {
+    bp_ensure_live();
     bp_zero(g_state_out, sizeof(g_state_out));
     game_write_ui_state(&g_live, g_state_out);
     return (uintptr_t)g_state_out;
 }
 
 BP_EXPORT int wasm_game_reset_mcts(int reuse) {
+    bp_ensure_live();
     return bp_mcts_reset_to_state(&g_live, reuse);
 }
 
 BP_EXPORT void wasm_game_prepare_root_eval(void) {
+    bp_ensure_live();
     game_encode_planes(&g_live, g_batch_planes_u8);
     ctrl_pack_batch_planes_gpu(1);
 }
 
 BP_EXPORT int32_t wasm_game_try_solver(int solver_mode) {
+    bp_ensure_live();
+    float tv = 0.0f;
+    if (game_is_terminal(&g_live, &tv)) return -1;
     return game_try_solver(&g_live, solver_mode);
 }
 
