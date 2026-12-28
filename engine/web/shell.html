@@ -1,3 +1,5 @@
+<canvas id="bpAmbienceCanvas" class="bp-ambience-canvas" aria-hidden="true"></canvas>
+<canvas id="bpBurstCanvas" class="bp-burst-canvas" aria-hidden="true"></canvas>
 <div class="app-shell">
   <header class="topbar">
     <div class="brand">
@@ -17,6 +19,9 @@
       </button>
       <button id="btnMind" class="icon-toggle" title="Toggle neural policy &amp; MCTS search overlay on the board">
         <span>✦</span><span>Spinor Mind</span>
+      </button>
+      <button id="btnAmbience" class="icon-toggle active" title="Toggle cozy ambient backdrop &amp; particle effects (Shift+click to cycle theme)">
+        <span id="ambienceIcon">❄</span><span id="ambienceLabel">Snow</span>
       </button>
       <button id="btnSound" class="icon-toggle active" title="Toggle tactile tabletop sound effects">
         <span id="soundIcon">♪</span><span>Sound</span>
@@ -58,6 +63,7 @@
         <div class="board-mount" id="boardMount"></div>
 
         <div class="board-overlay" id="gameoverOverlay">
+          <div class="go-fx" id="goFx" aria-hidden="true"></div>
           <div class="gameover-card">
             <div class="gameover-eyebrow" id="goEyebrow">Match Complete</div>
             <div class="gameover-title" id="goTitle">Game Over</div>

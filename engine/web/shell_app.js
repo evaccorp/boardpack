@@ -18,7 +18,9 @@
   const elTutStepper = $('bpTutStepper'), elTutPanel = $('bpTutPanel'), elTutDiag = $('bpTutDiag'), elTutCap = $('bpTutCap');
   const elTutCopy = $('bpTutCopy'), elTutCount = $('bpTutCount');
   const elTutPrev = $('bpTutPrev'), elTutNext = $('bpTutNext'), elTutClose = $('bpTutClose');
-  const elBtnBackend = $('btnBackend'), elBtnMind = $('btnMind'), elBtnSound = $('btnSound');
+  const elBtnBackend = $('btnBackend'), elBtnMind = $('btnMind'), elBtnAmbience = $('btnAmbience'), elBtnSound = $('btnSound');
+  const elAmbIcon = $('ambienceIcon'), elAmbLabel = $('ambienceLabel');
+  const elAmbCanvas = $('bpAmbienceCanvas'), elBurstCanvas = $('bpBurstCanvas');
   const elBadgeP1 = $('badgeP1'), elBadgeP2 = $('badgeP2');
   const elNameP1 = $('nameP1'), elNameP2 = $('nameP2');
   const elRoleP1 = $('roleP1'), elRoleP2 = $('roleP2');
@@ -34,7 +36,8 @@
   const elStatSpeed = $('statSpeed'), elStatMargin = $('statMargin'), elStatTree = $('statTree'), elStatSolver = $('statSolver');
   const elPvStrip = $('pvStrip'), elFusionStrip = $('fusionStrip'), elParityOut = $('parityOut');
   const elMovesList = $('movesList'), elPlyCount = $('plyCount');
-  const elGoOverlay = $('gameoverOverlay'), elGoTitle = $('goTitle'), elGoScore = $('goScore'), elGoSub = $('goSub');
+  const elGoOverlay = $('gameoverOverlay'), elGoFx = $('goFx'), elGoEyebrow = $('goEyebrow');
+  const elGoTitle = $('goTitle'), elGoScore = $('goScore'), elGoSub = $('goSub');
   const elReplayBar = $('replayBar'), elBtnRpStart = $('btnRpStart'), elBtnRpPrev = $('btnRpPrev');
   const elBtnRpPlay = $('btnRpPlay'), elBtnRpNext = $('btnRpNext'), elBtnRpEnd = $('btnRpEnd');
   const elBtnRpSpeed = $('btnRpSpeed'), elReplaySlider = $('replaySlider'), elReplayPlyLabel = $('replayPlyLabel');
@@ -104,6 +107,17 @@
   let searchCancel = false;
   let searchForceCommit = false;
   let searchSeq = 0;
+  let turnTimerId = null;
+  let autoPassTimerId = null;
+  let turnEpoch = 0;
+  let mctsTreeDirty = false;
+  const elBtnParity = $('btnParity');
+
+  function clearPendingTimers() {
+    turnEpoch++;
+    if (turnTimerId !== null) { clearTimeout(turnTimerId); turnTimerId = null; }
+    if (autoPassTimerId !== null) { clearTimeout(autoPassTimerId); autoPassTimerId = null; }
+  }
 
   // --- Preloaded Zero-Latency Procedural Acoustic Sound Engine ---
   // Pre-renders game-specific physical-modeling PCM AudioBuffers at page boot and
@@ -364,10 +378,8 @@
   function primeAudioOnGesture() {
     const ctx = ensureAudioReady();
     if (!ctx) return;
-    if (ctx.state === 'suspended') {
-      try { ctx.resume().catch(() => {}); } catch (_) {}
-    }
-    if (!audioPrimed) {
+    const warmOnce = () => {
+      if (audioPrimed || ctx.state !== 'running') return;
       audioPrimed = true;
       try {
         // Fire a silent 1-sample buffer to warm up the OS audio output thread immediately
@@ -377,6 +389,11 @@
         s.connect(ctx.destination);
         s.start(0);
       } catch (_) {}
+    };
+    if (ctx.state !== 'running') {
+      try { ctx.resume().then(warmOnce).catch(() => {}); } catch (_) {}
+    } else {
+      warmOnce();
     }
   }
 
@@ -392,8 +409,10 @@
     if (!ctx) return;
     const buf = soundBank.get(key);
     if (!buf) return;
-    if (ctx.state === 'suspended') {
+    if (ctx.state !== 'running') {
+      // Never pile AudioBufferSourceNodes onto a frozen suspended/interrupted clock
       try { ctx.resume().catch(() => {}); } catch (_) {}
+      return;
     }
     try {
       const src = ctx.createBufferSource();
@@ -517,6 +536,634 @@
     // Fallback for any custom SDK game plugin
     fireBuf(kind === 'capture' ? 'chess_capture' : (kind === 'stone' ? 'go_stone' : 'tak_flat'), 0, 0.52, jitter(0.03));
   }
+
+  // --- Cozy Bespoke Ambient Backdrop & Tactile Burst Particle Engine (BP_FX) ---
+  // Runs on lightweight 2D canvases (zero WebGL contention, auto-pauses when tab is hidden,
+  // burst loop sleeps at 0% CPU when idle, respects prefers-reduced-motion).
+  const ATMO_PRESETS = {
+    parlor_snow: {
+      id: 'parlor_snow', icon: '❄', label: 'Snow', title: 'Candlelit Parlor Snow',
+      mode: 'snow', count: 76, wind: 0.20, speed: 0.70,
+      cols: ['#fff9ee', '#e8f3ff', '#daf7e6'], embers: 10, emberCols: ['#f4c96d', '#ffe7aa'],
+    },
+    fireside_snow: {
+      id: 'fireside_snow', icon: '❄', label: 'Snow', title: 'Fireside Study Snowfall',
+      mode: 'snow', count: 78, wind: 0.16, speed: 0.66,
+      cols: ['#fff8ec', '#e9f1ff', '#f7e6c4'], embers: 14, emberCols: ['#ffb95c', '#ffe39f'],
+    },
+    tavern_snow: {
+      id: 'tavern_snow', icon: '❄', label: 'Snow', title: 'Waystone Tavern Snow & Hearth Embers',
+      mode: 'snow', count: 72, wind: 0.26, speed: 0.72,
+      cols: ['#fff7e8', '#e6effa', '#f6e0b8'], embers: 20, emberCols: ['#ffaa44', '#ffd87a', '#ff8034'],
+    },
+    hearth_snow: {
+      id: 'hearth_snow', icon: '❄', label: 'Snow', title: 'Holiday Parlor Snow & Hearth Sparks',
+      mode: 'snow', count: 74, wind: 0.19, speed: 0.70,
+      cols: ['#fff9ee', '#ffeed8', '#e8f3ff'], embers: 16, emberCols: ['#ff9c54', '#ffd872', '#f26a6a'],
+    },
+    aurora_snow: {
+      id: 'aurora_snow', icon: '❄', label: 'Aurora', title: 'Northern Aurora Snowfall',
+      mode: 'snow', count: 80, wind: 0.24, speed: 0.65,
+      cols: ['#f0fbff', '#beefff', '#e4dcff', '#fff4d2'], embers: 14, emberCols: ['#7ee8d2', '#b9a2ff', '#ffe299'],
+    },
+    sakura: {
+      id: 'sakura', icon: '🌸', label: 'Sakura', title: 'Kyoto Sakura Petals & Lantern Motes',
+      mode: 'sakura', count: 40, wind: 0.44, speed: 0.62,
+      petalCols: [['#ffe5ee', '#f2a4be'], ['#ffd7e5', '#e88fad'], ['#fff1f6', '#f7c1d4']],
+      embers: 24, emberCols: ['#ffe19c', '#f5c26b', '#fff5d8'],
+    },
+    aegean: {
+      id: 'aegean', icon: '✦', label: 'Aegean', title: 'Aegean Twilight Breeze, Sunlit Motes & Bougainvillea',
+      mode: 'aegean', count: 48, wind: 0.34, speed: 0.56,
+      cols: ['#ffe6a6', '#a8deff', '#ffffff', '#ffd284'],
+      petalCols: [['#ff8eb4', '#d84a7c'], ['#ffa8c6', '#e46490']], petals: 16,
+    },
+    fireflies: {
+      id: 'fireflies', icon: '✦', label: 'Fireflies', title: 'Twilight Courtyard Fireflies',
+      mode: 'fireflies', count: 56,
+      cols: ['#ffdc7a', '#ffbe54', '#7edaff', '#fff1c2'],
+    },
+  };
+  const GAME_ATMO_MAP = {
+    othello: 'parlor_snow',
+    chess: 'fireside_snow',
+    tak: 'tavern_snow',
+    connect4: 'hearth_snow',
+    hex11: 'aurora_snow',
+    go9: 'sakura',
+    santorini: 'aegean',
+    hex9: 'fireflies',
+  };
+  const defaultThemeKey = GAME_ATMO_MAP[GAME_ID] || 'fireside_snow';
+  const defaultIsSnow = ATMO_PRESETS[defaultThemeKey]?.mode === 'snow' && defaultThemeKey !== 'aurora_snow';
+  const themeCycleOrder = [
+    defaultThemeKey,
+    ...(defaultIsSnow ? [] : ['tavern_snow']),
+    'sakura', 'aegean', 'fireflies', 'aurora_snow',
+  ].filter((v, i, a) => a.indexOf(v) === i);
+  let themeCycleIdx = 0;
+
+  if (document.body) document.body.classList.add('atmo-' + GAME_ID);
+
+  const BP_FX = (() => {
+    const reducedMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    let enabled = !reducedMotion;
+    let activeTheme = ATMO_PRESETS[defaultThemeKey] || ATMO_PRESETS.fireside_snow;
+
+    const aCtx = elAmbCanvas ? elAmbCanvas.getContext('2d', { alpha: true }) : null;
+    const bCtx = elBurstCanvas ? elBurstCanvas.getContext('2d', { alpha: true }) : null;
+    let vw = window.innerWidth || 1280, vh = window.innerHeight || 800, dpr = 1;
+    let ambParticles = [], emberParticles = [];
+    let bursts = [], rings = [];
+    let ambRaf = 0, burstRaf = 0;
+    let lastAmbT = 0, lastBurstT = 0;
+    const stampCache = new Map();
+
+    function getGlowStamp(hex) {
+      let c = stampCache.get(hex);
+      if (c) return c;
+      c = document.createElement('canvas');
+      c.width = c.height = 40;
+      const g = c.getContext('2d');
+      const r = g.createRadialGradient(20, 20, 0.5, 20, 20, 19);
+      r.addColorStop(0, '#ffffff');
+      r.addColorStop(0.28, hex);
+      r.addColorStop(0.62, hex + '55');
+      r.addColorStop(1, hex + '00');
+      g.fillStyle = r;
+      g.fillRect(0, 0, 40, 40);
+      stampCache.set(hex, c);
+      return c;
+    }
+
+    function resize() {
+      vw = Math.max(320, window.innerWidth || 1280);
+      vh = Math.max(320, window.innerHeight || 800);
+      dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      for (const cv of [elAmbCanvas, elBurstCanvas]) {
+        if (!cv) continue;
+        cv.width = Math.round(vw * dpr);
+        cv.height = Math.round(vh * dpr);
+      }
+      if (aCtx) aCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (bCtx) bCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    function spawnAmbParticle(theme, randomY) {
+      const z = 0.34 + Math.random() * 0.66; // depth 0.34 (far) .. 1.0 (near)
+      if (theme.mode === 'snow') {
+        const col = theme.cols[Math.floor(Math.random() * theme.cols.length)];
+        const isCrystal = z > 0.58 && Math.random() < 0.28;
+        const r = isCrystal ? (4.2 + z * 4.4) : (2.6 + z * 5.8);
+        return {
+          kind: isCrystal ? 'crystal' : 'flake',
+          x: Math.random() * vw,
+          y: randomY ? Math.random() * vh : (-r * 2 - Math.random() * 40),
+          z, r, col,
+          vy: (18 + z * 34) * (theme.speed || 0.7),
+          vx: (theme.wind || 0.2) * (12 + z * 22) + (Math.random() - 0.42) * 10,
+          phase: Math.random() * Math.PI * 2,
+          swayAmp: 10 + z * 22,
+          swayFreq: 0.45 + Math.random() * 0.75,
+          rot: Math.random() * Math.PI * 2,
+          vrot: (Math.random() - 0.5) * 0.85,
+          alpha: isCrystal ? (0.34 + z * 0.34) : (0.24 + z * 0.44),
+          twinkle: Math.random() * Math.PI * 2,
+        };
+      }
+      if (theme.mode === 'sakura') {
+        const pair = theme.petalCols[Math.floor(Math.random() * theme.petalCols.length)];
+        return {
+          kind: 'petal',
+          x: randomY ? Math.random() * vw : (Math.random() * (vw + 160) - 120),
+          y: randomY ? Math.random() * vh : (-18 - Math.random() * 60),
+          z, r: 4.5 + z * 4.8, c1: pair[0], c2: pair[1],
+          vy: (18 + z * 24) * (theme.speed || 0.62),
+          vx: (theme.wind || 0.4) * (20 + z * 24) + (Math.random() - 0.3) * 12,
+          phase: Math.random() * Math.PI * 2,
+          swayAmp: 18 + z * 28,
+          swayFreq: 0.65 + Math.random() * 0.75,
+          rot: Math.random() * Math.PI * 2,
+          vrot: (Math.random() - 0.5) * 1.4,
+          flip: Math.random() * Math.PI * 2,
+          vflip: 1.1 + Math.random() * 1.8,
+          alpha: 0.42 + z * 0.38,
+        };
+      }
+      if (theme.mode === 'aegean') {
+        const isPetal = Math.random() < ((theme.petals || 14) / Math.max(1, theme.count));
+        if (isPetal) {
+          const pair = theme.petalCols[Math.floor(Math.random() * theme.petalCols.length)];
+          return {
+            kind: 'petal',
+            x: randomY ? Math.random() * vw : (-24 - Math.random() * 60),
+            y: randomY ? Math.random() * vh : (Math.random() * vh * 0.72),
+            z, r: 4.4 + z * 4.0, c1: pair[0], c2: pair[1],
+            vy: 8 + z * 15,
+            vx: 22 + z * 30,
+            phase: Math.random() * Math.PI * 2,
+            swayAmp: 14 + z * 20,
+            swayFreq: 0.8 + Math.random() * 0.8,
+            rot: Math.random() * Math.PI * 2,
+            vrot: (Math.random() - 0.5) * 1.6,
+            flip: Math.random() * Math.PI * 2,
+            vflip: 1.4 + Math.random() * 1.6,
+            alpha: 0.42 + z * 0.34,
+          };
+        }
+        const col = theme.cols[Math.floor(Math.random() * theme.cols.length)];
+        return {
+          kind: 'mote',
+          x: Math.random() * vw,
+          y: randomY ? Math.random() * vh : (vh + 16 + Math.random() * 30),
+          z, r: 3.4 + z * 6.8, col,
+          vy: -(6 + z * 13),
+          vx: 10 + z * 16,
+          phase: Math.random() * Math.PI * 2,
+          swayAmp: 12 + z * 18,
+          swayFreq: 0.45 + Math.random() * 0.65,
+          alpha: 0.20 + z * 0.38,
+          twinkle: Math.random() * Math.PI * 2,
+          twSpeed: 0.9 + Math.random() * 1.4,
+        };
+      }
+      // Fireflies
+      const col = theme.cols[Math.floor(Math.random() * theme.cols.length)];
+      return {
+        kind: 'firefly',
+        x: Math.random() * vw,
+        y: Math.random() * vh,
+        z, r: 5.5 + z * 8.0, col,
+        vx: (Math.random() - 0.5) * 18,
+        vy: (Math.random() - 0.5) * 14,
+        phase: Math.random() * Math.PI * 2,
+        phaseY: Math.random() * Math.PI * 2,
+        freqX: 0.35 + Math.random() * 0.55,
+        freqY: 0.28 + Math.random() * 0.50,
+        pulse: Math.random() * Math.PI * 2,
+        pulseSpeed: 1.1 + Math.random() * 1.7,
+        alpha: 0.34 + z * 0.46,
+      };
+    }
+
+    function spawnEmber(theme, randomY) {
+      const cols = theme.emberCols || ['#ffbe64', '#ffe29c'];
+      const col = cols[Math.floor(Math.random() * cols.length)];
+      const z = 0.4 + Math.random() * 0.6;
+      return {
+        x: Math.random() * vw,
+        y: randomY ? (vh * (0.35 + Math.random() * 0.65)) : (vh + 12 + Math.random() * 30),
+        z, r: 3.2 + z * 5.6, col,
+        vy: -(12 + z * 22),
+        vx: (Math.random() - 0.5) * 10,
+        phase: Math.random() * Math.PI * 2,
+        swayAmp: 12 + z * 18,
+        swayFreq: 0.65 + Math.random() * 0.8,
+        alpha: 0.22 + z * 0.36,
+        twinkle: Math.random() * Math.PI * 2,
+      };
+    }
+
+    function rebuildParticles() {
+      ambParticles = [];
+      emberParticles = [];
+      const scale = Math.max(0.55, Math.min(1.15, (vw * vh) / (1280 * 800)));
+      const nMain = Math.round((activeTheme.count || 60) * scale);
+      for (let i = 0; i < nMain; i++) ambParticles.push(spawnAmbParticle(activeTheme, true));
+      const nEmb = Math.round((activeTheme.embers || 0) * scale);
+      for (let i = 0; i < nEmb; i++) emberParticles.push(spawnEmber(activeTheme, true));
+    }
+
+    function drawCrystal(ctx, x, y, r, rot, col, alpha) {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(rot);
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = Math.max(0.75, r * 0.13);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let k = 0; k < 6; k++) {
+        const a = (k * Math.PI) / 3;
+        const ca = Math.cos(a), sa = Math.sin(a);
+        ctx.moveTo(0, 0);
+        ctx.lineTo(ca * r, sa * r);
+        const bx = ca * r * 0.58, by = sa * r * 0.58;
+        const a1 = a + 0.55, a2 = a - 0.55;
+        ctx.moveTo(bx, by);
+        ctx.lineTo(bx + Math.cos(a1) * r * 0.34, by + Math.sin(a1) * r * 0.34);
+        ctx.moveTo(bx, by);
+        ctx.lineTo(bx + Math.cos(a2) * r * 0.34, by + Math.sin(a2) * r * 0.34);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawPetal(ctx, x, y, r, rot, flip, c1, c2, alpha) {
+      const sy = 0.32 + 0.68 * Math.abs(Math.cos(flip));
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(rot);
+      ctx.scale(1, sy);
+      ctx.globalAlpha = alpha;
+      const gr = ctx.createLinearGradient(-r, -r, r, r);
+      gr.addColorStop(0, c1);
+      gr.addColorStop(1, c2);
+      ctx.fillStyle = gr;
+      ctx.beginPath();
+      ctx.moveTo(0, r * 0.85);
+      ctx.bezierCurveTo(-r * 0.95, r * 0.3, -r * 0.9, -r * 0.72, -r * 0.22, -r * 0.82);
+      ctx.lineTo(0, -r * 0.52);
+      ctx.lineTo(r * 0.22, -r * 0.82);
+      ctx.bezierCurveTo(r * 0.9, -r * 0.72, r * 0.95, r * 0.3, 0, r * 0.85);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function stepAmbience(now) {
+      ambRaf = 0;
+      if (!enabled || !aCtx || document.hidden) return;
+      const dt = Math.min(0.04, Math.max(0.004, lastAmbT ? (now - lastAmbT) / 1000 : 0.016));
+      lastAmbT = now;
+      const tSec = now * 0.001;
+      aCtx.clearRect(0, 0, vw, vh);
+
+      // Rising warm hearth embers / lantern motes
+      for (let i = 0; i < emberParticles.length; i++) {
+        const e = emberParticles[i];
+        e.y += e.vy * dt;
+        e.x += (e.vx + Math.sin(tSec * e.swayFreq + e.phase) * e.swayAmp * 0.45) * dt;
+        const hFrac = Math.max(0, Math.min(1, e.y / vh));
+        const fade = Math.sin(hFrac * Math.PI);
+        const tw = 0.65 + 0.35 * Math.sin(tSec * 2.4 + e.twinkle);
+        const al = e.alpha * fade * tw;
+        if (al > 0.015) {
+          aCtx.globalAlpha = al;
+          const st = getGlowStamp(e.col);
+          aCtx.drawImage(st, e.x - e.r, e.y - e.r, e.r * 2, e.r * 2);
+        }
+        if (e.y < vh * 0.16 || e.x < -30 || e.x > vw + 30) {
+          emberParticles[i] = spawnEmber(activeTheme, false);
+        }
+      }
+
+      // Main atmosphere layer (snow, sakura, aegean, or fireflies)
+      for (let i = 0; i < ambParticles.length; i++) {
+        const p = ambParticles[i];
+        if (p.kind === 'firefly') {
+          p.x += (p.vx + Math.sin(tSec * p.freqX + p.phase) * 14) * dt;
+          p.y += (p.vy + Math.cos(tSec * p.freqY + p.phaseY) * 11) * dt;
+          if (p.x < -24) p.x = vw + 24;
+          else if (p.x > vw + 24) p.x = -24;
+          if (p.y < -24) p.y = vh + 24;
+          else if (p.y > vh + 24) p.y = -24;
+          const pulse = 0.16 + 0.84 * Math.pow(0.5 + 0.5 * Math.sin(tSec * p.pulseSpeed + p.pulse), 1.6);
+          aCtx.globalAlpha = p.alpha * pulse;
+          const st = getGlowStamp(p.col);
+          aCtx.drawImage(st, p.x - p.r, p.y - p.r, p.r * 2, p.r * 2);
+          continue;
+        }
+        if (p.kind === 'mote') {
+          p.y += p.vy * dt;
+          p.x += (p.vx + Math.sin(tSec * p.swayFreq + p.phase) * p.swayAmp * 0.45) * dt;
+          if (p.y < -20) { p.y = vh + 18; p.x = Math.random() * vw; }
+          if (p.x > vw + 20) p.x = -18;
+          else if (p.x < -20) p.x = vw + 18;
+          const tw = 0.45 + 0.55 * Math.sin(tSec * p.twSpeed + p.twinkle);
+          aCtx.globalAlpha = p.alpha * tw;
+          const st = getGlowStamp(p.col);
+          aCtx.drawImage(st, p.x - p.r, p.y - p.r, p.r * 2, p.r * 2);
+          continue;
+        }
+        if (p.kind === 'petal') {
+          p.y += p.vy * dt;
+          p.x += (p.vx + Math.sin(tSec * p.swayFreq + p.phase) * p.swayAmp) * dt;
+          p.rot += p.vrot * dt;
+          p.flip += p.vflip * dt;
+          drawPetal(aCtx, p.x, p.y, p.r, p.rot, p.flip, p.c1, p.c2, p.alpha);
+          if (p.y > vh + 26 || p.x > vw + 44) {
+            ambParticles[i] = spawnAmbParticle(activeTheme, false);
+          }
+          continue;
+        }
+        // Snow (soft bokeh flake or rotating 6-point frost crystal)
+        p.y += p.vy * dt;
+        p.x += (p.vx + Math.sin(tSec * p.swayFreq + p.phase) * p.swayAmp) * dt;
+        if (p.x > vw + 26) p.x = -24;
+        else if (p.x < -26) p.x = vw + 24;
+        if (p.y > vh + 26) {
+          ambParticles[i] = spawnAmbParticle(activeTheme, false);
+          continue;
+        }
+        const tw = 0.78 + 0.22 * Math.sin(tSec * 1.9 + p.twinkle);
+        if (p.kind === 'crystal') {
+          p.rot += p.vrot * dt;
+          const st = getGlowStamp(p.col);
+          aCtx.globalAlpha = p.alpha * 0.42 * tw;
+          aCtx.drawImage(st, p.x - p.r * 1.5, p.y - p.r * 1.5, p.r * 3, p.r * 3);
+          drawCrystal(aCtx, p.x, p.y, p.r, p.rot, p.col, p.alpha * tw);
+        } else {
+          aCtx.globalAlpha = p.alpha * tw;
+          const st = getGlowStamp(p.col);
+          aCtx.drawImage(st, p.x - p.r, p.y - p.r, p.r * 2, p.r * 2);
+        }
+      }
+      aCtx.globalAlpha = 1;
+      ambRaf = requestAnimationFrame(stepAmbience);
+    }
+
+    function ensureBurstLoop() {
+      if (burstRaf || !bCtx || !enabled || document.hidden) return;
+      lastBurstT = performance.now();
+      burstRaf = requestAnimationFrame(stepBursts);
+    }
+
+    function stepBursts(now) {
+      burstRaf = 0;
+      if (!bCtx) return;
+      if (!enabled || document.hidden) {
+        bursts.length = 0;
+        rings.length = 0;
+        bCtx.clearRect(0, 0, vw, vh);
+        return;
+      }
+      const dt = Math.min(0.04, Math.max(0.004, lastBurstT ? (now - lastBurstT) / 1000 : 0.016));
+      lastBurstT = now;
+      bCtx.clearRect(0, 0, vw, vh);
+
+      for (let i = rings.length - 1; i >= 0; i--) {
+        const rg = rings[i];
+        rg.age += dt;
+        if (rg.age >= rg.life) { rings.splice(i, 1); continue; }
+        const t = rg.age / rg.life;
+        const ease = 1 - Math.pow(1 - t, 3);
+        const rad = rg.r0 + (rg.r1 - rg.r0) * ease;
+        bCtx.save();
+        bCtx.globalAlpha = (1 - t) * rg.alpha;
+        bCtx.strokeStyle = rg.color;
+        bCtx.lineWidth = Math.max(0.8, rg.width * (1 - t * 0.65));
+        bCtx.beginPath();
+        bCtx.arc(rg.x, rg.y, rad, 0, Math.PI * 2);
+        bCtx.stroke();
+        bCtx.restore();
+      }
+
+      for (let i = bursts.length - 1; i >= 0; i--) {
+        const p = bursts[i];
+        p.age += dt;
+        if (p.age >= p.life) { bursts.splice(i, 1); continue; }
+        const t = p.age / p.life;
+        const dragPow = Math.pow(p.drag, dt * 60);
+        p.vx *= dragPow;
+        p.vy = p.vy * dragPow + p.gravity * (dt * 60);
+        p.x += p.vx * (dt * 60);
+        p.y += p.vy * (dt * 60);
+        p.rot += p.vrot * dt;
+        const fade = t < 0.14 ? (t / 0.14) : Math.pow(1 - (t - 0.14) / 0.86, 1.45);
+        const sz = p.size * (1 - t * 0.48);
+        const al = p.alpha * fade;
+        if (al <= 0.01 || sz <= 0.2) continue;
+
+        if (p.shape === 'diamond') {
+          bCtx.save();
+          bCtx.translate(p.x, p.y);
+          bCtx.rotate(p.rot);
+          bCtx.globalAlpha = al;
+          bCtx.fillStyle = p.color;
+          bCtx.beginPath();
+          bCtx.moveTo(0, -sz * 1.45);
+          bCtx.quadraticCurveTo(sz * 0.18, -sz * 0.18, sz * 1.1, 0);
+          bCtx.quadraticCurveTo(sz * 0.18, sz * 0.18, 0, sz * 1.45);
+          bCtx.quadraticCurveTo(-sz * 0.18, sz * 0.18, -sz * 1.1, 0);
+          bCtx.quadraticCurveTo(-sz * 0.18, -sz * 0.18, 0, -sz * 1.45);
+          bCtx.fill();
+          bCtx.restore();
+        } else if (p.shape === 'petal') {
+          drawPetal(bCtx, p.x, p.y, sz * 1.3, p.rot, p.age * 5.2, p.color, p.color2 || p.color, al);
+        } else {
+          bCtx.globalAlpha = al;
+          const st = getGlowStamp(p.color);
+          const rr = sz * (p.shape === 'dust' ? 2.6 : 2.1);
+          bCtx.drawImage(st, p.x - rr, p.y - rr, rr * 2, rr * 2);
+        }
+      }
+      bCtx.globalAlpha = 1;
+      if (bursts.length > 0 || rings.length > 0) {
+        burstRaf = requestAnimationFrame(stepBursts);
+      }
+    }
+
+    function emitNow(x, y, opts = {}) {
+      if (!enabled || !bCtx || !Number.isFinite(x) || !Number.isFinite(y)) return;
+      const count = Math.max(0, Math.min(48, opts.count ?? 12));
+      const cols = opts.colors && opts.colors.length ? opts.colors : ['#fae09c', '#f2c268', '#fff4d4'];
+      const baseSpd = opts.speed ?? 1.85;
+      const gravity = opts.gravity ?? 0.04;
+      const drag = opts.drag ?? 0.93;
+      const baseSz = opts.size ?? 3.1;
+      const baseLife = (opts.life ?? 540) / 1000;
+      const spread = opts.spread ?? Math.PI * 2;
+      const baseAng = opts.angle ?? 0;
+      const shape = opts.shape || 'mixed';
+      const jitterR = opts.jitter ?? 4;
+
+      if (opts.ring) {
+        rings.push({
+          x, y,
+          r0: opts.ring.r0 ?? 6,
+          r1: opts.ring.radius ?? 32,
+          color: opts.ring.color || cols[0],
+          width: opts.ring.width ?? 2.0,
+          alpha: opts.ring.alpha ?? 0.65,
+          age: 0,
+          life: (opts.ring.life ?? 420) / 1000,
+        });
+      }
+
+      for (let i = 0; i < count; i++) {
+        const ang = (spread >= Math.PI * 2 - 0.01)
+          ? ((i / Math.max(1, count)) * Math.PI * 2 + (Math.random() - 0.5) * 0.55)
+          : (baseAng + (Math.random() - 0.5) * spread);
+        const spd = baseSpd * (0.42 + Math.random() * 0.95);
+        const sh = shape === 'mixed' ? (i % 3 === 0 ? 'diamond' : 'spark') : shape;
+        bursts.push({
+          x: x + (Math.random() - 0.5) * jitterR * 2,
+          y: y + (Math.random() - 0.5) * jitterR * 2,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd + (opts.vyBias ?? -0.35),
+          gravity, drag,
+          size: baseSz * (0.65 + Math.random() * 0.65),
+          color: cols[i % cols.length],
+          color2: cols[(i + 1) % cols.length],
+          shape: sh,
+          alpha: opts.alpha ?? 0.92,
+          rot: Math.random() * Math.PI * 2,
+          vrot: (Math.random() - 0.5) * 5.2,
+          age: 0,
+          life: baseLife * (0.72 + Math.random() * 0.52),
+        });
+      }
+      if (bursts.length > 260) bursts.splice(0, bursts.length - 260);
+      ensureBurstLoop();
+    }
+
+    function burst(x, y, opts = {}) {
+      if (!enabled) return;
+      if (opts.delay && opts.delay > 0) {
+        setTimeout(() => emitNow(x, y, opts), opts.delay);
+      } else {
+        emitNow(x, y, opts);
+      }
+    }
+
+    function burstEl(el, opts = {}) {
+      if (!enabled || !el || !el.getBoundingClientRect) return;
+      const fire = () => {
+        const r = el.getBoundingClientRect();
+        if (!r.width && !r.height) return;
+        emitNow(r.left + r.width * 0.5, r.top + r.height * 0.5, opts);
+      };
+      if (opts.delay && opts.delay > 0) setTimeout(fire, opts.delay);
+      else fire();
+    }
+
+    function celebrate(cardEl, isHumanWin) {
+      if (!enabled) return;
+      const r = cardEl ? cardEl.getBoundingClientRect() : { left: vw * 0.35, top: vh * 0.35, width: vw * 0.3, height: vh * 0.25 };
+      const cx = r.left + r.width * 0.5, cy = r.top + r.height * 0.5;
+      const cols = ['#fae09c', '#f2c268', '#fff5d8', '#7cebb0', '#e5b158'];
+      const n = isHumanWin ? 28 : 14;
+      emitNow(cx, cy, {
+        count: n, colors: cols, speed: 3.1, gravity: 0.032, drag: 0.955,
+        size: 4.0, life: 1350, shape: 'mixed', jitter: Math.min(80, r.width * 0.25),
+        vyBias: -1.1, ring: { color: '#f4d382', r0: 28, radius: Math.max(r.width * 0.62, 130), width: 2.2, life: 680, alpha: 0.45 },
+      });
+      if (isHumanWin) {
+        setTimeout(() => {
+          emitNow(r.left + r.width * 0.18, r.top + r.height * 0.22, {
+            count: 12, colors: cols, speed: 2.1, gravity: 0.028, drag: 0.96, size: 3.4, life: 1150, shape: 'diamond', vyBias: -0.9,
+          });
+          emitNow(r.left + r.width * 0.82, r.top + r.height * 0.22, {
+            count: 12, colors: cols, speed: 2.1, gravity: 0.028, drag: 0.96, size: 3.4, life: 1150, shape: 'diamond', vyBias: -0.9,
+          });
+        }, 210);
+      }
+    }
+
+    function syncButton() {
+      if (!elBtnAmbience) return;
+      elBtnAmbience.classList.toggle('active', enabled);
+      if (elAmbIcon) elAmbIcon.textContent = activeTheme.icon;
+      if (elAmbLabel) elAmbLabel.textContent = activeTheme.label;
+      elBtnAmbience.title = `${activeTheme.title} — click to ${enabled ? 'pause' : 'enable'} (Shift+click to cycle theme)`;
+      if (elAmbCanvas) elAmbCanvas.classList.toggle('off', !enabled);
+    }
+
+    function start() {
+      if (!enabled || !aCtx || document.hidden || ambRaf) return;
+      lastAmbT = performance.now();
+      ambRaf = requestAnimationFrame(stepAmbience);
+    }
+
+    function stop() {
+      if (ambRaf) { cancelAnimationFrame(ambRaf); ambRaf = 0; }
+      if (burstRaf) { cancelAnimationFrame(burstRaf); burstRaf = 0; }
+      bursts.length = 0;
+      rings.length = 0;
+      if (aCtx) aCtx.clearRect(0, 0, vw, vh);
+      if (bCtx) bCtx.clearRect(0, 0, vw, vh);
+    }
+
+    function setEnabled(v) {
+      enabled = !!v;
+      syncButton();
+      if (enabled) {
+        if (!ambParticles.length) rebuildParticles();
+        start();
+      } else {
+        stop();
+      }
+    }
+
+    function setTheme(key) {
+      if (!ATMO_PRESETS[key]) return;
+      activeTheme = ATMO_PRESETS[key];
+      rebuildParticles();
+      syncButton();
+      if (enabled) start();
+    }
+
+    function cycleTheme() {
+      themeCycleIdx = (themeCycleIdx + 1) % themeCycleOrder.length;
+      if (!enabled) enabled = true;
+      setTheme(themeCycleOrder[themeCycleIdx]);
+    }
+
+    resize();
+    rebuildParticles();
+    syncButton();
+    if (enabled) start();
+
+    window.addEventListener('resize', () => { resize(); rebuildParticles(); }, { passive: true });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (ambRaf) { cancelAnimationFrame(ambRaf); ambRaf = 0; }
+        if (burstRaf) { cancelAnimationFrame(burstRaf); burstRaf = 0; }
+      } else if (enabled) {
+        start();
+        if (bursts.length > 0 || rings.length > 0) ensureBurstLoop();
+      }
+    });
+
+    return {
+      burst, burstEl, celebrate,
+      isOn: () => enabled,
+      setEnabled, setTheme, cycleTheme,
+      getTheme: () => activeTheme.id,
+      getActiveCount: () => ambParticles.length + emberParticles.length,
+    };
+  })();
+  window.BP_FX = BP_FX;
 
   // --- Empirical Calibration Math ---
   function interpLogX(x, knots) {
@@ -687,7 +1334,7 @@
   }
   function isHumanTurn() {
     const st = BOARD.getState();
-    return !st.terminal && !searchActive && !replayPlaying && !isSideAi(st.turn);
+    return !st.terminal && !st.autoPass && !searchActive && !replayPlaying && !isSideAi(st.turn);
   }
 
   function updateEvalBar(qP1) {
@@ -744,7 +1391,7 @@
     elReplaySlider.disabled = (total === 0);
     elReplayPlyLabel.textContent = `${cur}/${total}`;
     elBtnRpSpeed.textContent = REPLAY_SPEEDS[replaySpeedIdx].label;
-    const showResume = !replayPlaying && !st.terminal && inReplay && (cur < total || isSideAi(st.turn));
+    const showResume = !replayPlaying && !st.terminal && inReplay && (cur < total || isSideAi(st.turn) || st.autoPass);
     elBtnResumeHere.style.display = showResume ? 'inline-flex' : 'none';
   }
 
@@ -763,17 +1410,27 @@
     elBadgeP1.classList.toggle('active-turn', !st.terminal && st.turn === 1);
     elBadgeP2.classList.toggle('active-turn', !st.terminal && st.turn === 2);
 
-    const humanCanAct = !st.terminal && !searchActive && !replayPlaying && !isSideAi(st.turn);
-    elBtnUndo.disabled = (moveHistory.length === 0 || searchActive || replayPlaying || replayPly !== null);
+    const humanCanAct = !st.terminal && !st.autoPass && !searchActive && !replayPlaying && !isSideAi(st.turn);
+    const humanSide = gameMode === 'p1' ? 1 : (gameMode === 'p2' ? 2 : 0);
+    const canUndo = moveHistory.length > 0 && (
+      gameMode === 'aivsai' || moveHistory.some(h => h.side === humanSide && h.moveId !== -1)
+    );
+    elBtnUndo.disabled = (!canUndo || searchActive || replayPlaying || replayPly !== null);
     elBtnHint.disabled = (!humanCanAct);
+    if (elBtnParity) elBtnParity.disabled = !!searchActive;
 
-    // Contextual game action button (Go Pass / Hex Swap)
+    // Contextual game action button (Go Pass / Hex Swap), with Hint & Spinor Mind visibility
     if (st.specialBtn && humanCanAct) {
       elBtnSpecial.style.display = 'inline-flex';
-      elBtnSpecial.textContent = st.specialBtn.label;
+      const mdSpec = (showMind && mindMap) ? mindMap.get(st.specialBtn.moveId) : null;
+      const pctStr = (mdSpec && mdSpec.share >= 0.01) ? ` (${Math.round(mdSpec.share * 100)}%)` : '';
+      elBtnSpecial.textContent = st.specialBtn.label + pctStr;
+      elBtnSpecial.classList.toggle('hint-btn', hintMoveId === st.specialBtn.moveId);
       elBtnSpecial.dataset.moveId = String(st.specialBtn.moveId);
     } else {
       elBtnSpecial.style.display = 'none';
+      elBtnSpecial.classList.remove('hint-btn');
+      delete elBtnSpecial.dataset.moveId;
     }
 
     elBtnPauseAi.style.display = (gameMode === 'aivsai' && !st.terminal && replayPly === null) ? 'inline-flex' : 'none';
@@ -795,12 +1452,12 @@
 
   function readMctsResult(useLcb) {
     const ptr = W.wasm_mcts_get_result(useLcb ? 1 : 0);
-    const M = CFG.mctsMaxLegal;
+    const M = (typeof W.wasm_mcts_get_max_legal === 'function') ? W.wasm_mcts_get_max_legal() : CFG.mctsMaxLegal;
     const i32 = new Int32Array(W.memory.buffer, ptr, 18 + 4 * M);
     const u32 = new Uint32Array(W.memory.buffer, ptr, 18 + 4 * M);
     const f32 = new Float32Array(W.memory.buffer, ptr, 18 + 4 * M);
-    const nm = i32[17];
-    const pvLen = Math.min(8, i32[6]);
+    const nm = Math.max(0, Math.min(M, i32[17]));
+    const pvLen = Math.max(0, Math.min(8, i32[6]));
     const pv = [];
     for (let i = 0; i < pvLen; i++) pv.push(CFG.unsignedMoves ? u32[7 + i] : i32[7 + i]);
     const moves = [];
@@ -816,7 +1473,8 @@
       });
     }
     return {
-      bestMove: CFG.unsignedMoves ? u32[0] : i32[0],
+      bestMove: nm > 0 ? (CFG.unsignedMoves ? u32[0] : i32[0]) : null,
+      hasBestMove: nm > 0,
       totalSims: i32[1], cacheHits: i32[2], neuralEvals: i32[3],
       nodes: i32[4], rootDone: i32[5],
       rootQ: f32[15], rootMar: f32[16],
@@ -844,16 +1502,26 @@
     elPvStrip.innerHTML = `<span>PV:</span> ${res.pv.map(m => BOARD.formatMove(m)).join(' → ') || '—'}`;
   }
 
-  // Zero-clamp event-loop yield (avoids Chrome's 4ms nested setTimeout clamp!)
+  function resetTelemetry() {
+    updateEvalBar(0.0);
+    elStatMargin.textContent = '—';
+    elStatTree.textContent = '—';
+    elStatSolver.textContent = 'Standby';
+    elPvStrip.innerHTML = '<span>PV:</span> —';
+  }
+
+  // Zero-clamp FIFO event-loop yield (avoids Chrome's 4ms nested setTimeout clamp & handles overlapping callers)
   const yieldTick = (() => {
     if (typeof MessageChannel !== 'undefined') {
       const ch = new MessageChannel();
-      let resFn = null;
-      ch.port1.onmessage = () => { const r = resFn; resFn = null; if (r) r(); };
-      return () => new Promise(r => { resFn = r; ch.port2.postMessage(0); });
+      const q = [];
+      ch.port1.onmessage = () => { const r = q.shift(); if (r) r(); };
+      return () => new Promise(r => { q.push(r); ch.port2.postMessage(0); });
     }
     return () => new Promise(r => setTimeout(r, 0));
   })();
+
+  let activeWaveQueue = [];
 
   function selectBatchSlot(slot, B, goal) {
     const cPuct = CFG.cPuct || 1.5, fpu = CFG.fpuRed || 0.25;
@@ -869,8 +1537,9 @@
   function refreshMindRoot() {
     if (!W) return;
     const st = BOARD.getState();
-    if (st.terminal || searchActive) return;
-    BOARD.prepareMctsReset(true);
+    if (st.terminal || st.autoPass || searchActive) return;
+    BOARD.prepareMctsReset(!mctsTreeDirty);
+    mctsTreeDirty = false;
     const bn = selectBatchSlot(0, 1, 1);
     if (bn > 0) {
       evalBatchAuto(bn);
@@ -888,8 +1557,11 @@
   async function runSearch(isHint = false) {
     if (!W || searchActive) return;
     const st = BOARD.getState();
-    if (st.terminal) return;
+    if (st.terminal || st.autoPass) return;
+    if (isHint && !isHumanTurn()) return;
+    if (!isHint && (!isSideAi(st.turn) || (gameMode === 'aivsai' && aiPaused))) return;
 
+    clearPendingTimers();
     const mySeq = ++searchSeq;
     searchActive = true;
     searchCancel = false;
@@ -902,31 +1574,52 @@
     const sideLabel = st.turn === 1 ? CFG.p1Label : CFG.p2Label;
     setStatus(isHint ? `Analyzing best move for ${sideLabel}…` : `${CFG.modelDisplay} (${sideLabel}) thinking…`, true);
 
-    // 1. Check tactical/endgame solver first (if enabled and not a 1-eval raw policy preset)
-    if (solverMode > 0 && targetSims > 1) {
+    const isLegalMove = (stateObj, mv) => {
+      if (mv === null || mv === undefined) return false;
+      if (stateObj.specialBtn && mv === stateObj.specialBtn.moveId) return true;
+      return Array.isArray(stateObj.legalMoves) && stateObj.legalMoves.includes(mv);
+    };
+
+    // 1. Check tactical/endgame solver first whenever solverMode is active
+    if (solverMode > 0) {
       const solv = BOARD.trySolver(solverMode, st, () => evalBatchAuto(1));
-      if (solv && solv.found) {
+      if (solv && solv.found && isLegalMove(st, solv.move)) {
         elStatSolver.textContent = solv.label;
         if (solv.marginText) elStatMargin.textContent = solv.marginText;
+        elStatTree.textContent = 'Solver';
+        elPvStrip.innerHTML = `<span>PV:</span> ${BOARD.formatMove(solv.move)} (Solved)`;
         updateEvalBar(solv.evalP1);
         elThinkProg.style.width = '100%';
-        searchActive = false;
-        elBtnPlayNow.style.display = 'none';
         if (isHint) {
+          elBtnPlayNow.style.display = 'none';
+          elThinkProg.style.width = '0%';
+          searchActive = false;
           hintMoveId = solv.move;
           playSound('hint');
-          setStatus(`Hint: ${BOARD.formatMove(solv.move)} (${solv.label})`, false);
+          const hintDesc = BOARD.formatHint ? BOARD.formatHint(solv.move, st) : BOARD.formatMove(solv.move);
+          setStatus(`Hint: ${hintDesc} (${solv.label})`, false);
           renderAll();
         } else {
           await new Promise(r => setTimeout(r, 140));
-          if (mySeq === searchSeq) commitMove(solv.move, true);
+          if (searchCancel || mySeq !== searchSeq) return;
+          elBtnPlayNow.style.display = 'none';
+          elThinkProg.style.width = '0%';
+          searchActive = false;
+          if (gameMode === 'aivsai' && aiPaused) { renderAll(); return; }
+          const cur = BOARD.getState();
+          if (cur.terminal || cur.autoPass || !isSideAi(cur.turn)) { renderAll(); return; }
+          if (!commitMove(solv.move, true)) {
+            if (cur.legalMoves && cur.legalMoves.length > 0) commitMove(cur.legalMoves[0], true);
+            else renderAll();
+          }
         }
         return;
       }
     }
 
     // 2. Chunked 3-Wave Pipelined PUCT MCTS loop (Triple-Buffered Async PBO CPU<->GPU overlap!)
-    BOARD.prepareMctsReset(true);
+    BOARD.prepareMctsReset(!mctsTreeDirty);
+    mctsTreeDirty = false;
     const goal = isHint ? Math.min(Math.max(400, targetSims), 4000) : Math.max(1, targetSims);
     const usePipe = !!(useGpu && gpu && gpu.ready && gpu.supportsAsync && W.wasm_mcts_select_batch_slot && goal > 8);
     const maxWaves = (usePipe && gpu.waveSlots >= 2) ? gpu.waveSlots : 2;
@@ -944,45 +1637,54 @@
       res = readMctsResult(goal >= 64);
     }
 
-    const waveQueue = [];
+    activeWaveQueue = [];
     let nextSlot = 0;
     const getSims = () => (W.wasm_mcts_get_total_sims ? W.wasm_mcts_get_total_sims() : readMctsResult(false).totalSims);
     let totalSimsNow = res.totalSims;
-    while (!searchCancel && !searchForceCommit && totalSimsNow < goal) {
+    let loopIters = 0;
+    while (!searchCancel && mySeq === searchSeq && !searchForceCommit && totalSimsNow < goal) {
+      loopIters++;
       const chunkStart = performance.now();
       let stuck = false;
       if (usePipe) {
-        while (totalSimsNow < goal && (performance.now() - chunkStart) < 42) {
+        while (!searchCancel && mySeq === searchSeq && totalSimsNow < goal && (performance.now() - chunkStart) < 42) {
           let submitted = false;
-          if (waveQueue.length < maxWaves) {
+          const prevSims = totalSimsNow;
+          if (activeWaveQueue.length < maxWaves) {
             const slot = nextSlot;
             const bn = selectBatchSlot(slot, batchSz, goal);
             if (bn > 0) {
               gpu.submitAsync(slot, bn);
-              waveQueue.push({ slot, bn });
+              activeWaveQueue.push({ slot, bn });
               nextSlot = (nextSlot + 1) % maxWaves;
               submitted = true;
             }
           }
-          if (waveQueue.length >= maxWaves || (!submitted && waveQueue.length > 0)) {
-            const done = waveQueue.shift();
+          if (activeWaveQueue.length >= maxWaves || (!submitted && activeWaveQueue.length > 0)) {
+            const done = activeWaveQueue.shift();
             gpu.finishAsync(done.slot, done.bn);
             backpropSlot(done.slot, done.bn);
             totalSimsNow = getSims();
-          } else if (!submitted && waveQueue.length === 0) {
-            stuck = true; break;
+          } else if (!submitted && activeWaveQueue.length === 0) {
+            totalSimsNow = getSims();
+            if (totalSimsNow === prevSims) { stuck = true; break; }
           }
         }
-        if (waveQueue.length > 0 && (totalSimsNow >= goal || searchCancel || searchForceCommit || stuck)) {
-          while (waveQueue.length > 0) {
-            const done = waveQueue.shift();
-            gpu.finishAsync(done.slot, done.bn);
-            backpropSlot(done.slot, done.bn);
+        if (activeWaveQueue.length > 0 && (totalSimsNow >= goal || searchCancel || mySeq !== searchSeq || searchForceCommit || stuck)) {
+          const alive = (!searchCancel && mySeq === searchSeq);
+          if (alive) {
+            while (activeWaveQueue.length > 0) {
+              const done = activeWaveQueue.shift();
+              gpu.finishAsync(done.slot, done.bn);
+              backpropSlot(done.slot, done.bn);
+            }
+            totalSimsNow = getSims();
+          } else {
+            activeWaveQueue.length = 0;
           }
-          totalSimsNow = getSims();
         }
       } else {
-        while (totalSimsNow < goal && (performance.now() - chunkStart) < 38) {
+        while (!searchCancel && mySeq === searchSeq && totalSimsNow < goal && (performance.now() - chunkStart) < 38) {
           const prevSims = totalSimsNow;
           const bn = selectBatchSlot(0, batchSz, goal);
           if (bn > 0) {
@@ -993,6 +1695,7 @@
           if (bn === 0 && totalSimsNow === prevSims) { stuck = true; break; }
         }
       }
+      if (searchCancel || mySeq !== searchSeq) break;
       res = readMctsResult(goal >= 64);
       totalSimsNow = res.totalSims;
       const now = performance.now();
@@ -1009,48 +1712,96 @@
       );
       if (showMind) renderAll();
       if (stuck || res.totalSims >= goal) break;
-      await yieldTick();
+      if (showMind && typeof requestAnimationFrame === 'function') {
+        await new Promise(r => requestAnimationFrame(r));
+      } else {
+        await yieldTick();
+      }
     }
-    while (waveQueue.length > 0) {
-      const done = waveQueue.shift();
+
+    if (searchCancel || mySeq !== searchSeq) {
+      // Never call gpu.finishAsync() on a stale/cancelled wave — doing so would clobber WASM's shared readback buffer!
+      if (mySeq === searchSeq) {
+        activeWaveQueue.length = 0;
+        elBtnPlayNow.style.display = 'none';
+        elThinkProg.style.width = '0%';
+        searchActive = false;
+        renderAll();
+      }
+      return;
+    }
+
+    let drainedExtra = false;
+    while (activeWaveQueue.length > 0) {
+      const done = activeWaveQueue.shift();
       gpu.finishAsync(done.slot, done.bn);
       backpropSlot(done.slot, done.bn);
+      drainedExtra = true;
+    }
+
+    res = readMctsResult(goal >= 64);
+    populateMindFromResult(res);
+    if (drainedExtra || loopIters === 0) {
+      const elapsedEnd = Math.max(1, performance.now() - tStart);
+      const spsEnd = res.totalSims > 0 ? (res.totalSims * 1000) / elapsedEnd : 0;
+      updateTelemetry(res, st, spsEnd, goal <= 1 ? '0-Ply Policy' : (usePipe ? `PUCT · ${maxWaves}-Wave PBO` : 'PUCT MCTS'));
+    }
+    const curForChoice = BOARD.getState();
+    let chosen = res.bestMove;
+    if (!isLegalMove(curForChoice, chosen)) {
+      chosen = (curForChoice.legalMoves && curForChoice.legalMoves.length > 0) ? curForChoice.legalMoves[0] : null;
+    }
+
+    if (isHint) {
+      elBtnPlayNow.style.display = 'none';
+      elThinkProg.style.width = '0%';
+      searchActive = false;
+      syncDifficultyUI();
+      if (chosen !== null) {
+        hintMoveId = chosen;
+        playSound('hint');
+        const hintDesc = BOARD.formatHint ? BOARD.formatHint(chosen, curForChoice) : BOARD.formatMove(chosen);
+        setStatus(`Hint: ${hintDesc} (Q ${(res.rootQ >= 0 ? '+' : '') + res.rootQ.toFixed(2)})`, false);
+      } else {
+        setStatus('No legal move available.', false);
+      }
+      renderAll();
+      return;
+    }
+
+    // Small human-comfortable breath for super-fast moves so board changes feel tactile
+    // Keep searchActive = true across the breath so Undo/clicks cannot race the pending commit!
+    const dt = performance.now() - tStart;
+    if (dt < 130 && gameMode !== 'aivsai') {
+      await new Promise(r => setTimeout(r, 130 - dt));
+      if (searchCancel || mySeq !== searchSeq) return;
     }
 
     elBtnPlayNow.style.display = 'none';
     elThinkProg.style.width = '0%';
     searchActive = false;
     syncDifficultyUI();
-
-    if (searchCancel || mySeq !== searchSeq) {
-      renderAll();
-      return;
+    if (gameMode === 'aivsai' && aiPaused) { renderAll(); return; }
+    const curAfter = BOARD.getState();
+    if (curAfter.terminal || curAfter.autoPass || !isSideAi(curAfter.turn)) { renderAll(); return; }
+    if (chosen === null || !commitMove(chosen, true)) {
+      if (curAfter.legalMoves && curAfter.legalMoves.length > 0) commitMove(curAfter.legalMoves[0], true);
+      else renderAll();
     }
-
-    res = readMctsResult(goal >= 64);
-    populateMindFromResult(res);
-    const chosen = res.bestMove;
-
-    if (isHint) {
-      hintMoveId = chosen;
-      playSound('hint');
-      setStatus(`Hint: ${BOARD.formatMove(chosen)} (Q ${(res.rootQ >= 0 ? '+' : '') + res.rootQ.toFixed(2)})`, false);
-      renderAll();
-      return;
-    }
-
-    // Small human-comfortable breath for super-fast moves so board changes feel tactile
-    const dt = performance.now() - tStart;
-    if (dt < 130 && gameMode !== 'aivsai') await new Promise(r => setTimeout(r, 130 - dt));
-    if (mySeq !== searchSeq) return;
-    commitMove(chosen, true);
   }
 
   // --- Commit Move & Advance Game Loop ---
   function commitMove(moveId, fromAi = false) {
     const pre = BOARD.getState();
+    if (pre.terminal) return false;
+    if (!fromAi && (searchActive || pre.autoPass || isSideAi(pre.turn))) return false;
+    if (fromAi && !isSideAi(pre.turn) && !(pre.autoPass && moveId === -1)) return false;
+    const isSpecial = !!(pre.specialBtn && moveId === pre.specialBtn.moveId);
+    if (!isSpecial && Array.isArray(pre.legalMoves) && !pre.legalMoves.includes(moveId)) return false;
+
+    clearPendingTimers();
     const res = BOARD.playMove(moveId);
-    if (!res.ok) return;
+    if (!res || !res.ok) return false;
 
     moveHistory.push({ moveId, side: pre.turn, notation: res.notation });
     lastMoveId = moveId;
@@ -1059,19 +1810,79 @@
     const sm = Object.assign({ side: pre.turn, fromAi }, res.soundMeta || {});
     playSound(res.soundType || 'place', sm);
     renderAll();
+    if (!res.fxHandled && res.soundType !== 'pass') {
+      const mount = $('boardMount');
+      const targetEl = mount && mount.querySelector('.last-to, .last-move, .last-sq');
+      if (targetEl) {
+        const isSpec = res.soundType === 'capture' || res.soundType === 'promote' || res.soundType === 'castle' || res.soundType === 'swap';
+        BP_FX.burstEl(targetEl, {
+          count: isSpec ? 16 : 9,
+          colors: pre.turn === 1 ? ['#fae09c', '#f2cf88', '#fff4d4'] : ['#dbeeff', '#f5e8cc', '#fae09c'],
+          speed: isSpec ? 2.2 : 1.35,
+          size: isSpec ? 3.2 : 2.6,
+          life: isSpec ? 560 : 420,
+          ring: isSpec ? { color: '#f4d382', radius: 34, width: 1.8 } : null,
+        });
+      }
+    }
     advanceTurn();
+    return true;
+  }
+
+  function clearGameOverFlourish() {
+    elGoOverlay.classList.remove('visible', 'outcome-win', 'outcome-draw', 'outcome-loss');
+    if (elGoFx) elGoFx.innerHTML = '';
+  }
+
+  function triggerGameOverFlourish(outcome, humanSide) {
+    elGoOverlay.classList.remove('outcome-win', 'outcome-draw', 'outcome-loss');
+    elGoOverlay.classList.add('outcome-' + outcome);
+    if (elGoEyebrow) {
+      elGoEyebrow.textContent = outcome === 'win'
+        ? (humanSide > 0 ? '✦ Victory ✦' : '✦ Match Complete ✦')
+        : (outcome === 'draw' ? 'Match Drawn' : 'Match Complete');
+    }
+    if (!elGoFx) return;
+    elGoFx.innerHTML = '';
+    if (outcome !== 'win') return;
+    const cols = ['#fae09c', '#f2c268', '#fff4d4', '#7cebb0', '#e5b158'];
+    const count = humanSide > 0 ? 18 : 10;
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < count; i++) {
+      const sp = document.createElement('span');
+      sp.className = 'go-spark';
+      const ang = (i / count) * Math.PI * 2 + (i % 3) * 0.14;
+      const dist = 108 + (i % 4) * 34;
+      const dx = Math.cos(ang) * dist;
+      const dy = Math.sin(ang) * dist - 14;
+      const sz = 4.5 + (i % 3) * 1.8;
+      sp.style.setProperty('--dx', `${dx.toFixed(1)}px`);
+      sp.style.setProperty('--dy', `${dy.toFixed(1)}px`);
+      sp.style.setProperty('--sz', `${sz.toFixed(1)}px`);
+      sp.style.setProperty('--rad', (i % 2 === 0) ? '1.5px' : '50%');
+      sp.style.setProperty('--col', cols[i % cols.length]);
+      sp.style.setProperty('--rot', `${((i % 2 ? 1 : -1) * (110 + (i % 4) * 35))}deg`);
+      sp.style.setProperty('--dur', `${(1.15 + (i % 4) * 0.18).toFixed(2)}s`);
+      sp.style.setProperty('--dly', `${(i * 28)}ms`);
+      frag.appendChild(sp);
+    }
+    elGoFx.appendChild(frag);
+    BP_FX.celebrate(elGoOverlay.querySelector('.gameover-card'), humanSide > 0);
   }
 
   function advanceTurn() {
+    clearPendingTimers();
     const st = BOARD.getState();
     if (st.terminal) {
       setStatus(`${st.goTitle} · ${st.goScore}`, false);
       elGoTitle.textContent = st.goTitle;
       elGoScore.textContent = st.goScore;
       elGoSub.textContent = st.goSub;
-      elGoOverlay.classList.add('visible');
       const humanSide = gameMode === 'p1' ? 1 : (gameMode === 'p2' ? 2 : 0);
-      const outcomeSound = st.winner === 0 ? 'draw' : ((humanSide === 0 || st.winner === humanSide) ? 'win' : 'loss');
+      const isDraw = (st.winner === 0 || st.winner === 3);
+      const outcomeSound = isDraw ? 'draw' : ((humanSide === 0 || st.winner === humanSide) ? 'win' : 'loss');
+      triggerGameOverFlourish(outcomeSound, humanSide);
+      elGoOverlay.classList.add('visible');
       playSound(outcomeSound, { delay: 0.24 });
       renderAll();
       return;
@@ -1080,9 +1891,19 @@
     // Othello forced auto-pass when a player has zero legal moves
     if (st.autoPass) {
       const who = st.turn === 1 ? CFG.p1Label : CFG.p2Label;
+      if (gameMode === 'aivsai' && aiPaused) {
+        setStatus(`AI vs AI paused — ${who} forced pass.`, false);
+        renderAll();
+        return;
+      }
       setStatus(`${who} has no legal moves — automatic pass.`, false);
-      setTimeout(() => {
-        if (!searchActive) commitMove(-1, true);
+      const ep = turnEpoch;
+      autoPassTimerId = setTimeout(() => {
+        autoPassTimerId = null;
+        if (ep !== turnEpoch || searchActive) return;
+        if (gameMode === 'aivsai' && aiPaused) return;
+        const cur = BOARD.getState();
+        if (!cur.terminal && cur.autoPass) commitMove(-1, true);
       }, 620);
       return;
     }
@@ -1093,8 +1914,14 @@
         setStatus(`AI vs AI paused — ${sideLabel} to move.`, false);
         renderAll();
       } else {
-        setTimeout(() => {
-          if (!searchActive && !(gameMode === 'aivsai' && aiPaused)) runSearch(false);
+        setStatus(`${CFG.modelDisplay} (${sideLabel}) preparing next move…`, false);
+        const ep = turnEpoch;
+        turnTimerId = setTimeout(() => {
+          turnTimerId = null;
+          if (ep !== turnEpoch || searchActive) return;
+          if (gameMode === 'aivsai' && aiPaused) return;
+          const cur = BOARD.getState();
+          if (!cur.terminal && !cur.autoPass && isSideAi(cur.turn)) runSearch(false);
         }, gameMode === 'aivsai' ? 160 : 50);
       }
     } else {
@@ -1104,51 +1931,67 @@
   }
 
   function cancelSearch() {
+    clearPendingTimers();
     searchCancel = true;
     searchSeq++;
+    if (searchActive || activeWaveQueue.length > 0) mctsTreeDirty = true;
+    activeWaveQueue.length = 0;
     searchActive = false;
     elBtnPlayNow.style.display = 'none';
     elThinkProg.style.width = '0%';
   }
 
   function startNewGame() {
+    if (!W) return;
     stopReplayPlayback();
     replayPly = null;
     cancelSearch();
-    elGoOverlay.classList.remove('visible');
+    clearGameOverFlourish();
+    if (BOARD.clearSelection) BOARD.clearSelection();
     BOARD.reset();
     W.wasm_mcts_clear_cache();
+    mctsTreeDirty = true;
     moveHistory = [];
     lastMoveId = null;
     hintMoveId = null;
     mindMap = new Map();
     aiPaused = false;
-    updateEvalBar(0.0);
-    elStatSolver.textContent = 'Standby';
-    elPvStrip.innerHTML = '<span>PV:</span> —';
+    resetTelemetry();
     renderAll();
     advanceTurn();
   }
 
   function undoMove() {
-    if (searchActive || replayPlaying || replayPly !== null || moveHistory.length === 0) return;
-    elGoOverlay.classList.remove('visible');
+    if (!W || searchActive || replayPlaying || replayPly !== null || moveHistory.length === 0) return;
+    const humanSideCheck = gameMode === 'p1' ? 1 : (gameMode === 'p2' ? 2 : 0);
+    if (gameMode !== 'aivsai' && !moveHistory.some(h => h.side === humanSideCheck && h.moveId !== -1)) return;
+    cancelSearch();
+    clearGameOverFlourish();
+    if (BOARD.clearSelection) BOARD.clearSelection();
+    const replaySafe = () => {
+      const r = BOARD.replayHistory(moveHistory.map(h => h.moveId));
+      if (r && typeof r === 'object' && r.ok === false && typeof r.applied === 'number') {
+        moveHistory.length = r.applied;
+      }
+    };
     if (gameMode === 'aivsai') {
       moveHistory.pop();
-      BOARD.replayHistory(moveHistory.map(h => h.moveId));
+      replaySafe();
     } else {
       const humanSide = gameMode === 'p1' ? 1 : 2;
       moveHistory.pop();
-      BOARD.replayHistory(moveHistory.map(h => h.moveId));
-      while (moveHistory.length > 0 && BOARD.getState().turn !== humanSide) {
+      replaySafe();
+      while (moveHistory.length > 0 && (BOARD.getState().turn !== humanSide || BOARD.getState().autoPass)) {
         moveHistory.pop();
-        BOARD.replayHistory(moveHistory.map(h => h.moveId));
+        replaySafe();
       }
     }
     lastMoveId = moveHistory.length ? moveHistory[moveHistory.length - 1].moveId : null;
     hintMoveId = null;
     mindMap = new Map();
     W.wasm_mcts_clear_cache();
+    mctsTreeDirty = true;
+    resetTelemetry();
     playSound('undo');
     renderAll();
     advanceTurn();
@@ -1169,7 +2012,7 @@
     if (st.terminal) {
       replayPly = null;
       setStatus(`${st.goTitle} · ${st.goScore}`, false);
-    } else if (!isSideAi(st.turn)) {
+    } else if (!st.autoPass && !isSideAi(st.turn)) {
       replayPly = null;
       const sideLabel = st.turn === 1 ? CFG.p1Label : CFG.p2Label;
       setStatus(`Replay complete · Your turn (${sideLabel}).`, false);
@@ -1179,10 +2022,11 @@
       setStatus(`Replay complete · Ply ${total} / ${total} (${sideLabel} to move — click Play Here to continue).`, false);
     }
     renderAll();
-    if (showMind && !st.terminal) refreshMindRoot();
+    if (showMind && !st.terminal && !st.autoPass) refreshMindRoot();
   }
 
   function goToReplayPly(targetPly, opts = {}) {
+    if (!W) return;
     const animate = !!opts.animate;
     const keepPlayback = !!opts.keepPlayback;
     if (!keepPlayback) stopReplayPlayback();
@@ -1191,9 +2035,12 @@
 
     cancelSearch();
     if (gameMode === 'aivsai') aiPaused = true;
-    elGoOverlay.classList.remove('visible');
+    clearGameOverFlourish();
+    if (BOARD.clearSelection) BOARD.clearSelection();
     hintMoveId = null;
     mindMap = new Map();
+    mctsTreeDirty = true;
+    resetTelemetry();
 
     const prev = getViewPly();
     const clamped = Math.max(0, Math.min(total, targetPly));
@@ -1214,7 +2061,7 @@
 
     lastMoveId = clamped > 0 ? moveHistory[clamped - 1].moveId : null;
     const stNow = BOARD.getState();
-    if (!replayPlaying && clamped === total && (stNow.terminal || !isSideAi(stNow.turn))) {
+    if (!replayPlaying && clamped === total && (stNow.terminal || (!stNow.autoPass && !isSideAi(stNow.turn)))) {
       replayPly = null;
     }
     renderAll();
@@ -1227,17 +2074,21 @@
       const prefix = replayPlaying ? 'Replaying' : 'Replay';
       setStatus(`${prefix} · Ply ${clamped} / ${total} (${stepNote})`, false);
     }
-    if (showMind && !replayPlaying && !stNow.terminal) refreshMindRoot();
+    if (showMind && !replayPlaying && !stNow.terminal && !stNow.autoPass) refreshMindRoot();
   }
 
   function jumpToLatest() {
+    if (!W) return;
     stopReplayPlayback();
     const total = moveHistory.length;
     if (total === 0) return;
     cancelSearch();
-    elGoOverlay.classList.remove('visible');
+    clearGameOverFlourish();
+    if (BOARD.clearSelection) BOARD.clearSelection();
     hintMoveId = null;
     mindMap = new Map();
+    mctsTreeDirty = true;
+    resetTelemetry();
     BOARD.replayHistory(moveHistory.map(h => h.moveId));
     lastMoveId = moveHistory[total - 1].moveId;
     finishReplayPlayback();
@@ -1266,11 +2117,12 @@
   }
 
   function startReplayPlayback(fromStart = false) {
-    if (moveHistory.length === 0) return;
+    if (!W || moveHistory.length === 0) return;
     stopReplayPlayback();
     cancelSearch();
     if (gameMode === 'aivsai') aiPaused = true;
-    elGoOverlay.classList.remove('visible');
+    clearGameOverFlourish();
+    if (BOARD.clearSelection) BOARD.clearSelection();
     replayPlaying = true;
     const startAtZero = fromStart || getViewPly() >= moveHistory.length;
     if (startAtZero) {
@@ -1282,22 +2134,24 @@
   }
 
   function toggleReplayPlayback() {
-    if (moveHistory.length === 0) return;
+    if (!W || moveHistory.length === 0) return;
     if (replayPlaying) {
       stopReplayPlayback();
       renderAll();
       setStatus(`Replay paused · Ply ${getViewPly()} / ${moveHistory.length}`, false);
       const st = BOARD.getState();
-      if (showMind && !st.terminal) refreshMindRoot();
+      if (showMind && !st.terminal && !st.autoPass) refreshMindRoot();
     } else {
       startReplayPlayback(false);
     }
   }
 
   function resumeFromReplay() {
+    if (!W) return;
     stopReplayPlayback();
     cancelSearch();
-    elGoOverlay.classList.remove('visible');
+    clearGameOverFlourish();
+    if (BOARD.clearSelection) BOARD.clearSelection();
     const cur = getViewPly();
     if (cur < moveHistory.length) {
       moveHistory = moveHistory.slice(0, cur);
@@ -1308,6 +2162,8 @@
     aiPaused = false;
     lastMoveId = moveHistory.length ? moveHistory[moveHistory.length - 1].moveId : null;
     W.wasm_mcts_clear_cache();
+    mctsTreeDirty = true;
+    resetTelemetry();
     renderAll();
     advanceTurn();
   }
@@ -1390,6 +2246,7 @@
   }
 
   function loadTranscriptText(rawText, autoPlay) {
+    if (!W) return { ok: false, error: 'Engine is still loading…' };
     const tokens = tokenizeTranscript(rawText);
     if (tokens.length === 0) {
       return { ok: false, error: 'Paste at least one move to load a replay.' };
@@ -1399,6 +2256,7 @@
     const savedPly = replayPly;
     stopReplayPlayback();
     cancelSearch();
+    if (BOARD.clearSelection) BOARD.clearSelection();
 
     const parsed = [];
     BOARD.reset();
@@ -1423,8 +2281,10 @@
 
     moveHistory = parsed;
     W.wasm_mcts_clear_cache();
+    mctsTreeDirty = true;
+    resetTelemetry();
     if (gameMode === 'aivsai') aiPaused = true;
-    elGoOverlay.classList.remove('visible');
+    clearGameOverFlourish();
     hintMoveId = null;
     mindMap = new Map();
 
@@ -1463,7 +2323,7 @@
   }
 
   function openImportDialog() {
-    if (!elImportDialog) return;
+    if (!W || !elImportDialog) return;
     stopReplayPlayback();
     elImportHint.textContent = transcriptExampleHint();
     elImportErr.textContent = '';
@@ -1565,7 +2425,7 @@
     elTutBack.classList.remove('open');
     elTutBack.setAttribute('aria-hidden', 'true');
     setBackgroundInert(false);
-    if (tutReturnFocus && document.contains(tutReturnFocus) && typeof tutReturnFocus.focus === 'function') {
+    if (tutReturnFocus && tutReturnFocus !== document.body && document.contains(tutReturnFocus) && typeof tutReturnFocus.focus === 'function') {
       tutReturnFocus.focus();
     } else {
       elBtnHowToPlay.focus();
@@ -1588,19 +2448,20 @@
       if (elImportDialog && elImportDialog.open) return;
       if (tutOpen) {
         const inTabs = elTutStepper.contains(document.activeElement);
-        if (e.key === 'Escape') { e.preventDefault(); closeHowToPlay(); }
+        if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeHowToPlay(); }
         else if (e.key === 'ArrowRight' && tutPage < TUT.pages.length - 1) {
-          e.preventDefault(); tutPage++; renderHowToPlay();
+          e.preventDefault(); e.stopImmediatePropagation(); tutPage++; renderHowToPlay();
           if (inTabs && tutStepBtns[tutPage]) tutStepBtns[tutPage].focus();
         } else if (e.key === 'ArrowLeft' && tutPage > 0) {
-          e.preventDefault(); tutPage--; renderHowToPlay();
+          e.preventDefault(); e.stopImmediatePropagation(); tutPage--; renderHowToPlay();
           if (inTabs && tutStepBtns[tutPage]) tutStepBtns[tutPage].focus();
         } else if (e.key === 'Tab') {
           const modal = elTutBack.querySelector('.bp-tut-modal');
           const focusables = Array.from(modal.querySelectorAll('button:not(:disabled), [tabindex]:not([tabindex="-1"])'));
           if (focusables.length > 0) {
             const first = focusables[0], last = focusables[focusables.length - 1];
-            if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+            if (!modal.contains(document.activeElement)) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
+            else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
             else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
           }
         }
@@ -1644,11 +2505,23 @@
   });
 
   elBtnMind.addEventListener('click', () => {
+    if (!W) return;
     showMind = !showMind;
     elBtnMind.classList.toggle('active', showMind);
     if (showMind && mindMap.size === 0) refreshMindRoot();
     else renderAll();
   });
+
+  if (elBtnAmbience) {
+    elBtnAmbience.addEventListener('click', (e) => {
+      if (e.shiftKey) {
+        BP_FX.cycleTheme();
+      } else {
+        BP_FX.setEnabled(!BP_FX.isOn());
+      }
+      playSound('ui_click');
+    });
+  }
 
   elBtnSound.addEventListener('click', () => {
     soundOn = !soundOn;
@@ -1661,12 +2534,18 @@
 
   $('modeGroup').querySelectorAll('.seg-btn').forEach(btn => {
     btn.addEventListener('click', () => {
+      if (!W || btn.dataset.mode === gameMode) return;
       $('modeGroup').querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       gameMode = btn.dataset.mode;
       aiPaused = false;
       stopReplayPlayback();
       cancelSearch();
+      if (BOARD.clearSelection) BOARD.clearSelection();
+      if (BOARD.getState().terminal) {
+        renderAll();
+        return;
+      }
       renderAll();
       if (replayPly === null) advanceTurn();
     });
@@ -1675,26 +2554,38 @@
   $('btnNew').addEventListener('click', startNewGame);
   $('btnRematch').addEventListener('click', startNewGame);
   if (elBtnGoReplay) elBtnGoReplay.addEventListener('click', () => startReplayPlayback(true));
-  $('btnDismissGo').addEventListener('click', () => elGoOverlay.classList.remove('visible'));
+  $('btnDismissGo').addEventListener('click', clearGameOverFlourish);
   elBtnUndo.addEventListener('click', undoMove);
   elBtnHint.addEventListener('click', () => runSearch(true));
   elBtnPlayNow.addEventListener('click', () => { searchForceCommit = true; });
   elBtnPauseAi.addEventListener('click', () => {
+    if (!W) return;
     aiPaused = !aiPaused;
-    if (!aiPaused && !searchActive) advanceTurn();
-    else renderAll();
+    if (aiPaused) {
+      cancelSearch();
+      advanceTurn();
+    } else if (!searchActive) {
+      advanceTurn();
+    } else {
+      renderAll();
+    }
   });
   elBtnSpecial.addEventListener('click', () => {
-    if (!isHumanTurn()) return;
-    const mv = Number(elBtnSpecial.dataset.moveId);
-    if (!Number.isNaN(mv)) {
-      if (replayPly !== null) {
-        stopReplayPlayback();
-        if (replayPly < moveHistory.length) moveHistory = moveHistory.slice(0, replayPly);
-        replayPly = null;
-        W.wasm_mcts_clear_cache();
-      }
-      commitMove(mv, false);
+    if (!W || !isHumanTurn()) return;
+    const st = BOARD.getState();
+    if (!st.specialBtn) return;
+    const prevHist = moveHistory;
+    const prevReplayPly = replayPly;
+    if (replayPly !== null) {
+      stopReplayPlayback();
+      if (replayPly < moveHistory.length) moveHistory = moveHistory.slice(0, replayPly);
+      replayPly = null;
+      W.wasm_mcts_clear_cache();
+      mctsTreeDirty = true;
+    }
+    if (!commitMove(st.specialBtn.moveId, false) && prevReplayPly !== null) {
+      moveHistory = prevHist;
+      replayPly = prevReplayPly;
     }
   });
 
@@ -1778,13 +2669,33 @@
     });
   });
 
-  $('btnCopyMoves').addEventListener('click', () => {
+  $('btnCopyMoves').addEventListener('click', async () => {
+    if (moveHistory.length === 0) {
+      setStatus('No moves to copy yet.', searchActive);
+      return;
+    }
     const txt = moveHistory.map((m, i) => (i % 2 === 0 ? `${(i >> 1) + 1}. ` : '') + m.notation).join(' ');
-    navigator.clipboard?.writeText(txt).catch(() => {});
-    setStatus('Move transcript copied to clipboard.', false);
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try { await navigator.clipboard.writeText(txt); copied = true; } catch (_) {}
+    }
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = txt;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        ta.remove();
+      } catch (_) {}
+    }
+    setStatus(copied ? 'Move transcript copied to clipboard.' : 'Clipboard blocked — copy directly from the Moves list.', searchActive);
   });
 
   $('btnParity').addEventListener('click', () => {
+    if (!W || searchActive) return;
     if (!gpu || !gpu.ready) {
       elParityOut.textContent = 'WebGL2 unavailable — running on WASM SIMD CPU.';
       elParityOut.className = 'parity-out visible warn';
@@ -1845,18 +2756,25 @@
   BOARD.init(W, CFG, $('boardMount'), {
     isHumanTurn,
     onHumanMove: (mv) => {
-      if (!isHumanTurn()) return;
+      if (!W || !isHumanTurn()) return;
+      const prevHist = moveHistory;
+      const prevReplayPly = replayPly;
       if (replayPly !== null) {
         stopReplayPlayback();
         if (replayPly < moveHistory.length) moveHistory = moveHistory.slice(0, replayPly);
         replayPly = null;
         W.wasm_mcts_clear_cache();
+        mctsTreeDirty = true;
       }
-      commitMove(mv, false);
+      if (!commitMove(mv, false) && prevReplayPly !== null) {
+        moveHistory = prevHist;
+        replayPly = prevReplayPly;
+      }
     },
     requestRender: renderAll,
     openHowToPlay,
     playSound,
+    fx: BP_FX,
   });
 
   renderAll();
