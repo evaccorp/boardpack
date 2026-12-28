@@ -76,16 +76,16 @@ Measured live in Chrome WebGL2 (`NVIDIA GeForce RTX 5090`, 0 console errors acro
 
 | Game Instance | Model & Params | Standalone HTML | Draws (Unfused → Fused) | Frags Saved | GPU ↔ WASM FP32 Parity | Live Throughput |
 |---|---|---:|---|---:|---|---:|
-| **Connect Four (6×7)** | Poincaré H³ · 18,195 | 109.5 KiB | `175 → 69` (`-60.6%`) | `-73.8%` | `PASS · glErr=0 · ΔV=0.00e+0 · ΔLogit=5.96e-8` | **553,633 sims/s** |
-| **Santorini 5×5 (3D)** | Poincaré H³ · 18,431 | 123.8 KiB | `175 → 67` (`-61.7%`) | `-73.9%` | `PASS · glErr=0 · ΔV=2.38e-7 · ΔLogit=1.31e-6` | **282,551 sims/s** |
-| **Tak 5×5** | Poincaré H³ · 18,431 | 119.2 KiB | `175 → 67` (`-61.7%`) | `-73.9%` | `PASS · glErr=0 · ΔV=2.09e-7 · ΔLogit=1.13e-6` | **262,726 sims/s** |
-| **Hex 9×9** | Poincaré H³ · 30,277 | 133.8 KiB | `175 → 69` (`-60.6%`) | `-74.0%` | `PASS · glErr=0 · ΔV=2.98e-8 · ΔLogit=7.63e-6` | **153,125 sims/s** |
-| **Go 9×9 (Loxo2D)** | Poincaré H³ · 30,205 | 132.8 KiB | `175 → 69` (`-60.6%`) | `-74.0%` | `PASS · glErr=0 · ΔV=3.61e-7 · ΔLogit=1.10e-5` | **139,799 sims/s** |
-| **Othello 8×8** | MarsV4 H4 · 32,666 | 250.4 KiB | `87 → 47` (`-46.0%`) | `-37.2%` | `PASS · glErr=0 · ΔV=5.96e-8 · ΔLogit=3.43e-5` | **115,274 sims/s** |
-| **Chess 8×8 (130K)** | Poincaré H³ · 127,703 | 259.9 KiB | `175 → 69` (`-60.6%`) | `-73.8%` | `PASS · glErr=0 · ΔV=7.26e-8 · ΔPol=8.52e-6` | **79,891 sims/s** |
-| **Hex 11×11 (Loxo2D)** | Poincaré H³ · 30,281 | 134.3 KiB | `175 → 69` (`-60.6%`) | `-74.0%` | `PASS · glErr=0 · ΔV=3.58e-7 · ΔLogit=1.57e-5` | **69,613 sims/s** |
+| **Connect Four (6×7)** | Poincaré H³ · 18,195 | 146.1 KiB | `175 → 69` (`-60.6%`) | `-73.8%` | `PASS · glErr=0 · ΔV=0.00e+0 · ΔLogit=5.96e-8` | **553,633 sims/s** |
+| **Santorini 5×5 (3D)** | Poincaré H³ · 18,431 | 161.9 KiB | `175 → 67` (`-61.7%`) | `-73.9%` | `PASS · glErr=0 · ΔV=2.38e-7 · ΔLogit=1.31e-6` | **282,551 sims/s** |
+| **Tak 5×5** | Poincaré H³ · 18,431 | 160.9 KiB | `175 → 67` (`-61.7%`) | `-73.9%` | `PASS · glErr=0 · ΔV=2.09e-7 · ΔLogit=1.13e-6` | **262,726 sims/s** |
+| **Hex 9×9** | Poincaré H³ · 30,277 | 169.5 KiB | `175 → 69` (`-60.6%`) | `-74.0%` | `PASS · glErr=0 · ΔV=2.98e-8 · ΔLogit=7.63e-6` | **153,125 sims/s** |
+| **Go 9×9 (Loxo2D)** | Poincaré H³ · 30,205 | 168.4 KiB | `175 → 69` (`-60.6%`) | `-74.0%` | `PASS · glErr=0 · ΔV=3.61e-7 · ΔLogit=1.10e-5` | **139,799 sims/s** |
+| **Othello 8×8** | MarsV4 H4 · 32,666 | 285.4 KiB | `87 → 47` (`-46.0%`) | `-37.2%` | `PASS · glErr=0 · ΔV=5.96e-8 · ΔLogit=3.43e-5` | **115,274 sims/s** |
+| **Chess 8×8 (130K)** | Poincaré H³ · 127,703 | 297.8 KiB | `175 → 69` (`-60.6%`) | `-73.8%` | `PASS · glErr=0 · ΔV=7.26e-8 · ΔPol=8.52e-6` | **79,891 sims/s** |
+| **Hex 11×11 (Loxo2D)** | Poincaré H³ · 30,281 | 170.1 KiB | `175 → 69` (`-60.6%`) | `-74.0%` | `PASS · glErr=0 · ΔV=3.58e-7 · ΔLogit=1.57e-5` | **69,613 sims/s** |
 
-Combined 8-game offline suite size: **1,263.7 KiB** (1.23 MiB total).
+Combined 8-game offline suite size: **1,560.1 KiB** (1.52 MiB total).
 
 ---
 

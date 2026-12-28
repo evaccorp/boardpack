@@ -12,7 +12,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 
-# Zig / C / WASM intermediate build artifacts
+# Zig / C / WASM / MSVC intermediate build artifacts
 .wasm_cache/
 .zig-cache/
 zig-out/
@@ -24,6 +24,25 @@ zig-out/
 *.dll
 *.exe
 *.pdb
+*.ilk
+*.exp
+*.lib
+
+# Large data, checkpoints, and binary artifacts
+data/
+checkpoints/
+installers/
+*.cbrn
+*.cshp
+*.zst
+*.bin
+*.pt
+*.safetensors
+
+# Keep report summaries (.md/.svg) optional; ignore huge live telemetry dumps by default
+reports/*/telemetry.json
+*.nsys-rep
+*.sqlite
 
 # Environment / secrets
 .env
