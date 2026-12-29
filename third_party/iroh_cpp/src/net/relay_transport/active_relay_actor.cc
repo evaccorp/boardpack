@@ -302,10 +302,12 @@ void ActiveRelayActor::start_dial() {
 
     established_ = false;
     rate_limited_ = false;
-    endpoints_present_.clear();
-    last_packet_src_.reset();
+    clear_endpoints_present();
     state_ = State::Dialing;
     opts_.my_relay.set_status(opts_.url, RelayConnectionState::connecting());
+    if (stop_requested_ || state_ != State::Dialing || attempt_id != current_attempt_id_) {
+        return;
+    }
 
     relay::RelayClientConfig session_cfg{
         .relay_url = opts_.url,
@@ -427,7 +429,9 @@ void ActiveRelayActor::handle_ws_binary(uint64_t attempt_id, std::span<const uin
     }
 
     const bool was_connected = (state_ == State::Connected);
+    const uint64_t prev_matched_pongs = session_->ping_tracker().matched_pongs();
     auto res = session_->on_binary_message(payload, now_us());
+    const bool pong_matched = session_ && (session_->ping_tracker().matched_pongs() > prev_matched_pongs);
     flush_session_outgoing();
     if (attempt_id != current_attempt_id_ || !session_) {
         return;
@@ -452,7 +456,7 @@ void ActiveRelayActor::handle_ws_binary(uint64_t attempt_id, std::span<const uin
             on_handshake_complete(done->protocol_version);
         } else if (const auto* rx = std::get_if<relay::SessionEvent::FrameReceived>(&ev.data)) {
             schedule_ping_interval();
-            handle_relay_frame(rx->frame);
+            handle_relay_frame(rx->frame, pong_matched);
         } else if (const auto* closed = std::get_if<relay::SessionEvent::Closed>(&ev.data)) {
             auto failure = closed->error.has_value()
                                ? RelayConnectionFailure::from_connect_error(*closed->error)
@@ -546,6 +550,7 @@ void ActiveRelayActor::on_handshake_complete(relay::ProtocolVersion /*version*/)
     }
 
     state_ = State::Connected;
+    connected_at_us_ = now_us().count();
     ++metrics_->relay_conns_success;
     opts_.my_relay.set_status(opts_.url, RelayConnectionState::connected());
 
@@ -556,11 +561,48 @@ void ActiveRelayActor::on_handshake_complete(relay::ProtocolVersion /*version*/)
     flush_send_queue_batch();
 }
 
-void ActiveRelayActor::handle_relay_frame(const relay::RelayToClientFrame& frame) {
+void ActiveRelayActor::record_endpoint_present(const base::EndpointId& id) {
+    last_packet_src_ = id;
+    auto it = endpoints_present_.find(id);
+    if (it != endpoints_present_.end()) {
+        endpoints_lru_.splice(endpoints_lru_.begin(), endpoints_lru_, it->second);
+        return;
+    }
+    if (endpoints_present_.size() >= kMaxTrackedEndpointsPerRelay && !endpoints_lru_.empty()) {
+        const base::EndpointId victim = endpoints_lru_.back();
+        endpoints_lru_.pop_back();
+        endpoints_present_.erase(victim);
+        if (last_packet_src_.has_value() && *last_packet_src_ == victim) {
+            last_packet_src_.reset();
+        }
+    }
+    endpoints_lru_.push_front(id);
+    endpoints_present_.emplace(id, endpoints_lru_.begin());
+}
+
+void ActiveRelayActor::erase_endpoint_present(const base::EndpointId& id) {
+    auto it = endpoints_present_.find(id);
+    if (it != endpoints_present_.end()) {
+        endpoints_lru_.erase(it->second);
+        endpoints_present_.erase(it);
+    }
+    if (last_packet_src_.has_value() && *last_packet_src_ == id) {
+        last_packet_src_.reset();
+    }
+}
+
+void ActiveRelayActor::clear_endpoints_present() {
+    endpoints_present_.clear();
+    endpoints_lru_.clear();
+    last_packet_src_.reset();
+}
+
+void ActiveRelayActor::handle_relay_frame(const relay::RelayToClientFrame& frame,
+                                          bool pong_matched) {
     if (const auto* d = std::get_if<relay::RelayToClientFrame::DatagramsMsg>(&frame.body)) {
-        if (!last_packet_src_.has_value() || *last_packet_src_ != d->remote_endpoint_id) {
-            last_packet_src_ = d->remote_endpoint_id;
-            endpoints_present_.insert(d->remote_endpoint_id);
+        // Empty datagrams cannot carry a QUIC packet; do not learn routes from them.
+        if (!d->datagrams.contents.empty()) {
+            record_endpoint_present(d->remote_endpoint_id);
         }
         ++metrics_->recv_relay_packets;
         auto cb = opts_.callbacks.on_recv_datagram;
@@ -569,10 +611,7 @@ void ActiveRelayActor::handle_relay_frame(const relay::RelayToClientFrame& frame
         }
     } else if (const auto* gone =
                    std::get_if<relay::RelayToClientFrame::EndpointGoneMsg>(&frame.body)) {
-        endpoints_present_.erase(gone->endpoint_id);
-        if (last_packet_src_.has_value() && *last_packet_src_ == gone->endpoint_id) {
-            last_packet_src_.reset();
-        }
+        erase_endpoint_present(gone->endpoint_id);
         auto cb = opts_.callbacks.on_endpoint_gone;
         if (cb) {
             cb(opts_.url, gone->endpoint_id);
@@ -580,11 +619,17 @@ void ActiveRelayActor::handle_relay_frame(const relay::RelayToClientFrame& frame
     } else if (std::holds_alternative<relay::RelayToClientFrame::PingMsg>(frame.body)) {
         // Auto-replied by RelayClientSession (`auto_reply_pings = true`) and already flushed.
     } else if (const auto* pong = std::get_if<relay::RelayToClientFrame::PongMsg>(&frame.body)) {
-        established_ = true;
-        if (session_ && !session_->ping_tracker().has_pending_ping() &&
-            ping_timeout_timer_ != io::kInvalidTimerId) {
-            loop_.cancel_timer(ping_timeout_timer_);
-            ping_timeout_timer_ = io::kInvalidTimerId;
+        // Only mark the connection established when Pong actually matched our tracked Ping.
+        if (pong_matched) {
+            established_ = true;
+            if ((now_us().count() - connected_at_us_) >= kMinEstablishedDurationMs * 1'000) {
+                fast_reconnect_streak_ = 0;
+            }
+            if (session_ && !session_->ping_tracker().has_pending_ping() &&
+                ping_timeout_timer_ != io::kInvalidTimerId) {
+                loop_.cancel_timer(ping_timeout_timer_);
+                ping_timeout_timer_ = io::kInvalidTimerId;
+            }
         }
         // Satisfy any matching test ping waiter.
         std::vector<std::function<void(bool)>> matched;
@@ -824,19 +869,30 @@ void ActiveRelayActor::handle_connection_lost(std::shared_ptr<RelayConnectionFai
     session_.reset();
     established_ = false;
     rate_limited_ = false;
-    endpoints_present_.clear();
-    last_packet_src_.reset();
+    clear_endpoints_present();
+    // Transition out of Connected/Dialing BEFORE firing external callbacks so watchers
+    // cannot re-enter handle_connection_lost() or observe stale is_connected() == true.
+    state_ = State::Backoff;
     fail_pending_test_pings();
 
     opts_.my_relay.set_status(opts_.url, RelayConnectionState::disconnected(std::move(failure)));
 
-    if (stop_requested_) {
-        finish_stop();
+    if (stop_requested_ || state_ == State::Stopped || state_ == State::Closing) {
+        if (state_ != State::Stopped) {
+            finish_stop();
+        }
         return;
     }
 
-    if (was_established) {
-        // Connection lasted long enough to receive a Pong: reset backoff and reconnect promptly.
+    const bool long_lived =
+        (now_us().count() - connected_at_us_) >= kMinEstablishedDurationMs * 1'000;
+    if (was_established && (long_lived || fast_reconnect_streak_ == 0)) {
+        if (long_lived) {
+            fast_reconnect_streak_ = 0;
+        } else {
+            ++fast_reconnect_streak_;
+        }
+        // Connection lasted long enough (or first drop after a matched Pong): reset backoff.
         backoff_.reset();
         state_ = State::Backoff;
         std::weak_ptr<ActiveRelayActor> weak = weak_from_this();
@@ -848,6 +904,9 @@ void ActiveRelayActor::handle_connection_lost(std::shared_ptr<RelayConnectionFai
             }
         });
     } else {
+        if (was_established) {
+            ++fast_reconnect_streak_;
+        }
         schedule_backoff(backoff_.next_delay_ms());
     }
 }
@@ -878,8 +937,7 @@ void ActiveRelayActor::begin_graceful_close() {
     }
     const bool was_connected = (state_ == State::Connected);
     cancel_all_timers();
-    endpoints_present_.clear();
-    last_packet_src_.reset();
+    clear_endpoints_present();
     fail_pending_test_pings();
 
     if (was_connected) {
@@ -923,8 +981,7 @@ void ActiveRelayActor::finish_stop() {
     }
     session_.reset();
     send_queue_.clear();
-    endpoints_present_.clear();
-    last_packet_src_.reset();
+    clear_endpoints_present();
     fail_pending_test_pings();
     state_ = State::Stopped;
 

@@ -67,6 +67,9 @@ public:
         return last_rtt_;
     }
 
+    /// Returns the number of pongs that have matched an active pending ping.
+    [[nodiscard]] uint64_t matched_pongs() const noexcept { return matched_pongs_; }
+
 private:
     struct PingInner {
         std::array<uint8_t, 8> data{};
@@ -77,6 +80,7 @@ private:
     std::optional<PingInner> inner_;
     std::chrono::microseconds max_timeout_;
     std::optional<std::chrono::microseconds> last_rtt_;
+    uint64_t matched_pongs_ = 0;
 };
 
 }  // namespace iroh::relay

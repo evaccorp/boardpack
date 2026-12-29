@@ -66,6 +66,7 @@ bool PingTracker::pong_received(std::array<uint8_t, 8> data,
                              ? (now - inner_->sent_at)
                              : std::chrono::microseconds{0};
     last_rtt_ = elapsed;
+    ++matched_pongs_;
     inner_.reset();
     return true;
 }

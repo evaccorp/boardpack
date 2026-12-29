@@ -725,5 +725,59 @@ TEST(NetReportClientTest, CancelAndDestroyMidFlightAndReentrantWatch) {
     EXPECT_EQ(http.requests().size(), reqs_before);
 }
 
+// --- 11. Security regression tests (RELAY-1, NET-4) ---
+
+TEST(NetReportHttpsProbeTest, EnforcesMaxResponseBytesAndRejectsUnsafeUrls) {
+    io::MockEventLoop loop;
+    MockHttpClient http(&loop);
+    const auto relay = parse_relay("https://use1-1.relay.n0.iroh.link./");
+
+    http.set_handler([&](std::shared_ptr<RecordedRequest> rec) {
+        EXPECT_EQ(rec->request.max_response_bytes, kMaxHttpsProbeBodyBytes);
+        io::HttpResponse resp;
+        resp.status_code = 200;
+        http.respond_after(rec, 10, std::move(resp));
+    });
+
+    std::optional<Result<HttpsProbeReport, HttpsProbeError>> ok_res;
+    (void)measure_https_latency(
+        &loop, &http, relay,
+        [&](Result<HttpsProbeReport, HttpsProbeError> r) { ok_res = std::move(r); });
+    loop.advance_ms(10);
+    ASSERT_TRUE(ok_res.has_value());
+    ASSERT_TRUE(ok_res->is_ok());
+    ASSERT_EQ(http.requests().size(), 1u);
+    EXPECT_EQ(http.requests().back()->request.max_response_bytes, kMaxHttpsProbeBodyBytes);
+
+    // Non-HTTP(S) schemes and empty RelayUrl must fail with InvalidUrl and issue 0 HTTP requests.
+    const size_t reqs_before = http.requests().size();
+    for (std::string_view bad : {
+             "ws://relay.example.test/",
+             "wss://relay.example.test/",
+             "ftp://relay.example.test/",
+         }) {
+        auto parsed = base::RelayUrl::parse(bad);
+        if (parsed.is_err()) continue;
+        std::optional<Result<HttpsProbeReport, HttpsProbeError>> err_res;
+        (void)measure_https_latency(
+            &loop, &http, parsed.value(),
+            [&](Result<HttpsProbeReport, HttpsProbeError> r) { err_res = std::move(r); });
+        loop.drain_ready();
+        ASSERT_TRUE(err_res.has_value()) << bad;
+        ASSERT_TRUE(err_res->is_err()) << bad;
+        EXPECT_EQ(err_res->error().kind, HttpsProbeErrorKind::InvalidUrl) << bad;
+    }
+
+    std::optional<Result<HttpsProbeReport, HttpsProbeError>> empty_res;
+    (void)measure_https_latency(
+        &loop, &http, base::RelayUrl{},
+        [&](Result<HttpsProbeReport, HttpsProbeError> r) { empty_res = std::move(r); });
+    loop.drain_ready();
+    ASSERT_TRUE(empty_res.has_value());
+    ASSERT_TRUE(empty_res->is_err());
+    EXPECT_EQ(empty_res->error().kind, HttpsProbeErrorKind::InvalidUrl);
+    EXPECT_EQ(http.requests().size(), reqs_before);
+}
+
 }  // namespace
 }  // namespace iroh::net::net_report

@@ -480,5 +480,44 @@ TEST(ClientSessionTest, SameEndpointIdStatusAndBadSubprotocolHeader) {
     EXPECT_TRUE(first.is_closed());
 }
 
+TEST(ClientSessionTest, RejectsUnsafeRelayUrlBeforeSigningV3Challenge) {
+    // Empty / default-constructed RelayUrl must fail both build_connect_request and
+    // direct on_websocket_open without signing any challenge.
+    {
+        RelayClientSession s(RelayClientConfig{
+            .relay_url = RelayUrl{},
+            .secret_key = make_key(40),
+            .min_protocol_version = ProtocolVersion::V3,
+        });
+        auto req = s.build_connect_request();
+        ASSERT_TRUE(req.is_err());
+        EXPECT_EQ(req.error().kind, ConnectErrorKind::InvalidRelayUrl);
+
+        auto open = s.on_websocket_open("iroh-relay-v3");
+        ASSERT_TRUE(open.is_err());
+        EXPECT_EQ(open.error().kind, ConnectErrorKind::InvalidRelayUrl);
+        EXPECT_TRUE(s.is_closed());
+        EXPECT_FALSE(s.did_sign_challenge());
+    }
+
+    // If a RelayUrl with userinfo parses, ClientSession still refuses it before signing.
+    auto userinfo_url = RelayUrl::parse("https://user@relay.example.com/");
+    if (userinfo_url.is_ok()) {
+        RelayClientSession s(RelayClientConfig{
+            .relay_url = userinfo_url.value(),
+            .secret_key = make_key(41),
+            .min_protocol_version = ProtocolVersion::V3,
+        });
+        auto req = s.build_connect_request();
+        ASSERT_TRUE(req.is_err());
+        EXPECT_EQ(req.error().kind, ConnectErrorKind::InvalidRelayUrl);
+
+        auto open = s.on_websocket_open("iroh-relay-v3");
+        ASSERT_TRUE(open.is_err());
+        EXPECT_EQ(open.error().kind, ConnectErrorKind::InvalidRelayUrl);
+        EXPECT_FALSE(s.did_sign_challenge());
+    }
+}
+
 }  // namespace
 }  // namespace iroh::relay

@@ -45,8 +45,11 @@ private:
     using RawKey = std::array<uint8_t, base::PublicKey::kLength>;
 
     struct RawKeyHash {
+        std::array<uint8_t, 32> seed{};
         size_t operator()(const RawKey& k) const noexcept;
     };
+
+    static RawKeyHash make_seeded_hasher(size_t capacity);
 
     using LruList = std::list<RawKey>;
     struct CacheEntry {

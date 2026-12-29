@@ -6,6 +6,45 @@
 #include "iroh/net/discovery/defaults.hpp"
 
 namespace iroh::net::net_report {
+namespace {
+
+bool has_unsafe_probe_url_chars(std::string_view s) noexcept {
+    for (char c : s) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20U || uc >= 0x7FU || c == '\\') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool probe_url_has_userinfo(std::string_view serialized) noexcept {
+    const size_t sep = serialized.find("://");
+    if (sep == std::string_view::npos) {
+        return true;
+    }
+    const std::string_view rest = serialized.substr(sep + 3);
+    const size_t auth_end = rest.find_first_of("/?#");
+    const std::string_view authority =
+        (auth_end == std::string_view::npos) ? rest : rest.substr(0, auth_end);
+    return authority.empty() || authority.find('@') != std::string_view::npos;
+}
+
+std::optional<std::string> validate_probe_relay_url(const base::RelayUrl& relay) {
+    const std::string_view scheme = relay.scheme();
+    if (scheme != "http" && scheme != "https") {
+        return "Unsupported relay URL scheme for HTTP probe: " + std::string(scheme);
+    }
+    const std::string_view serialized = relay.as_str();
+    if (serialized.empty() || relay.host().empty() ||
+        has_unsafe_probe_url_chars(serialized) || has_unsafe_probe_url_chars(relay.path()) ||
+        probe_url_has_userinfo(serialized)) {
+        return "Unsafe relay URL for HTTP probe (userinfo, backslash, or control/whitespace chars)";
+    }
+    return std::nullopt;
+}
+
+}  // namespace
 
 std::optional<std::string> relay_tls_server_name(const base::RelayUrl& relay) {
     const std::string_view host = relay.host();
@@ -56,7 +95,17 @@ io::RequestHandle measure_https_latency(
         return io::RequestHandle(outer_state);
     }
 
-    auto joined = relay.join(kRelayProbeRelativePath);
+    std::optional<std::string> url_err = validate_probe_relay_url(relay);
+    Result<std::string, base::RelayUrlParseError> joined =
+        url_err.has_value()
+            ? Result<std::string, base::RelayUrlParseError>::err(
+                  base::RelayUrlParseError{*url_err})
+            : relay.join(kRelayProbeRelativePath);
+    if (joined.is_ok() &&
+        (has_unsafe_probe_url_chars(joined.value()) || probe_url_has_userinfo(joined.value()))) {
+        joined = Result<std::string, base::RelayUrlParseError>::err(
+            base::RelayUrlParseError{"Constructed probe URL contains unsafe chars or userinfo"});
+    }
     if (joined.is_err() || !http_client) {
         HttpsProbeError err = joined.is_err()
                                   ? HttpsProbeError{HttpsProbeErrorKind::InvalidUrl,
@@ -80,6 +129,7 @@ io::RequestHandle measure_https_latency(
     req.method = io::HttpMethod::kGet;
     req.url = std::move(joined.value());
     req.timeout_ms = timeout_ms > 0 ? timeout_ms : kProbesTimeoutMs;
+    req.max_response_bytes = kMaxHttpsProbeBodyBytes;
 
     const int64_t start_us = loop->now_monotonic_us();
     auto inner = http_client->send(

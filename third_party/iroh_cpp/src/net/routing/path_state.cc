@@ -1,9 +1,103 @@
 #include "iroh/net/routing/path_state.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <set>
 
 namespace iroh::net {
+namespace {
+
+int64_t latest_source_ts(const PathState& state) noexcept {
+    int64_t best = std::numeric_limits<int64_t>::min();
+    for (const auto& [_, ts] : state.sources) {
+        if (ts > best) best = ts;
+    }
+    return best;
+}
+
+int eviction_priority(PathStatusKind kind) noexcept {
+    // Lower number = evicted first when hard caps are exceeded.
+    switch (kind) {
+        case PathStatusKind::Unusable:
+            return 0;
+        case PathStatusKind::Inactive:
+            return 1;
+        case PathStatusKind::Unknown:
+            return 2;
+        case PathStatusKind::Open:
+            return 3;
+    }
+    return 0;
+}
+
+void record_source_bounded(PathState& st, const PathSource& source, int64_t now_us) {
+    st.sources[source] = now_us;
+    while (st.sources.size() > kMaxSourcesPerPath) {
+        auto oldest = st.sources.begin();
+        for (auto it = st.sources.begin(); it != st.sources.end(); ++it) {
+            if (it->second < oldest->second) {
+                oldest = it;
+            }
+        }
+        st.sources.erase(oldest);
+    }
+}
+
+void enforce_hard_path_caps(std::map<base::TransportAddr, PathState>& paths) {
+    // 1. Cap relay paths per peer.
+    size_t relay_count = 0;
+    for (const auto& [addr, _] : paths) {
+        if (addr.is_relay()) ++relay_count;
+    }
+    if (relay_count > kMaxRelayPathsPerPeer) {
+        struct Candidate {
+            base::TransportAddr addr;
+            int priority = 0;
+            int64_t ts = 0;
+        };
+        std::vector<Candidate> relays;
+        relays.reserve(relay_count);
+        for (const auto& [addr, st] : paths) {
+            if (addr.is_relay()) {
+                relays.push_back(Candidate{addr, eviction_priority(st.status.kind),
+                                           latest_source_ts(st)});
+            }
+        }
+        std::sort(relays.begin(), relays.end(), [](const Candidate& a, const Candidate& b) {
+            if (a.priority != b.priority) return a.priority < b.priority;
+            return a.ts < b.ts;
+        });
+        const size_t excess = relay_count - kMaxRelayPathsPerPeer;
+        for (size_t i = 0; i < excess; ++i) {
+            paths.erase(relays[i].addr);
+        }
+    }
+
+    // 2. Cap total paths per peer across all statuses (including Unknown/Open/Relay).
+    if (paths.size() > kMaxTotalPathsPerPeer) {
+        struct Candidate {
+            base::TransportAddr addr;
+            int priority = 0;
+            int64_t ts = 0;
+        };
+        std::vector<Candidate> all;
+        all.reserve(paths.size());
+        for (const auto& [addr, st] : paths) {
+            all.push_back(Candidate{addr, eviction_priority(st.status.kind),
+                                    latest_source_ts(st)});
+        }
+        std::sort(all.begin(), all.end(), [](const Candidate& a, const Candidate& b) {
+            if (a.priority != b.priority) return a.priority < b.priority;
+            return a.ts < b.ts;
+        });
+        const size_t excess = paths.size() - kMaxTotalPathsPerPeer;
+        for (size_t i = 0; i < excess; ++i) {
+            paths.erase(all[i].addr);
+        }
+    }
+}
+
+}  // namespace
 
 void prune_non_relay_paths(std::map<base::TransportAddr, PathState>& paths) {
     if (paths.size() < kMaxNonRelayPaths) {
@@ -35,13 +129,12 @@ void prune_non_relay_paths(std::map<base::TransportAddr, PathState>& paths) {
         failed.resize(paths.size() - kMaxNonRelayPaths);
     }
 
-    // Sort inactive paths from most recently closed to oldest closed (exact match to path_state.rs).
+    // Sort inactive paths from most recently closed to oldest closed, keeping up to
+    // kMaxInactiveNonRelayPaths newest entries and pruning everything older.
     std::sort(inactive.begin(), inactive.end(),
               [](const auto& a, const auto& b) { return a.second > b.second; });
 
-    const size_t split_idx = (inactive.size() > kMaxInactiveNonRelayPaths)
-                                 ? (inactive.size() - kMaxInactiveNonRelayPaths)
-                                 : 0;
+    const size_t split_idx = std::min(inactive.size(), kMaxInactiveNonRelayPaths);
 
     std::set<base::TransportAddr> must_prune(failed.begin(), failed.end());
     for (size_t i = split_idx; i < inactive.size(); ++i) {
@@ -62,7 +155,7 @@ void RemotePathState::insert_open_path(const base::TransportAddr& addr,
                                        int64_t now_us) {
     auto& st = paths_[addr];
     st.status = PathStatus::open();
-    st.sources[source] = now_us;
+    record_source_bounded(st, source, now_us);
     emit_pending_resolve_requests(std::nullopt);
     prune_paths();
 }
@@ -83,7 +176,7 @@ void RemotePathState::insert_multiple(const std::vector<base::TransportAddr>& ad
                                       int64_t now_us) {
     const bool was_empty = paths_.empty();
     for (const auto& addr : addrs) {
-        paths_[addr].sources[source] = now_us;
+        record_source_bounded(paths_[addr], source, now_us);
     }
     if (was_empty && !paths_.empty()) {
         emit_pending_resolve_requests(std::nullopt);
@@ -109,6 +202,7 @@ void RemotePathState::address_lookup_finished(Result<void, AddressLookupFailed> 
 
 void RemotePathState::prune_paths() {
     prune_non_relay_paths(paths_);
+    enforce_hard_path_caps(paths_);
 }
 
 void RemotePathState::insert_path_for_test(const base::TransportAddr& addr, PathState state) {

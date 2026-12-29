@@ -1,9 +1,11 @@
 #include "iroh/relay/protos/handshake.hpp"
 
 #include <blake3.h>
+#include <openssl/crypto.h>
 #include <openssl/rand.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 #include "iroh/base/encoding.hpp"
@@ -11,6 +13,19 @@
 
 namespace iroh::relay {
 namespace {
+
+// Exact BASE64URL_NOPAD encoded character length of `kKeyMaterialClientAuthPostcardLength` (113B).
+inline constexpr size_t kKeyMaterialClientAuthHeaderLength =
+    ((kKeyMaterialClientAuthPostcardLength * 4) + 2) / 3;  // 151
+
+struct ScopedCleanseVec {
+    std::vector<uint8_t>* vec = nullptr;
+    ~ScopedCleanseVec() {
+        if (vec != nullptr && !vec->empty()) {
+            OPENSSL_cleanse(vec->data(), vec->size());
+        }
+    }
+};
 
 HandshakeError make_frame_type_error(const FrameTypeError& err) {
     return HandshakeError{
@@ -77,10 +92,27 @@ Result<std::pair<FrameType, std::span<const uint8_t>>, HandshakeError> decode_ta
 // ServerChallenge
 // -----------------------------------------------------------------------------
 
-ServerChallenge ServerChallenge::generate() {
+Result<ServerChallenge, HandshakeError> ServerChallenge::try_generate() {
     ServerChallenge sc{};
-    (void)RAND_bytes(sc.challenge.data(), static_cast<int>(sc.challenge.size()));
+    if (RAND_bytes(sc.challenge.data(), static_cast<int>(sc.challenge.size())) != 1) {
+        OPENSSL_cleanse(sc.challenge.data(), sc.challenge.size());
+        return Err(HandshakeError{
+            HandshakeErrorKind::InvalidState,
+            "CSPRNG failure generating relay server challenge",
+            {},
+            std::nullopt,
+            {},
+        });
+    }
     return sc;
+}
+
+ServerChallenge ServerChallenge::generate() {
+    auto res = try_generate();
+    if (res.is_err()) {
+        std::abort();
+    }
+    return res.value();
 }
 
 std::array<uint8_t, 32> ServerChallenge::message_to_sign(
@@ -187,6 +219,9 @@ std::vector<uint8_t> ClientAuth::encode_frame() const {
 }
 
 Result<ClientAuth, HandshakeError> ClientAuth::decode_postcard(std::span<const uint8_t> payload) {
+    if (payload.size() != kClientAuthPostcardLength) {
+        return Err(make_deser_error(FrameType::ClientAuth, "invalid ClientAuth payload length"));
+    }
     base::PostcardDecoder dec(payload);
     auto pk = base::PublicKey::decode_postcard(dec);
     if (pk.is_err()) {
@@ -210,6 +245,9 @@ Result<ClientAuth, HandshakeError> ClientAuth::decode_postcard(std::span<const u
 }
 
 Result<ClientAuth, HandshakeError> ClientAuth::decode_frame(std::span<const uint8_t> frame) {
+    if (frame.size() > kMaxPacketSize) {
+        return Err(make_deser_error(FrameType::ClientAuth, "ClientAuth frame exceeds max size"));
+    }
     auto tagged = decode_tagged_frame(frame, {FrameType::ClientAuth});
     if (tagged.is_err()) {
         return Err(std::move(tagged).error());
@@ -230,6 +268,7 @@ std::optional<KeyMaterialClientAuth> KeyMaterialClientAuth::create(
     const std::span<const uint8_t> context(pk.as_bytes().data(), pk.as_bytes().size());
 
     auto km = exporter.export_keying_material(32, label, context);
+    ScopedCleanseVec cleanse_km{km.has_value() ? &(*km) : nullptr};
     if (!km.has_value() || km->size() != 32) {
         return std::nullopt;
     }
@@ -254,6 +293,7 @@ Result<void, VerificationError> KeyMaterialClientAuth::verify(
                                            public_key.as_bytes().size());
 
     auto km = exporter.export_keying_material(32, label, context);
+    ScopedCleanseVec cleanse_km{km.has_value() ? &(*km) : nullptr};
     if (!km.has_value() || km->size() != 32) {
         return Err(VerificationError{
             VerificationErrorKind::NoKeyingMaterial,
@@ -298,6 +338,15 @@ std::vector<uint8_t> KeyMaterialClientAuth::encode_postcard() const {
 
 Result<KeyMaterialClientAuth, HandshakeError> KeyMaterialClientAuth::decode_postcard(
     std::span<const uint8_t> bytes) {
+    if (bytes.size() != kKeyMaterialClientAuthPostcardLength) {
+        return Err(HandshakeError{
+            HandshakeErrorKind::ClientAuthHeaderInvalid,
+            "Invalid KeyMaterialClientAuth payload length",
+            {},
+            std::nullopt,
+            {},
+        });
+    }
     base::PostcardDecoder dec(bytes);
     auto pk = base::PublicKey::decode_postcard(dec);
     if (pk.is_err()) {
@@ -358,6 +407,15 @@ std::string KeyMaterialClientAuth::to_header_value() const {
 
 Result<KeyMaterialClientAuth, HandshakeError> KeyMaterialClientAuth::from_header_value(
     std::string_view header_value) {
+    if (header_value.size() != kKeyMaterialClientAuthHeaderLength) {
+        return Err(HandshakeError{
+            HandshakeErrorKind::ClientAuthHeaderInvalid,
+            "Invalid length for client auth header",
+            {},
+            std::nullopt,
+            {},
+        });
+    }
     auto raw = base::base64url_decode_nopad(header_value);
     if (raw.is_err()) {
         return Err(HandshakeError{
@@ -411,6 +469,9 @@ std::vector<uint8_t> ServerDeniesAuth::encode_frame() const {
 
 Result<ServerDeniesAuth, HandshakeError> ServerDeniesAuth::decode_payload(
     std::span<const uint8_t> payload) {
+    if (payload.size() > kMaxPacketSize) {
+        return Err(make_deser_error(FrameType::ServerDeniesAuth, "denial payload too large"));
+    }
     base::PostcardDecoder dec(payload);
     auto s = dec.read_string();
     if (s.is_err()) {
@@ -634,9 +695,16 @@ Result<ServerHandshake::StartResult, HandshakeError> ServerHandshake::start(
         // Verification failure on TLS keying material falls back to challenge-response.
     }
 
-    challenge_ = deterministic_challenge.has_value()
-                     ? ServerChallenge::from_bytes(*deterministic_challenge)
-                     : ServerChallenge::generate();
+    if (deterministic_challenge.has_value()) {
+        challenge_ = ServerChallenge::from_bytes(*deterministic_challenge);
+    } else {
+        auto gen = ServerChallenge::try_generate();
+        if (gen.is_err()) {
+            state_ = State::Failed;
+            return Err(std::move(gen).error());
+        }
+        challenge_ = gen.value();
+    }
     state_ = State::AwaitingClientAuth;
     return StartResult{
         .outgoing_frame = challenge_->encode_frame(),

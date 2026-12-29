@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -24,6 +25,9 @@ namespace iroh::net::relay_transport {
 /// Maximum overall timeout for `RelayActor::close_all_active_relays` (3s).
 inline constexpr int64_t kCloseAllRelaysTimeoutMs = 3'000;
 
+/// Default hard cap on concurrent active relay connections managed by `RelayActor`.
+inline constexpr size_t kMaxActiveRelays = 64;
+
 /// Configuration for `RelayActor` and `RelayTransport`.
 struct RelayActorConfig {
     HomeRelayWatch my_relay{};
@@ -36,6 +40,10 @@ struct RelayActorConfig {
     bool use_query_token = false;
 #endif
     bool insecure_skip_verify = false;
+    /// If false (default), peer-advertised relay URLs not present in `relay_map` must use
+    /// `https`/`wss` and non-private/non-loopback/non-link-local targets (SSRF & cleartext guard).
+    bool allow_insecure_peer_relays = false;
+    size_t max_active_relays = kMaxActiveRelays;
     size_t key_cache_capacity = relay::kDefaultClientKeyCacheCapacity;
     std::chrono::milliseconds ping_timeout = relay::kPingTimeout;
     size_t recv_queue_capacity = 512;
@@ -121,6 +129,10 @@ private:
         const base::RelayUrl& url, const base::EndpointId& remote_endpoint);
     std::shared_ptr<ActiveRelayActor> active_relay_handle(const base::RelayUrl& url);
     std::shared_ptr<ActiveRelayActor> start_active_relay(const base::RelayUrl& url);
+    [[nodiscard]] bool is_allowed_peer_relay_url(const base::RelayUrl& url, bool is_home) const;
+    void touch_relay_lru(const base::RelayUrl& url);
+    void erase_relay_lru(const base::RelayUrl& url);
+    bool evict_lru_non_home_relay_if_full();
     void on_child_exit(const base::RelayUrl& url);
     void check_close_all_complete();
 
@@ -131,6 +143,8 @@ private:
     std::function<void(RelayRecvDatagram)> on_recv_datagram_;
 
     std::map<base::RelayUrl, std::shared_ptr<ActiveRelayActor>> active_relays_;
+    std::list<base::RelayUrl> relay_lru_;
+    std::map<base::RelayUrl, std::list<base::RelayUrl>::iterator> relay_lru_index_;
     std::vector<std::shared_ptr<ActiveRelayActor>> draining_relays_;
     bool closing_ = false;
     std::vector<std::function<void()>> close_waiters_;

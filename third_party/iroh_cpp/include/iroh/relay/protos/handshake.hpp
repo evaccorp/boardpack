@@ -101,7 +101,11 @@ struct ServerChallenge {
     std::array<uint8_t, kChallengeLength> challenge{};
 
     /// Generates a cryptographically random 16-byte challenge via OpenSSL `RAND_bytes`.
+    /// Fails closed (aborts) if the CSPRNG fails.
     [[nodiscard]] static ServerChallenge generate();
+
+    /// Fallible variant returning `Err(HandshakeErrorKind::InvalidState)` on CSPRNG failure.
+    [[nodiscard]] static Result<ServerChallenge, HandshakeError> try_generate();
 
     [[nodiscard]] static ServerChallenge from_bytes(
         std::array<uint8_t, kChallengeLength> bytes) noexcept {

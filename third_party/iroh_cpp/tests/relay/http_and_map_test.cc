@@ -340,5 +340,105 @@ TEST(PingTrackerTest, DynamicTimeoutClampingAndStalePongs) {
     EXPECT_FALSE(tracker.check_timeout(12000ms));
 }
 
+// -----------------------------------------------------------------------------
+// Security regression tests (RELAY-1, RELAY-3, RELAY-4)
+// -----------------------------------------------------------------------------
+
+TEST(HttpTest, PingAndWsUrlRejectUnsafeSchemesAndUserinfo) {
+    // relay_ping_url must strictly enforce http:// or https://.
+    for (std::string_view bad : {
+             "ws://relay.example.com/",
+             "wss://relay.example.com/",
+             "foo://relay.example.com/",
+             "ftp://relay.example.com/",
+             "file://relay.example.com/",
+         }) {
+        auto parsed = RelayUrl::parse(bad);
+        if (parsed.is_ok()) {
+            auto ping = relay_ping_url(parsed.value());
+            EXPECT_TRUE(ping.is_err()) << "Expected ping rejection for: " << bad;
+            EXPECT_EQ(ping.error().kind, HttpErrorKind::InvalidRelayUrl);
+        }
+    }
+
+    // Empty default-constructed RelayUrl must be rejected by both helpers.
+    const RelayUrl empty_url{};
+    EXPECT_FALSE(is_safe_relay_url(empty_url));
+    EXPECT_TRUE(relay_ws_url(empty_url).is_err());
+    EXPECT_TRUE(relay_ping_url(empty_url).is_err());
+
+    // Userinfo URLs (even if RelayUrl::parse permits user@host) must be rejected by
+    // relay_ws_url and relay_ping_url to prevent authority confusion / v3 URL-binding bypass.
+    auto with_userinfo = RelayUrl::parse("https://user:pass@relay.example.com/");
+    if (with_userinfo.is_ok()) {
+        EXPECT_FALSE(is_safe_relay_url(with_userinfo.value()));
+        EXPECT_TRUE(relay_ws_url(with_userinfo.value()).is_err());
+        EXPECT_TRUE(relay_ping_url(with_userinfo.value()).is_err());
+    }
+}
+
+TEST(RelayMapTest, RejectsInvalidAndOverflowingQuicPortsInJson) {
+    const auto base_url = RelayUrl::parse("https://relay.example.com/").value();
+
+    // Out-of-range / zero / negative / wrong-type ports must fail relay_config_from_json
+    // instead of silently truncating uint16_t.
+    for (const nlohmann::json& bad_port : {
+             nlohmann::json(0),
+             nlohmann::json(65536),
+             nlohmann::json(70000U),
+             nlohmann::json(-1),
+             nlohmann::json(7842.5),
+             nlohmann::json(true),
+             nlohmann::json("7842"),
+         }) {
+        nlohmann::json j = {{"url", base_url.as_str()}, {"quic", {{"port", bad_port}}}};
+        auto res = relay_config_from_json(j);
+        EXPECT_TRUE(res.is_err()) << "Expected rejection for port=" << bad_port.dump();
+    }
+
+    // Valid parsed & C++-constructed ports in 1..65535 succeed.
+    auto parsed_ok = relay_config_from_json(
+        nlohmann::json::parse(R"({"url":"https://relay.example.com/","quic":{"port":65535}})"));
+    ASSERT_TRUE(parsed_ok.is_ok());
+    ASSERT_TRUE(parsed_ok.value().quic.has_value());
+    EXPECT_EQ(parsed_ok.value().quic->port, 65535U);
+
+    // Direct from_json(RelayQuicConfig) falls back to default port on overflow instead of wrapping.
+    RelayQuicConfig qcfg;
+    from_json(nlohmann::json{{"port", 65536}}, qcfg);
+    EXPECT_EQ(qcfg.port, kDefaultRelayQuicPort);
+    from_json(nlohmann::json{{"port", 0}}, qcfg);
+    EXPECT_EQ(qcfg.port, kDefaultRelayQuicPort);
+    from_json(nlohmann::json{{"port", -5}}, qcfg);
+    EXPECT_EQ(qcfg.port, kDefaultRelayQuicPort);
+    from_json(nlohmann::json{{"port", 65535}}, qcfg);
+    EXPECT_EQ(qcfg.port, 65535U);
+}
+
+TEST(KeyCacheTest, SeededHashHandlesManyDistinctValidKeysCleanly) {
+    KeyCache cache(/*capacity=*/256);
+    std::vector<PublicKey> keys;
+    keys.reserve(300);
+    for (uint32_t i = 0; i < 300; ++i) {
+        std::array<uint8_t, 32> seed{};
+        seed[0] = static_cast<uint8_t>(i & 0xFFU);
+        seed[1] = static_cast<uint8_t>((i >> 8) & 0xFFU);
+        seed[2] = 0x5AU;
+        keys.push_back(SecretKey::from_bytes(seed).public_key());
+        auto r = cache.key_from_slice(keys.back().as_span());
+        ASSERT_TRUE(r.is_ok());
+        EXPECT_EQ(r.value(), keys.back());
+    }
+    EXPECT_EQ(cache.len(), 256U);
+    EXPECT_EQ(cache.misses(), 300U);
+    // Most recent 256 keys hit cache.
+    for (size_t i = 44; i < 300; ++i) {
+        auto r = cache.key_from_slice(keys[i].as_span());
+        ASSERT_TRUE(r.is_ok());
+        EXPECT_EQ(r.value(), keys[i]);
+    }
+    EXPECT_EQ(cache.hits(), 256U);
+}
+
 }  // namespace
 }  // namespace iroh::relay

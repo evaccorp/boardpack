@@ -337,7 +337,7 @@ TEST(RelayActorTest, UndialableRelayDoesNotBlockDatagramsToOtherRelays) {
     io::MockEventLoop loop;
     MockWsRelayClient ws(loop);
     const RelayUrl good_url = RelayUrl::parse("https://good.example.com/").value();
-    const RelayUrl bad_url = RelayUrl::parse("foo://x/").value();
+    const RelayUrl bad_url = RelayUrl::parse("https://undialable.example.invalid/").value();
     ws.add_server(MockRelayEndpointConfig{.relay_url = good_url});
 
     auto echo = start_echo_endpoint(loop, ws, good_url);
@@ -666,6 +666,364 @@ TEST(RelayActorTest, ReentrantCloseInHomeRelayWatchDoesNotSpawnNewActor) {
     EXPECT_TRUE(actor->is_closed());
     EXPECT_EQ(actor->active_relay_count(), 0U);
     EXPECT_EQ(ws.connect_attempts(), 0U);
+}
+
+// -----------------------------------------------------------------------------
+// Security regression tests (NET-2, NET-3, NET-4, NET-5, NET-6)
+// -----------------------------------------------------------------------------
+
+TEST(RelayActorTest, UntrustedPeerRelayCannotHijackRoutesToTargetRelay) {
+    io::MockEventLoop loop;
+    MockWsRelayClient ws(loop);
+    const RelayUrl home_url = RelayUrl::parse("https://home.example.com/").value();
+    const RelayUrl evil_url = RelayUrl::parse("https://evil-peer-relay.example.com/").value();
+    const RelayUrl bob_url = RelayUrl::parse("https://bob-relay.example.com/").value();
+
+    ws.add_server(MockRelayEndpointConfig{.relay_url = home_url});
+    ws.add_server(MockRelayEndpointConfig{.relay_url = evil_url});
+    ws.add_server(MockRelayEndpointConfig{.relay_url = bob_url});
+
+    auto bob_echo = start_echo_endpoint(loop, ws, bob_url);
+
+    std::deque<RelayRecvDatagram> rx_queue;
+    RelayActorConfig cfg{};
+    cfg.secret_key = make_key(50);
+    cfg.relay_map = relay::RelayMap::from_url(home_url);
+    cfg.backoff_seed = 77;
+    auto actor = RelayActor::create(loop, ws, std::move(cfg),
+                                    [&](RelayRecvDatagram d) { rx_queue.push_back(std::move(d)); });
+
+    actor->set_home_relay(home_url);
+    loop.drain_ready();
+
+    // Connect transiently to an untrusted third-party peer relay (`evil_url`, NOT in relay_map).
+    const EndpointId attacker_id = make_key(51).public_key();
+    ASSERT_TRUE(actor->send(evil_url, attacker_id, relay::Datagrams::from_string("hi")));
+    loop.drain_ready();
+    auto evil_actor = actor->get_active_relay(evil_url);
+    ASSERT_NE(evil_actor, nullptr);
+    ASSERT_TRUE(evil_actor->is_connected());
+
+    // `evil_url` spoofs both an empty and a non-empty datagram claiming to come from `bob_echo.id`!
+    const EndpointId my_id = make_key(50).public_key();
+    ASSERT_TRUE(ws.send_server_frame(
+        evil_url, my_id,
+        relay::RelayToClientFrame::make_datagrams(bob_echo.id, relay::Datagrams::from_string(""))));
+    loop.drain_ready();
+    // Empty datagram must NOT even record a route on evil_actor.
+    EXPECT_FALSE(evil_actor->has_endpoint_route(bob_echo.id));
+
+    ASSERT_TRUE(ws.send_server_frame(
+        evil_url, my_id,
+        relay::RelayToClientFrame::make_datagrams(bob_echo.id,
+                                                  relay::Datagrams::from_string("spoof"))));
+    loop.drain_ready();
+    rx_queue.clear();
+
+    // Outbound send to `(bob_url, bob_echo.id)` MUST dial `bob_url` and reach Bob,
+    // NOT be hijacked to untrusted `evil_url`!
+    ASSERT_TRUE(actor->send(bob_url, bob_echo.id, relay::Datagrams::from_string("for-bob")));
+    loop.drain_ready();
+
+    EXPECT_TRUE(actor->has_active_relay(bob_url));
+    ASSERT_FALSE(rx_queue.empty());
+    EXPECT_EQ(rx_queue.front().url, bob_url);
+    EXPECT_EQ(rx_queue.front().src, bob_echo.id);
+    EXPECT_EQ(rx_queue.front().datagrams, relay::Datagrams::from_string("for-bob"));
+
+    actor->close_all_active_relays();
+    bob_echo.actor->stop();
+    loop.drain_ready();
+}
+
+TEST(RelayActorTest, BoundedTrackedEndpointsAndActiveRelaysLru) {
+    io::MockEventLoop loop;
+    MockWsRelayClient ws(loop);
+    const RelayUrl home_url = RelayUrl::parse("https://home-lru.example.com/").value();
+    ws.add_server(MockRelayEndpointConfig{.relay_url = home_url});
+
+    // 1. ActiveRelayActor::endpoints_present_ is strictly bounded to kMaxTrackedEndpointsPerRelay.
+    ActiveRelayActorOptions opts{};
+    opts.url = home_url;
+    opts.secret_key = make_key(60);
+    opts.is_home_relay = true;
+    auto active = ActiveRelayActor::create(loop, ws, std::move(opts));
+    active->start();
+    loop.drain_ready();
+    ASSERT_TRUE(active->is_connected());
+
+    const EndpointId my_id = make_key(60).public_key();
+    std::vector<EndpointId> peers;
+    constexpr size_t kTotalPeers = kMaxTrackedEndpointsPerRelay + 32;
+    peers.reserve(kTotalPeers);
+    for (size_t i = 0; i < kTotalPeers; ++i) {
+        std::array<uint8_t, 32> seed{};
+        seed[0] = static_cast<uint8_t>(i & 0xFFU);
+        seed[1] = static_cast<uint8_t>((i >> 8) & 0xFFU);
+        seed[2] = 0x99U;
+        peers.push_back(SecretKey::from_bytes(seed).public_key());
+        ASSERT_TRUE(ws.send_server_frame(
+            home_url, my_id,
+            relay::RelayToClientFrame::make_datagrams(peers.back(),
+                                                      relay::Datagrams::from_string("x"))));
+    }
+    loop.drain_ready();
+    EXPECT_EQ(active->tracked_endpoint_count(), kMaxTrackedEndpointsPerRelay);
+    EXPECT_FALSE(active->has_endpoint_route(peers[0]));
+    EXPECT_TRUE(active->has_endpoint_route(peers.back()));
+    active->stop();
+    loop.drain_ready();
+
+    // 2. RelayActor::active_relays_ enforces max_active_relays without evicting home relay.
+    RelayActorConfig cfg{};
+    cfg.secret_key = make_key(61);
+    cfg.relay_map = relay::RelayMap::from_url(home_url);
+    cfg.max_active_relays = 3;
+    auto relay_actor = RelayActor::create(loop, ws, std::move(cfg), nullptr);
+    relay_actor->set_home_relay(home_url);
+    loop.drain_ready();
+
+    const EndpointId dst = make_key(62).public_key();
+    for (int i = 0; i < 6; ++i) {
+        const RelayUrl peer_url =
+            RelayUrl::parse("https://peer-" + std::to_string(i) + ".example.com/").value();
+        ws.add_server(MockRelayEndpointConfig{.relay_url = peer_url});
+        EXPECT_TRUE(relay_actor->send(peer_url, dst, relay::Datagrams::from_string("p")));
+        loop.drain_ready();
+        EXPECT_LE(relay_actor->active_relay_count(), 3U);
+        EXPECT_TRUE(relay_actor->has_active_relay(home_url));
+    }
+
+    relay_actor->close_all_active_relays();
+    loop.drain_ready();
+
+    // 3. Regression: setting home relay when active_relays_ is full of Dialing/Backoff
+    //    non-home relays (synchronous victim->stop() -> on_child_exit) must spawn home_url
+    //    cleanly once without returning nullptr or double-spawning.
+    {
+        RelayActorConfig full_cfg{};
+        full_cfg.secret_key = make_key(63);
+        full_cfg.relay_map = relay::RelayMap::from_url(home_url);
+        full_cfg.max_active_relays = 2;
+        auto full_actor = RelayActor::create(loop, ws, std::move(full_cfg), nullptr);
+
+        // Fill cap with 2 undialable (Backoff) peer relays so victim->stop() exits synchronously!
+        const RelayUrl u1 = RelayUrl::parse("https://backoff-1.example.invalid/").value();
+        const RelayUrl u2 = RelayUrl::parse("https://backoff-2.example.invalid/").value();
+        EXPECT_TRUE(full_actor->send(u1, dst, relay::Datagrams::from_string("1")));
+        EXPECT_TRUE(full_actor->send(u2, dst, relay::Datagrams::from_string("2")));
+        loop.drain_ready();
+        ASSERT_EQ(full_actor->active_relay_count(), 2U);
+
+        const size_t connects_before = ws.connect_attempts();
+        full_actor->set_home_relay(home_url);
+        loop.drain_ready();
+        EXPECT_TRUE(full_actor->has_active_relay(home_url));
+        EXPECT_TRUE(full_actor->home_relay_watch().is_online());
+        EXPECT_LE(full_actor->active_relay_count(), 2U);
+        // Home relay was dialed exactly once (not double-spawned).
+        EXPECT_EQ(ws.connect_attempts(), connects_before + 1U);
+
+        // Outbound send to home_url also succeeds (does not get nullptr).
+        EXPECT_TRUE(full_actor->send(home_url, dst, relay::Datagrams::from_string("ok")));
+
+        full_actor->close_all_active_relays();
+        loop.drain_ready();
+    }
+}
+
+TEST(RelayActorTest, RejectsInsecureAndSsrfPeerRelayUrlsOutsideRelayMap) {
+    io::MockEventLoop loop;
+    MockWsRelayClient ws(loop);
+    const RelayUrl trusted_local = RelayUrl::parse("http://127.0.0.1:3340/").value();
+    ws.add_server(MockRelayEndpointConfig{.relay_url = trusted_local});
+
+    RelayActorConfig cfg{};
+    cfg.secret_key = make_key(70);
+    // Explicitly trust only `trusted_local` in operator-configured relay_map.
+    cfg.relay_map = relay::RelayMap::from_url(trusted_local);
+    auto actor = RelayActor::create(loop, ws, std::move(cfg), nullptr);
+
+    const EndpointId peer = make_key(71).public_key();
+
+    // All untrusted peer URLs (plaintext or loopback/private/link-local/IMDS/localhost) blocked!
+    for (std::string_view bad : {
+             "http://peer.example.com/",
+             "ws://peer.example.com/",
+             "foo://peer.example.com/",
+             "https://127.0.0.1/",
+             "https://10.0.0.1/",
+             "https://172.16.0.1/",
+             "https://192.168.1.1/",
+             "https://169.254.169.254/",
+             "https://100.64.0.1/",
+             "https://[::1]/",
+             "https://[::ffff:127.0.0.1]/",
+             "https://[::ffff:169.254.169.254]/",
+             "https://[fc00::1]/",
+             "https://[fe80::1]/",
+             "https://localhost/",
+             "https://sub.localhost/",
+         }) {
+        auto parsed = RelayUrl::parse(bad);
+        ASSERT_TRUE(parsed.is_ok()) << bad;
+        EXPECT_FALSE(actor->send(parsed.value(), peer, relay::Datagrams::from_string("x"))) << bad;
+    }
+    loop.drain_ready();
+    EXPECT_EQ(ws.connect_attempts(), 0U);
+    EXPECT_EQ(actor->active_relay_count(), 0U);
+
+    // Operator-configured local http://127.0.0.1:3340/ in relay_map IS allowed.
+    EXPECT_TRUE(actor->send(trusted_local, peer, relay::Datagrams::from_string("ok")));
+    loop.drain_ready();
+    EXPECT_EQ(ws.connect_attempts(), 1U);
+    EXPECT_TRUE(actor->has_active_relay(trusted_local));
+
+    actor->close_all_active_relays();
+    loop.drain_ready();
+}
+
+TEST(RelayActorTest, HomeRelayWatchUnsubscribeSuppressesSubsequentWatcher) {
+    HomeRelayWatch watch;
+    const RelayUrl url = RelayUrl::parse("https://watch-test.example.com/").value();
+
+    uint64_t id2 = 0;
+    int calls1 = 0;
+    int calls2 = 0;
+    (void)watch.subscribe([&](const std::optional<RelayStatus>&) {
+        ++calls1;
+        watch.unsubscribe(id2);
+    });
+    id2 = watch.subscribe([&](const std::optional<RelayStatus>&) { ++calls2; });
+
+    watch.set(url, RelayConnectionState::connecting());
+    EXPECT_EQ(calls1, 1);
+    EXPECT_EQ(calls2, 0);
+}
+
+TEST(RelayActorTest, UnsolicitedPongDoesNotResetBackoffAndFlappingBacksOff) {
+    io::MockEventLoop loop;
+    MockWsRelayClient ws(loop);
+    const RelayUrl url = RelayUrl::parse("https://pong-guard.example.com/").value();
+    ws.add_server(MockRelayEndpointConfig{
+        .relay_url = url,
+        .drop_pings = true,  // Server never replies to real client Pings.
+    });
+
+    auto metrics = std::make_shared<RelayTransportMetrics>();
+    ActiveRelayActorOptions opts{};
+    opts.url = url;
+    opts.secret_key = make_key(80);
+    opts.is_home_relay = true;
+    opts.metrics = metrics;
+    opts.backoff_seed = 42;
+    auto actor = ActiveRelayActor::create(loop, ws, std::move(opts));
+    actor->start();
+    loop.drain_ready();
+    ASSERT_TRUE(actor->is_connected());
+    EXPECT_FALSE(actor->is_established());
+
+    // Server sends an unsolicited Pong with bogus payload -> MUST NOT mark established!
+    const EndpointId my_id = make_key(80).public_key();
+    const std::array<uint8_t, 8> bogus = {0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4};
+    ASSERT_TRUE(ws.send_server_frame(url, my_id, relay::RelayToClientFrame::make_pong(bogus)));
+    loop.drain_ready();
+    EXPECT_FALSE(actor->is_established());
+
+    // Server closes connection -> must enter timed Backoff (NOT immediate 0ms reconnect!).
+    ASSERT_TRUE(ws.force_server_close(url, my_id));
+    loop.drain_ready();
+    EXPECT_EQ(actor->state(), ActiveRelayActor::State::Backoff);
+    EXPECT_EQ(ws.connect_attempts(), 1U);
+
+    // Enable real Pong replies and advance past backoff -> connects & establishes.
+    ws.set_drop_pings(url, false);
+    loop.advance_ms(50);
+    ASSERT_TRUE(actor->is_connected());
+    ASSERT_TRUE(actor->is_established());
+    const size_t attempts_after_second = ws.connect_attempts();
+
+    // First rapid disconnect after valid Pong uses fast reconnect; second immediate disconnect
+    // within kMinEstablishedDurationMs must enter timed Backoff (no infinite spin loop).
+    ASSERT_TRUE(ws.force_server_close(url, my_id));
+    loop.drain_ready();
+    ASSERT_TRUE(actor->is_connected());
+    EXPECT_EQ(ws.connect_attempts(), attempts_after_second + 1);
+
+    ASSERT_TRUE(ws.force_server_close(url, my_id));
+    loop.drain_ready();
+    EXPECT_EQ(actor->state(), ActiveRelayActor::State::Backoff);
+    EXPECT_EQ(ws.connect_attempts(), attempts_after_second + 1);
+
+    actor->stop();
+    loop.drain_ready();
+}
+
+TEST(RelayActorTest, ReentrantStopAndCheckConnectionInWatchersAreSafe) {
+    io::MockEventLoop loop;
+    MockWsRelayClient ws(loop);
+    const RelayUrl url = RelayUrl::parse("https://reentrant-state.example.com/").value();
+    ws.add_server(MockRelayEndpointConfig{.relay_url = url});
+
+    // 1. Stopping inside connecting() notification aborts start_dial() before ws.connect().
+    {
+        HomeRelayWatch watch;
+        watch.set(url, RelayConnectionState::disconnected());
+        ActiveRelayActorOptions opts{};
+        opts.url = url;
+        opts.secret_key = make_key(85);
+        opts.is_home_relay = true;
+        opts.my_relay = watch;
+        auto actor = ActiveRelayActor::create(loop, ws, std::move(opts));
+
+        watch.subscribe([&](const std::optional<RelayStatus>& st) {
+            if (st.has_value() && st->state.is_connecting()) {
+                actor->stop();
+            }
+        });
+        actor->start();
+        loop.drain_ready();
+        EXPECT_TRUE(actor->is_stopped());
+        EXPECT_EQ(ws.connect_attempts(), 0U);
+    }
+
+    // 2. Calling check_connection(true) inside disconnected() watcher does not re-enter or
+    //    double-count relay_conns_closed.
+    {
+        HomeRelayWatch watch;
+        watch.set(url, RelayConnectionState::disconnected());
+        auto metrics = std::make_shared<RelayTransportMetrics>();
+        ActiveRelayActorOptions opts{};
+        opts.url = url;
+        opts.secret_key = make_key(86);
+        opts.is_home_relay = true;
+        opts.my_relay = watch;
+        opts.metrics = metrics;
+        auto actor = ActiveRelayActor::create(loop, ws, std::move(opts));
+
+        bool saw_disconnected = false;
+        bool was_connected_in_cb = true;
+        watch.subscribe([&](const std::optional<RelayStatus>& st) {
+            if (st.has_value() && st->state.is_disconnected() && !saw_disconnected) {
+                saw_disconnected = true;
+                was_connected_in_cb = actor->is_connected();
+                actor->check_connection(/*force_reconnect=*/true);
+            }
+        });
+
+        actor->start();
+        loop.drain_ready();
+        ASSERT_TRUE(actor->is_connected());
+
+        ASSERT_TRUE(ws.force_server_close(url, make_key(86).public_key()));
+        loop.drain_ready();
+        EXPECT_TRUE(saw_disconnected);
+        EXPECT_FALSE(was_connected_in_cb);
+        EXPECT_EQ(metrics->relay_conns_closed, 1U);
+
+        actor->stop();
+        loop.drain_ready();
+    }
 }
 
 }  // namespace

@@ -1,5 +1,6 @@
 #include "iroh/relay/relay_map.hpp"
 
+#include <limits>
 #include <utility>
 
 namespace iroh::relay {
@@ -139,15 +140,38 @@ std::ostream& operator<<(std::ostream& os, const RelayConfig& cfg) {
     return os << cfg.url;
 }
 
+namespace {
+
+std::optional<uint16_t> extract_valid_port(const nlohmann::json& port_j) {
+    if (port_j.is_number_unsigned()) {
+        const uint64_t raw = port_j.get<uint64_t>();
+        if (raw > 0 && raw <= std::numeric_limits<uint16_t>::max()) {
+            return static_cast<uint16_t>(raw);
+        }
+        return std::nullopt;
+    }
+    if (port_j.is_number_integer()) {
+        const int64_t raw = port_j.get<int64_t>();
+        if (raw > 0 && raw <= static_cast<int64_t>(std::numeric_limits<uint16_t>::max())) {
+            return static_cast<uint16_t>(raw);
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
 void to_json(nlohmann::json& j, const RelayQuicConfig& cfg) {
     j = nlohmann::json{{"port", cfg.port}};
 }
 
 void from_json(const nlohmann::json& j, RelayQuicConfig& cfg) {
-    if (j.contains("port") && j["port"].is_number_unsigned()) {
-        cfg.port = j["port"].get<uint16_t>();
-    } else {
-        cfg.port = kDefaultRelayQuicPort;
+    cfg.port = kDefaultRelayQuicPort;
+    if (j.is_object() && j.contains("port")) {
+        if (auto p = extract_valid_port(j.at("port")); p.has_value()) {
+            cfg.port = *p;
+        }
     }
 }
 
@@ -174,10 +198,22 @@ Result<RelayConfig, base::RelayUrlParseError> relay_config_from_json(const nlohm
     }
     RelayConfig cfg(std::move(url).value());
     if (j.contains("quic")) {
-        if (j.at("quic").is_null()) {
+        const auto& quic_j = j.at("quic");
+        if (quic_j.is_null()) {
             cfg.quic = std::nullopt;
-        } else if (j.at("quic").is_object()) {
-            cfg.quic = j.at("quic").get<RelayQuicConfig>();
+        } else if (quic_j.is_object()) {
+            RelayQuicConfig qcfg;
+            if (quic_j.contains("port")) {
+                auto parsed_port = extract_valid_port(quic_j.at("port"));
+                if (!parsed_port.has_value()) {
+                    return Err(base::RelayUrlParseError{
+                        "RelayQuicConfig port must be an integer in 1..65535"});
+                }
+                qcfg.port = *parsed_port;
+            }
+            cfg.quic = qcfg;
+        } else {
+            return Err(base::RelayUrlParseError{"Invalid RelayQuicConfig JSON type"});
         }
     }
     if (j.contains("auth_token") && j.at("auth_token").is_string()) {

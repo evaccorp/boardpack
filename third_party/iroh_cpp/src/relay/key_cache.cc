@@ -1,20 +1,37 @@
 #include "iroh/relay/key_cache.hpp"
 
+#include <blake3.h>
+#include <openssl/crypto.h>
+#include <openssl/rand.h>
+
+#include <cstdlib>
 #include <cstring>
 
 namespace iroh::relay {
 
-size_t KeyCache::RawKeyHash::operator()(const RawKey& k) const noexcept {
-    // FNV-1a 64-bit over the 32-byte key (already uniform Ed25519 bytes).
-    uint64_t h = 14695981039346656037ULL;
-    for (uint8_t b : k) {
-        h ^= static_cast<uint64_t>(b);
-        h *= 1099511628211ULL;
+KeyCache::RawKeyHash KeyCache::make_seeded_hasher(size_t capacity) {
+    RawKeyHash hasher{};
+    if (capacity > 0) {
+        if (RAND_bytes(hasher.seed.data(), static_cast<int>(hasher.seed.size())) != 1) {
+            OPENSSL_cleanse(hasher.seed.data(), hasher.seed.size());
+            std::abort();
+        }
     }
-    return static_cast<size_t>(h);
+    return hasher;
 }
 
-KeyCache::KeyCache(size_t capacity) : capacity_(capacity) {
+size_t KeyCache::RawKeyHash::operator()(const RawKey& k) const noexcept {
+    // Per-instance CSPRNG-keyed BLAKE3 PRF prevents offline hash-flooding collision DoS.
+    blake3_hasher hasher;
+    blake3_hasher_init_keyed(&hasher, seed.data());
+    blake3_hasher_update(&hasher, k.data(), k.size());
+    uint64_t out = 0;
+    blake3_hasher_finalize(&hasher, reinterpret_cast<uint8_t*>(&out), sizeof(out));
+    return static_cast<size_t>(out);
+}
+
+KeyCache::KeyCache(size_t capacity)
+    : capacity_(capacity), map_(0, make_seeded_hasher(capacity)) {
     if (capacity_ > 0 && capacity_ <= 4096) {
         map_.reserve(capacity_);
     }

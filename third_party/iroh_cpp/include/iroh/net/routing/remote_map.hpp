@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -27,6 +28,9 @@ inline constexpr int64_t kInitialSendExpiryMs = 3'000;
 
 /// Maximum number of pending initial sends buffered per remote endpoint (16).
 inline constexpr size_t kMaxPendingInitialSends = 16;
+
+/// Default hard LRU cap on tracked peer actors in `RemoteMap`.
+inline constexpr size_t kMaxRemoteActors = 1024;
 
 /// Snapshot of addressing state for a remote endpoint.
 struct RemoteInfo {
@@ -54,7 +58,8 @@ class RemoteMap {
 public:
     RemoteMap(io::EventLoop* event_loop,
               AddressLookupServices* address_lookup,
-              BiasedRttPathSelector path_selector = BiasedRttPathSelector{});
+              BiasedRttPathSelector path_selector = BiasedRttPathSelector{},
+              size_t max_peers = kMaxRemoteActors);
     ~RemoteMap();
 
     RemoteMap(const RemoteMap&) = delete;
@@ -95,47 +100,16 @@ public:
     /// Cancels all in-flight lookups, pending initial sends, and timers.
     void shutdown();
 
-    [[nodiscard]] const BiasedRttPathSelector& path_selector() const noexcept {
-        return path_selector_;
-    }
+    [[nodiscard]] const BiasedRttPathSelector& path_selector() const noexcept;
 
     [[nodiscard]] size_t active_peer_count() const;
 
+    /// Returns total entries currently stored in the internal peer table (including expired, if any).
+    [[nodiscard]] size_t stored_peer_count() const;
+
 private:
-    struct PendingInitialSend {
-        std::vector<uint8_t> payload;
-        std::shared_ptr<InitialPacketSink> sink;
-        int64_t expires_at_us = 0;
-        io::TimerId expiry_timer = io::kInvalidTimerId;
-    };
-
-    struct PeerActor {
-        uint64_t generation = 0;
-        base::EndpointId id;
-        RemotePathState paths;
-        bool lookup_in_flight = false;
-        ResolveHandle lookup_handle;
-        bool expired = false;
-        int64_t last_activity_us = 0;
-        io::TimerId idle_timer = io::kInvalidTimerId;
-        std::deque<PendingInitialSend> pending_sends;
-        bool writable_watch_registered = false;
-    };
-
-    std::shared_ptr<PeerActor> get_or_start_actor(const base::EndpointId& id);
-    void touch_activity(const std::shared_ptr<PeerActor>& actor);
-    void arm_idle_timer(const std::shared_ptr<PeerActor>& actor);
-    void start_lookup_if_needed(const std::shared_ptr<PeerActor>& actor);
-    void flush_pending_sends(const std::shared_ptr<PeerActor>& actor);
-    void cancel_actor_resources(const std::shared_ptr<PeerActor>& actor);
-
-    io::EventLoop* event_loop_ = nullptr;
-    AddressLookupServices* address_lookup_ = nullptr;
-    BiasedRttPathSelector path_selector_;
-    uint64_t next_generation_ = 1;
-    bool shutdown_ = false;
-    std::map<base::EndpointId, std::shared_ptr<PeerActor>> actors_;
-    std::vector<std::shared_ptr<PeerActor>> retired_actors_;
+    struct State;
+    std::shared_ptr<State> state_;
 };
 
 }  // namespace iroh::net

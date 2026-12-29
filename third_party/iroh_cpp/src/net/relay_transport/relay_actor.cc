@@ -1,9 +1,102 @@
 #include "iroh/net/relay_transport/relay_actor.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <utility>
 
+#include "iroh/base/endpoint_addr.hpp"
+#include "iroh/relay/http.hpp"
+
 namespace iroh::net::relay_transport {
+namespace {
+
+bool is_disallowed_ipv4(const base::Ipv4Addr& ip) noexcept {
+    const auto& o = ip.octets;
+    const uint8_t a = o[0];
+    const uint8_t b = o[1];
+    // 0.0.0.0/8 (unspecified/"this network"), 10.0.0.0/8 (RFC1918), 127.0.0.0/8 (loopback)
+    if (a == 0 || a == 10 || a == 127) return true;
+    // 100.64.0.0/10 (RFC6598 CGNAT)
+    if (a == 100 && (b & 0xC0U) == 64U) return true;
+    // 169.254.0.0/16 (link-local / cloud IMDS)
+    if (a == 169 && b == 254) return true;
+    // 172.16.0.0/12 (RFC1918)
+    if (a == 172 && (b & 0xF0U) == 16U) return true;
+    // 192.168.0.0/16 (RFC1918)
+    if (a == 192 && b == 168) return true;
+    // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+    if (a >= 224) return true;
+    return false;
+}
+
+bool is_disallowed_ipv6(const base::Ipv6Addr& ip) noexcept {
+    const auto& b = ip.octets;
+    bool all_zero_prefix12 = true;
+    for (size_t i = 0; i < 12; ++i) {
+        if (b[i] != 0) {
+            all_zero_prefix12 = false;
+            break;
+        }
+    }
+    // :: (unspecified), ::1 (loopback), and deprecated IPv4-compatible ::/96
+    if (all_zero_prefix12) return true;
+    // fc00::/7 (Unique Local Address / private)
+    if ((b[0] & 0xFEU) == 0xFCU) return true;
+    // fe80::/10 (link-local) and fec0::/10 (deprecated site-local)
+    if (b[0] == 0xFEU && ((b[1] & 0xC0U) == 0x80U || (b[1] & 0xC0U) == 0xC0U)) return true;
+    // ff00::/8 (multicast)
+    if (b[0] == 0xFFU) return true;
+
+    // IPv4-mapped IPv6 ::ffff:0:0/96
+    bool is_v4_mapped = true;
+    for (size_t i = 0; i < 10; ++i) {
+        if (b[i] != 0) {
+            is_v4_mapped = false;
+            break;
+        }
+    }
+    if (is_v4_mapped && b[10] == 0xFFU && b[11] == 0xFFU) {
+        return is_disallowed_ipv4(base::Ipv4Addr{{b[12], b[13], b[14], b[15]}});
+    }
+
+    // 6to4 (2002::/16) embeds IPv4 in bytes 2..5
+    if (b[0] == 0x20U && b[1] == 0x02U) {
+        return is_disallowed_ipv4(base::Ipv4Addr{{b[2], b[3], b[4], b[5]}});
+    }
+
+    // NAT64 well-known prefix (64:ff9b::/96) embeds IPv4 in bytes 12..15
+    if (b[0] == 0x00U && b[1] == 0x64U && b[2] == 0xFFU && b[3] == 0x9BU) {
+        bool zero_mid = true;
+        for (size_t i = 4; i < 12; ++i) {
+            if (b[i] != 0) {
+                zero_mid = false;
+                break;
+            }
+        }
+        if (zero_mid) {
+            return is_disallowed_ipv4(base::Ipv4Addr{{b[12], b[13], b[14], b[15]}});
+        }
+    }
+    return false;
+}
+
+bool is_localhost_domain(std::string_view host) noexcept {
+    while (!host.empty() && host.back() == '.') {
+        host.remove_suffix(1);
+    }
+    if (host.empty()) return true;
+    std::string lower;
+    lower.reserve(host.size());
+    for (char c : host) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    if (lower == "localhost") return true;
+    constexpr std::string_view kSuffix = ".localhost";
+    return lower.size() > kSuffix.size() &&
+           lower.compare(lower.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0;
+}
+
+}  // namespace
 
 std::shared_ptr<RelayActor> RelayActor::create(
     io::EventLoop& loop,
@@ -128,11 +221,19 @@ void RelayActor::check_connections_after_network_change(bool force_reconnect) {
 void RelayActor::reap_active_relays() {
     for (auto it = active_relays_.begin(); it != active_relays_.end();) {
         if (!it->second || it->second->is_stopped()) {
+            erase_relay_lru(it->first);
             it = active_relays_.erase(it);
         } else {
             ++it;
         }
     }
+
+    draining_relays_.erase(
+        std::remove_if(draining_relays_.begin(), draining_relays_.end(),
+                       [](const std::shared_ptr<ActiveRelayActor>& a) {
+                           return !a || a->is_stopped();
+                       }),
+        draining_relays_.end());
 
     if (!closing_) {
         if (auto status = config_.my_relay.get()) {
@@ -150,6 +251,8 @@ void RelayActor::close_all_active_relays(std::function<void()> on_done) {
         closing_ = true;
         auto existing = std::move(active_relays_);
         active_relays_.clear();
+        relay_lru_.clear();
+        relay_lru_index_.clear();
         for (auto& [_, actor] : existing) {
             if (actor) {
                 draining_relays_.push_back(actor);
@@ -209,19 +312,108 @@ std::vector<base::RelayUrl> RelayActor::active_relay_urls() const {
 
 void RelayActor::register_active_relay_for_test(base::RelayUrl url,
                                                 std::shared_ptr<ActiveRelayActor> actor) {
+    touch_relay_lru(url);
     active_relays_.insert_or_assign(std::move(url), std::move(actor));
+}
+
+void RelayActor::touch_relay_lru(const base::RelayUrl& url) {
+    auto it = relay_lru_index_.find(url);
+    if (it != relay_lru_index_.end()) {
+        relay_lru_.splice(relay_lru_.begin(), relay_lru_, it->second);
+        return;
+    }
+    relay_lru_.push_front(url);
+    relay_lru_index_.emplace(url, relay_lru_.begin());
+}
+
+void RelayActor::erase_relay_lru(const base::RelayUrl& url) {
+    auto it = relay_lru_index_.find(url);
+    if (it != relay_lru_index_.end()) {
+        relay_lru_.erase(it->second);
+        relay_lru_index_.erase(it);
+    }
+}
+
+bool RelayActor::evict_lru_non_home_relay_if_full() {
+    const size_t cap = std::max<size_t>(1, config_.max_active_relays);
+    for (auto it = active_relays_.begin(); it != active_relays_.end();) {
+        if (!it->second || it->second->is_stopped()) {
+            erase_relay_lru(it->first);
+            it = active_relays_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (active_relays_.size() < cap) {
+        return true;
+    }
+
+    const auto home_status = config_.my_relay.get();
+    for (auto rit = relay_lru_.rbegin(); rit != relay_lru_.rend(); ++rit) {
+        const base::RelayUrl candidate = *rit;
+        if (home_status.has_value() && home_status->url == candidate) {
+            continue;
+        }
+        auto map_it = active_relays_.find(candidate);
+        if (map_it == active_relays_.end()) {
+            continue;
+        }
+        auto victim = std::move(map_it->second);
+        active_relays_.erase(map_it);
+        erase_relay_lru(candidate);
+        if (victim && !victim->is_stopped()) {
+            draining_relays_.push_back(victim);
+            victim->stop();
+        }
+        return active_relays_.size() < cap;
+    }
+    return active_relays_.size() < cap;
+}
+
+bool RelayActor::is_allowed_peer_relay_url(const base::RelayUrl& url, bool is_home) const {
+    if (!relay::is_safe_relay_url(url)) {
+        return false;
+    }
+    if (config_.allow_insecure_peer_relays || is_home || config_.relay_map.contains(url)) {
+        return true;
+    }
+    const std::string_view scheme = url.scheme();
+    if (scheme != "https" && scheme != "wss") {
+        return false;
+    }
+    switch (url.host_kind()) {
+        case base::HostKind::Domain:
+            return !is_localhost_domain(url.host());
+        case base::HostKind::Ipv4: {
+            auto ip = base::Ipv4Addr::parse(url.host());
+            return ip.is_ok() && !is_disallowed_ipv4(ip.value());
+        }
+        case base::HostKind::Ipv6: {
+            auto ip = base::Ipv6Addr::parse(url.host());
+            return ip.is_ok() && !is_disallowed_ipv6(ip.value());
+        }
+    }
+    return false;
 }
 
 std::shared_ptr<ActiveRelayActor> RelayActor::active_relay_handle_for_endpoint(
     const base::RelayUrl& url, const base::EndpointId& remote_endpoint) {
     auto it = active_relays_.find(url);
     if (it != active_relays_.end() && it->second && !it->second->is_stopped()) {
+        touch_relay_lru(url);
         return it->second;
     }
 
-    // Check if another active relay already knows a route to `remote_endpoint` (non-blocking).
+    // Only reuse an existing cross-relay route if that relay is trusted (home relay or
+    // explicitly configured in `relay_map`), preventing untrusted third-party relays from
+    // hijacking outbound traffic via spoofed `remote_endpoint_id` frames.
     for (const auto& [existing_url, actor] : active_relays_) {
-        if (actor && actor->has_endpoint_route(remote_endpoint)) {
+        if (!actor || actor->is_stopped()) {
+            continue;
+        }
+        const bool is_trusted = actor->is_home_relay() || config_.relay_map.contains(existing_url);
+        if (is_trusted && actor->has_endpoint_route(remote_endpoint)) {
+            touch_relay_lru(existing_url);
             return actor;
         }
     }
@@ -235,6 +427,7 @@ std::shared_ptr<ActiveRelayActor> RelayActor::active_relay_handle(const base::Re
     }
     auto it = active_relays_.find(url);
     if (it != active_relays_.end() && it->second && !it->second->is_stopped()) {
+        touch_relay_lru(url);
         return it->second;
     }
     auto handle = start_active_relay(url);
@@ -242,13 +435,29 @@ std::shared_ptr<ActiveRelayActor> RelayActor::active_relay_handle(const base::Re
 }
 
 std::shared_ptr<ActiveRelayActor> RelayActor::start_active_relay(const base::RelayUrl& url) {
+    const auto home_status = config_.my_relay.get();
+    const bool is_home = home_status.has_value() && home_status->url == url;
+
+    if (!is_allowed_peer_relay_url(url, is_home)) {
+        return nullptr;
+    }
+    const bool has_space = evict_lru_non_home_relay_if_full();
+    if (closing_) {
+        return nullptr;
+    }
+    if (auto it = active_relays_.find(url);
+        it != active_relays_.end() && it->second && !it->second->is_stopped()) {
+        touch_relay_lru(url);
+        return it->second;
+    }
+    if (!has_space) {
+        return nullptr;
+    }
+
     std::optional<std::string> auth_token;
     if (auto cfg = config_.relay_map.get(url)) {
         auth_token = cfg->auth_token;
     }
-
-    const auto home_status = config_.my_relay.get();
-    const bool is_home = home_status.has_value() && home_status->url == url;
 
     std::weak_ptr<RelayActor> weak = weak_from_this();
     ActiveRelayCallbacks callbacks{};
@@ -287,6 +496,7 @@ std::shared_ptr<ActiveRelayActor> RelayActor::start_active_relay(const base::Rel
     };
 
     auto actor = ActiveRelayActor::create(loop_, ws_client_, std::move(opts));
+    touch_relay_lru(url);
     active_relays_.insert_or_assign(url, actor);
     actor->start();
     return actor;
@@ -299,11 +509,18 @@ void RelayActor::on_child_exit(const base::RelayUrl& url) {
     }
     auto it = active_relays_.find(url);
     if (it != active_relays_.end() && it->second && it->second->is_stopped()) {
+        erase_relay_lru(url);
         active_relays_.erase(it);
     }
-    // Ensure home relay stays alive if it exited unexpectedly.
+    draining_relays_.erase(
+        std::remove_if(draining_relays_.begin(), draining_relays_.end(),
+                       [](const std::shared_ptr<ActiveRelayActor>& a) {
+                           return !a || a->is_stopped();
+                       }),
+        draining_relays_.end());
+    // Ensure home relay stays alive if the home relay itself exited unexpectedly.
     if (auto status = config_.my_relay.get()) {
-        if (!has_active_relay(status->url)) {
+        if (status->url == url && !has_active_relay(status->url)) {
             (void)active_relay_handle(status->url);
         }
     }

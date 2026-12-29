@@ -21,6 +21,15 @@ inline constexpr size_t kMaxNonRelayPaths = 30;
 /// Maximum number of inactive non-relay paths kept per remote endpoint (`MAX_INACTIVE_NON_RELAY_PATHS`).
 inline constexpr size_t kMaxInactiveNonRelayPaths = 10;
 
+/// Hard upper bound on total paths (all statuses + relay paths) retained per remote endpoint.
+inline constexpr size_t kMaxTotalPathsPerPeer = 64;
+
+/// Hard upper bound on relay paths retained per remote endpoint.
+inline constexpr size_t kMaxRelayPathsPerPeer = 16;
+
+/// Hard upper bound on distinct `PathSource` entries retained per path.
+inline constexpr size_t kMaxSourcesPerPath = 16;
+
 /// Origin through which an address for a remote endpoint was learned.
 struct PathSource {
     enum class Kind {

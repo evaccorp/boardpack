@@ -101,6 +101,19 @@ Result<ProtocolVersion, ConnectError> RelayClientSession::on_websocket_open(
     }
 
     const ProtocolVersion version = *parsed;
+    if (!is_safe_relay_url(config_.relay_url)) {
+        ConnectError err{
+            ConnectErrorKind::InvalidRelayUrl,
+            "Relay URL contains forbidden userinfo, backslash, or control/whitespace characters",
+            std::nullopt,
+            std::nullopt,
+            0,
+            std::nullopt,
+        };
+        transition_closed_with_error(err);
+        return Err(std::move(err));
+    }
+
     std::optional<std::string> canonical_url;
     if (binds_relay_url(version)) {
         canonical_url = config_.relay_url.signature_canonical();

@@ -150,6 +150,10 @@ struct HttpError {
     bool operator==(const HttpError& other) const = default;
 };
 
+/// Returns true iff `url` is non-empty, has no userinfo (`@` in authority), no backslash,
+/// and no ASCII control/whitespace or non-ASCII bytes (`<= 0x20` or `>= 0x7F`).
+[[nodiscard]] bool is_safe_relay_url(const base::RelayUrl& url) noexcept;
+
 /// Builds the WebSocket upgrade URL for a relay (`ws://` or `wss://`, joined with `RELAY_PATH`).
 /// If `use_query_token` is true and `auth_token` is set, appends `?token=<percent_encoded>`.
 [[nodiscard]] Result<std::string, HttpError> relay_ws_url(
@@ -158,6 +162,7 @@ struct HttpError {
     bool use_query_token = false);
 
 /// Builds the HTTP latency probe URL for a relay (joined with `RELAY_PROBE_PATH`).
+/// Enforces `http://` or `https://` scheme and URL hygiene (no userinfo/controls/backslashes).
 [[nodiscard]] Result<std::string, HttpError> relay_ping_url(const base::RelayUrl& url);
 
 /// Validates `token` as an HTTP header field value and formats `"Bearer <token>"`.

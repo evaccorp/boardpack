@@ -6,9 +6,10 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
+#include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,6 +50,12 @@ inline constexpr int64_t kBackoffMaxDelayMs = 16'000;
 
 /// Bounded per-actor outgoing datagram queue capacity (matches `iroh` `mpsc::channel(64)`).
 inline constexpr size_t kActiveRelaySendQueueCapacity = 64;
+
+/// Maximum number of distinct remote EndpointIds tracked per active relay connection (LRU cap).
+inline constexpr size_t kMaxTrackedEndpointsPerRelay = 1024;
+
+/// Minimum connection duration before repeated fast reconnects reset backoff again (5s).
+inline constexpr int64_t kMinEstablishedDurationMs = 5'000;
 
 /// A datagram received from a relay server.
 struct RelayRecvDatagram {
@@ -199,6 +206,9 @@ public:
     [[nodiscard]] bool is_established() const noexcept { return established_; }
     [[nodiscard]] const base::RelayUrl& url() const noexcept { return opts_.url; }
     [[nodiscard]] size_t queued_send_count() const noexcept { return send_queue_.size(); }
+    [[nodiscard]] size_t tracked_endpoint_count() const noexcept {
+        return endpoints_present_.size();
+    }
     [[nodiscard]] std::optional<relay::ProtocolVersion> negotiated_version() const noexcept;
     [[nodiscard]] std::optional<relay::StatusCode> last_status() const noexcept {
         return last_status_;
@@ -219,7 +229,10 @@ private:
     void handle_ws_error(uint64_t attempt_id, std::string_view error);
 
     void on_handshake_complete(relay::ProtocolVersion version);
-    void handle_relay_frame(const relay::RelayToClientFrame& frame);
+    void handle_relay_frame(const relay::RelayToClientFrame& frame, bool pong_matched);
+    void record_endpoint_present(const base::EndpointId& id);
+    void erase_endpoint_present(const base::EndpointId& id);
+    void clear_endpoints_present();
     void flush_session_outgoing();
     void flush_send_queue_batch();
 
@@ -250,13 +263,16 @@ private:
     bool rate_limited_ = false;
     bool send_batch_scheduled_ = false;
     uint64_t current_attempt_id_ = 0;
+    int64_t connected_at_us_ = 0;
+    uint32_t fast_reconnect_streak_ = 0;
 
     ExponentialBackoff backoff_;
     std::unique_ptr<relay::RelayClientSession> session_;
     std::shared_ptr<io::WebSocketConnection> ws_conn_;
 
     std::deque<RelaySendItem> send_queue_;
-    std::set<base::EndpointId> endpoints_present_;
+    std::list<base::EndpointId> endpoints_lru_;
+    std::map<base::EndpointId, std::list<base::EndpointId>::iterator> endpoints_present_;
     std::optional<base::EndpointId> last_packet_src_;
     std::optional<relay::StatusCode> last_status_;
 

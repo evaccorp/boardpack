@@ -164,10 +164,58 @@ TEST(PathStateTest, PruneMixedMustAndCanPrune) {
     }
     ASSERT_EQ(paths.size(), 35u);
     prune_non_relay_paths(paths);
-    EXPECT_EQ(paths.size(), 20u);
+    // Keeps 15 unknown + kMaxInactiveNonRelayPaths (10) newest inactive (25..34);
+    // prunes 5 unusable (15..19) + 5 oldest inactive (20..24).
+    EXPECT_EQ(paths.size(), 25u);
     for (uint16_t i = 0; i < 15; ++i) EXPECT_TRUE(paths.count(ip_addr(i)) == 1u);
-    for (uint16_t i = 15; i < 20; ++i) EXPECT_TRUE(paths.count(ip_addr(i)) == 0u);
-    for (uint16_t i = 30; i < 35; ++i) EXPECT_TRUE(paths.count(ip_addr(i)) == 1u);
+    for (uint16_t i = 15; i < 25; ++i) EXPECT_TRUE(paths.count(ip_addr(i)) == 0u);
+    for (uint16_t i = 25; i < 35; ++i) EXPECT_TRUE(paths.count(ip_addr(i)) == 1u);
+}
+
+TEST(PathStateTest, PruneSmallInactiveSetNotWipedAndHardCapsBoundGrowth) {
+    // Regression for inverted split_idx: <= kMaxInactiveNonRelayPaths inactive entries must
+    // NOT be wiped when pruning triggers.
+    std::map<TransportAddr, PathState> paths;
+    const int64_t now = 100'000'000;
+    for (uint16_t i = 0; i < 20; ++i) paths[ip_addr(i)] = PathState{};
+    for (uint16_t i = 20; i < 28; ++i) paths[ip_addr(i)] = state_unusable();
+    for (uint16_t i = 0; i < 5; ++i) {
+        paths[ip_addr(28 + i)] = state_inactive(now - static_cast<int64_t>(5 - i) * 1'000'000);
+    }
+    prune_non_relay_paths(paths);
+    EXPECT_EQ(paths.size(), 25u);
+    for (uint16_t i = 28; i < 33; ++i) EXPECT_TRUE(paths.count(ip_addr(i)) == 1u);
+
+    // Hard caps bound Unknown, Open, Relay paths and PathState::sources per peer.
+    RemotePathState ps;
+    std::vector<TransportAddr> flood_ips;
+    for (uint16_t i = 0; i < 200; ++i) {
+        flood_ips.push_back(ip_addr(i));
+    }
+    ps.insert_multiple(flood_ips, PathSource::address_lookup("flood"), 1000);
+    EXPECT_LE(ps.size(), kMaxTotalPathsPerPeer);
+
+    std::vector<TransportAddr> flood_relays;
+    for (uint16_t i = 0; i < 40; ++i) {
+        auto url = RelayUrl::parse("https://r" + std::to_string(i) + ".example/").value();
+        flood_relays.push_back(TransportAddr::relay(url));
+    }
+    ps.insert_multiple(flood_relays, PathSource::address_lookup("relays"), 2000);
+    EXPECT_LE(ps.size(), kMaxTotalPathsPerPeer);
+    size_t relay_cnt = 0;
+    for (const auto& a : ps.addrs()) {
+        if (a.is_relay()) ++relay_cnt;
+    }
+    EXPECT_LE(relay_cnt, kMaxRelayPathsPerPeer);
+
+    const TransportAddr target = ip_addr(9999);
+    for (int i = 0; i < 40; ++i) {
+        ps.insert_open_path(target, PathSource::address_lookup("src-" + std::to_string(i)),
+                            3000 + i);
+    }
+    const PathState* st = ps.get(target);
+    ASSERT_NE(st, nullptr);
+    EXPECT_LE(st->sources.size(), kMaxSourcesPerPath);
 }
 
 TEST(PathStateTest, PruneRelayPathsNotCounted) {
@@ -551,6 +599,177 @@ TEST(TestTransportTest, InMemoryDeliverySegmentationAndDiscovery) {
     // Removing peer makes future sends fail.
     net.remove_transport(id2);
     EXPECT_TRUE(t1.value()->send(to_test_custom_addr(id2), std::vector<uint8_t>{1}).is_err());
+}
+
+// =============================================================================
+// 5. Security Regression Tests (NET-1, NET-3, NET-6)
+// =============================================================================
+
+TEST(RemoteMapTest, ReentrantDestroyInSyncLookupOnItemDoesNotUaf) {
+    io::MockEventLoop loop;
+    TestNetwork net;
+    const EndpointId peer = SecretKey::generate().public_key();
+    ASSERT_TRUE(net.create_transport(peer).is_ok());
+
+    AddressLookupServices lookup;
+    lookup.add(net.address_lookup());
+
+    auto rm = std::make_unique<RemoteMap>(&loop, &lookup);
+    bool callback_ran = false;
+    rm->resolve_remote(EndpointAddr(peer), [&](Result<void, AddressLookupFailed> res) {
+        callback_ran = true;
+        EXPECT_TRUE(res.is_ok());
+        // Destroy RemoteMap synchronously inside on_item before TestAddressLookup calls on_complete!
+        rm.reset();
+    });
+    EXPECT_TRUE(callback_ran);
+    EXPECT_EQ(rm, nullptr);
+    loop.drain_ready();
+}
+
+TEST(RemoteMapTest, ReentrantDestroyInFlushPendingSendsAndRejectedWritableWatch) {
+    class ReentrantSink final : public InitialPacketSink {
+    public:
+        bool accept_send = false;
+        bool accept_watch = true;
+        std::function<void()> on_try_send;
+        std::vector<std::function<void()>> watchers;
+
+        bool try_send(const TransportAddr&, std::span<const uint8_t>) override {
+            if (on_try_send) {
+                auto fn = std::move(on_try_send);
+                fn();
+            }
+            return accept_send;
+        }
+
+        bool notify_on_writable(std::function<void()> cb) override {
+            if (!accept_watch) return false;
+            watchers.push_back(std::move(cb));
+            return true;
+        }
+
+        void fire_writable() {
+            auto w = std::move(watchers);
+            watchers.clear();
+            for (auto& fn : w) fn();
+        }
+    };
+
+    io::MockEventLoop loop;
+    AddressLookupServices lookup;
+    const EndpointId peer = SecretKey::generate().public_key();
+
+    // 1. Destroying RemoteMap inside flush_pending_sends -> try_send must not UAF or UB.
+    {
+        auto rm = std::make_unique<RemoteMap>(&loop, &lookup);
+        EndpointAddr addr(peer);
+        addr.with_relay_url(RelayUrl::parse("https://relay.example.invalid/").value());
+        rm->resolve_remote(addr, [](auto) {});
+
+        auto sink = std::make_shared<ReentrantSink>();
+        sink->accept_send = false;
+        rm->send_initial(peer, {'a'}, sink);
+        rm->send_initial(peer, {'b'}, sink);
+
+        sink->accept_send = true;
+        sink->on_try_send = [&]() { rm.reset(); };
+        sink->fire_writable();
+        EXPECT_EQ(rm, nullptr);
+        loop.advance_ms(5'000);
+    }
+
+    // 2. notify_on_writable() returning false must NOT permanently wedge writable_watch_registered.
+    {
+        RemoteMap rm(&loop, &lookup);
+        EndpointAddr addr(peer);
+        addr.with_relay_url(RelayUrl::parse("https://relay.example.invalid/").value());
+        rm.resolve_remote(addr, [](auto) {});
+
+        auto closed_sink = std::make_shared<ReentrantSink>();
+        closed_sink->accept_send = false;
+        closed_sink->accept_watch = false;
+        rm.send_initial(peer, {'1'}, closed_sink);
+
+        auto good_sink = std::make_shared<ReentrantSink>();
+        good_sink->accept_send = false;
+        good_sink->accept_watch = true;
+        // Let closed_sink item expire, then enqueue with good_sink; watch must register cleanly.
+        loop.advance_ms(4'000);
+        rm.send_initial(peer, {'2'}, good_sink);
+        EXPECT_EQ(good_sink->watchers.size(), 1u);
+    }
+}
+
+TEST(RemoteMapTest, IdleAutoEvictionAndHardLruPeerCap) {
+    io::MockEventLoop loop;
+    AddressLookupServices lookup;
+    RemoteMap rm(&loop, &lookup, BiasedRttPathSelector{}, /*max_peers=*/4);
+
+    // 1. Idle peers are auto-evicted at 60s WITHOUT calling cleanup().
+    const EndpointId transient = SecretKey::generate().public_key();
+    rm.insert_open_path(transient, ip_addr(100), PathSource::connection());
+    EXPECT_EQ(rm.stored_peer_count(), 1u);
+    loop.advance_ms(kRemoteActorMaxIdleTimeoutMs + 1'000);
+    EXPECT_EQ(rm.stored_peer_count(), 0u);
+    EXPECT_EQ(rm.active_peer_count(), 0u);
+
+    // 2. Inserting > max_peers enforces strict LRU bound.
+    std::vector<EndpointId> peers;
+    for (int i = 0; i < 12; ++i) {
+        peers.push_back(SecretKey::generate().public_key());
+        rm.insert_open_path(peers.back(), ip_addr(static_cast<uint16_t>(200 + i)),
+                            PathSource::connection());
+        EXPECT_LE(rm.stored_peer_count(), 4u);
+    }
+    EXPECT_EQ(rm.stored_peer_count(), 4u);
+    EXPECT_FALSE(rm.remote_info_sync(peers[0]).has_value());
+    EXPECT_TRUE(rm.remote_info_sync(peers.back()).has_value());
+
+    // 3. Regression: reentrant insertion of the same peer `id` from an eviction callback
+    //    inside evict_lru_if_full() must reuse the reentrantly inserted actor instead of
+    //    overwriting it or duplicating `lru_order`.
+    {
+        AddressLookupServices hanging_svcs;
+        hanging_svcs.add(std::make_shared<HangingLookup>());
+        RemoteMap bounded(&loop, &hanging_svcs, BiasedRttPathSelector{}, /*max_peers=*/1);
+
+        const EndpointId peer_a = SecretKey::generate().public_key();
+        const EndpointId peer_b = SecretKey::generate().public_key();
+        bool evicted_a = false;
+        bounded.resolve_remote(EndpointAddr(peer_a), [&](Result<void, AddressLookupFailed> r) {
+            evicted_a = r.is_err();
+            // Reentrantly insert peer_b while outer insert_open_path(peer_b) is evicting peer_a!
+            bounded.insert_open_path(peer_b, ip_addr(555), PathSource::connection());
+        });
+
+        bounded.insert_open_path(peer_b, ip_addr(556), PathSource::connection());
+        EXPECT_TRUE(evicted_a);
+        EXPECT_EQ(bounded.stored_peer_count(), 1u);
+        auto info = bounded.remote_info_sync(peer_b);
+        ASSERT_TRUE(info.has_value());
+        EXPECT_EQ(info->addrs.size(), 2u);
+    }
+}
+
+TEST(TestTransportTest, SegmentedSendSurvivesReentrantRemoveTransport) {
+    TestNetwork net;
+    auto id1 = SecretKey::generate().public_key();
+    auto id2 = SecretKey::generate().public_key();
+    auto t1 = net.create_transport(id1).value();
+    auto t2 = net.create_transport(id2).value();
+
+    int received = 0;
+    t2->set_on_packet([&](TestPacket) {
+        ++received;
+        // Remove recipient transport on the first segment during a multi-segment send!
+        net.remove_transport(id2);
+    });
+
+    const std::vector<uint8_t> data(12, 'z');
+    auto res = t1->send(t2->local_addr(), data, uint16_t{4});
+    EXPECT_EQ(received, 1);
+    EXPECT_TRUE(res.is_err());
 }
 
 }  // namespace

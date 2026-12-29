@@ -114,20 +114,25 @@ uint64_t HomeRelayWatch::wait_online(std::function<void()> on_online) const {
 }
 
 void HomeRelayWatch::update_and_notify(std::optional<RelayStatus> next) {
-    if (state_->current == next) {
+    auto state = state_;
+    if (state->current == next) {
         return;
     }
-    state_->current = std::move(next);
-    const std::optional<RelayStatus> snapshot = state_->current;
+    state->current = std::move(next);
+    const std::optional<RelayStatus> snapshot = state->current;
 
-    // Copy callbacks before invoking so callbacks may safely subscribe/unsubscribe.
-    std::vector<WatcherCallback> cbs;
-    cbs.reserve(state_->subscribers.size());
-    for (const auto& sub : state_->subscribers) {
-        cbs.push_back(sub.cb);
+    // Snapshot (id, callback) pairs and re-verify subscription membership before each
+    // invocation so unsubscribing another watcher from an earlier callback suppresses it.
+    std::vector<std::pair<uint64_t, WatcherCallback>> cbs;
+    cbs.reserve(state->subscribers.size());
+    for (const auto& sub : state->subscribers) {
+        cbs.emplace_back(sub.id, sub.cb);
     }
-    for (auto& cb : cbs) {
-        if (cb) {
+    for (auto& [id, cb] : cbs) {
+        const bool still_subscribed = std::any_of(
+            state->subscribers.begin(), state->subscribers.end(),
+            [id](const Subscriber& s) { return s.id == id; });
+        if (still_subscribed && cb) {
             cb(snapshot);
         }
     }

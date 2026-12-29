@@ -509,5 +509,41 @@ TEST(HandshakeTest, WireFramingAndRelayUrlsValidation) {
     EXPECT_EQ(dedup_res.value().canonical_urls()[0], "https://relay.example.com/");
 }
 
+TEST(HandshakeTest, TryGenerateProducesRandomNonZeroChallenges) {
+    auto c1 = ServerChallenge::try_generate();
+    auto c2 = ServerChallenge::try_generate();
+    ASSERT_TRUE(c1.is_ok());
+    ASSERT_TRUE(c2.is_ok());
+    const std::array<uint8_t, kChallengeLength> zeros{};
+    EXPECT_NE(c1.value().challenge, zeros);
+    EXPECT_NE(c2.value().challenge, zeros);
+    EXPECT_NE(c1.value().challenge, c2.value().challenge);
+}
+
+TEST(HandshakeTest, RejectsOversizedHandshakeInputsBeforeDecoding) {
+    // Oversized ClientAuth postcard/frame rejected immediately.
+    std::vector<uint8_t> big_client_auth(kMaxPacketSize + 100, 0x41);
+    big_client_auth[0] = static_cast<uint8_t>(FrameType::ClientAuth);
+    EXPECT_TRUE(ClientAuth::decode_frame(big_client_auth).is_err());
+    EXPECT_TRUE(ClientAuth::decode_postcard(big_client_auth).is_err());
+
+    // Wrong-length (non-canonical / extra bytes) ClientAuth postcard rejected.
+    std::vector<uint8_t> trailing_auth(kClientAuthPostcardLength + 1, 0);
+    EXPECT_TRUE(ClientAuth::decode_postcard(trailing_auth).is_err());
+
+    // Oversized KeyMaterialClientAuth header & postcard rejected before base64 decoding.
+    const std::string huge_header(65536, 'A');
+    auto hdr_res = KeyMaterialClientAuth::from_header_value(huge_header);
+    ASSERT_TRUE(hdr_res.is_err());
+    EXPECT_EQ(hdr_res.error().kind, HandshakeErrorKind::ClientAuthHeaderInvalid);
+
+    std::vector<uint8_t> big_km(kKeyMaterialClientAuthPostcardLength + 16, 0);
+    EXPECT_TRUE(KeyMaterialClientAuth::decode_postcard(big_km).is_err());
+
+    // Oversized ServerDeniesAuth payload rejected.
+    std::vector<uint8_t> big_denial(kMaxPacketSize + 16, 'x');
+    EXPECT_TRUE(ServerDeniesAuth::decode_payload(big_denial).is_err());
+}
+
 }  // namespace
 }  // namespace iroh::relay
