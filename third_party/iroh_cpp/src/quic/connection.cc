@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 
@@ -23,6 +25,7 @@
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
@@ -159,8 +162,20 @@ std::string normalize_group_name(const char* raw) {
 }
 
 void rand_cb(uint8_t* dest, size_t destlen, const ngtcp2_rand_ctx* /*rand_ctx*/) {
-    if (destlen > 0) {
-        RAND_bytes(dest, static_cast<int>(destlen));
+    if (destlen == 0) {
+        return;
+    }
+    if (dest == nullptr) {
+        std::abort();
+    }
+    constexpr size_t kMaxChunk = static_cast<size_t>(std::numeric_limits<int>::max());
+    size_t offset = 0;
+    while (offset < destlen) {
+        const size_t chunk = std::min<size_t>(destlen - offset, kMaxChunk);
+        if (RAND_bytes(dest + offset, static_cast<int>(chunk)) != 1) {
+            std::abort();
+        }
+        offset += chunk;
     }
 }
 
@@ -177,9 +192,10 @@ bool PathInfo::is_relay() const noexcept {
 
 bool PathInfo::is_ip() const noexcept {
     if (transport_addr.has_value()) {
-        return transport_addr->is_ip();
+        return transport_addr->is_ip() && !is_iroh_mapped_ula(transport_addr->as_ip());
     }
-    return MultipathMappedAddr::from_socket_addr(remote_addr).is_ip();
+    return MultipathMappedAddr::from_socket_addr(remote_addr).is_ip() &&
+           !is_iroh_mapped_ula(remote_addr);
 }
 
 bool PathInfo::is_custom() const noexcept {
@@ -192,9 +208,13 @@ bool PathInfo::is_custom() const noexcept {
 // --- PathWatcher ---
 
 struct PathWatcher::SharedState {
+    static constexpr size_t kMaxBufferedPathEvents = 64;
+    static constexpr size_t kMaxTrackedOpenPaths = 16;
+
     uint64_t version = 1;
+    uint64_t base_event_seq = 0;
     std::vector<PathInfo> open_paths;
-    std::vector<PathEvent> events;
+    std::deque<PathEvent> events;
     bool closed = false;
     std::vector<std::function<void()>> listeners;
 
@@ -216,7 +236,7 @@ PathWatcher::PathWatcher(std::shared_ptr<SharedState> state) : shared_(std::move
         cached_snapshot_ = shared_->open_paths;
         closed_ = shared_->closed;
         has_pending_snapshot_ = !closed_;
-        event_cursor_ = shared_->events.size();
+        event_cursor_ = shared_->base_event_seq + shared_->events.size();
     } else {
         closed_ = true;
     }
@@ -294,10 +314,19 @@ WatchStatus PathWatcher::try_wait_closed(PathId id, std::vector<PathInfo>& out_s
 }
 
 std::optional<PathEvent> PathWatcher::pop_event() {
-    if (!shared_ || event_cursor_ >= shared_->events.size()) {
+    if (!shared_) {
         return std::nullopt;
     }
-    return shared_->events[event_cursor_++];
+    if (event_cursor_ < shared_->base_event_seq) {
+        event_cursor_ = shared_->base_event_seq;
+    }
+    const uint64_t end_seq = shared_->base_event_seq + shared_->events.size();
+    if (event_cursor_ >= end_seq) {
+        return std::nullopt;
+    }
+    const size_t idx = static_cast<size_t>(event_cursor_ - shared_->base_event_seq);
+    ++event_cursor_;
+    return shared_->events[idx];
 }
 
 void PathWatcher::set_on_change(std::function<void()> cb) {
@@ -363,6 +392,7 @@ struct StreamState {
     StreamId id = -1;
     bool is_bidi = true;
     bool is_local = true;
+    bool accepted_by_app = true;
     bool opened_in_0rtt = false;
     bool zero_rtt_rejected = false;
 
@@ -376,6 +406,7 @@ struct StreamState {
     bool tx_reset = false;
     uint64_t tx_error_code = 0;
     bool tx_stopped_by_peer = false;
+    bool tx_stop_delivered = false;
     uint64_t tx_stop_error_code = 0;
     bool tx_backpressure_blocked = false;
 
@@ -384,12 +415,14 @@ struct StreamState {
     bool rx_fin = false;
     bool rx_fin_delivered = false;
     bool rx_reset = false;
+    bool rx_reset_delivered = false;
     uint64_t rx_reset_error_code = 0;
     bool rx_stopped_locally = false;
     uint64_t rx_stop_error_code = 0;
     bool rx_saw_0rtt_data = false;
 
     bool ngtcp2_closed = false;
+    bool stream_credit_replenished = false;
 
     [[nodiscard]] size_t buffered_tx_bytes() const noexcept {
         return static_cast<size_t>(write_offset - acked_offset);
@@ -466,9 +499,27 @@ struct QuicConnection::Impl {
 
     // Streams
     std::map<StreamId, StreamState> streams;
+    std::set<StreamId> tx_ready_streams;
     std::deque<StreamId> incoming_bidi;
     std::deque<StreamId> incoming_uni;
+    std::deque<StreamId> stopped_tombstone_order;
     StreamId rr_last_stream_id = -1;
+
+    // Reentrancy & UAF dispatch pins
+    uint32_t dispatch_depth = 0;
+    bool in_ngtcp2_io = false;
+
+    struct ScopedDispatchGuard {
+        Impl& impl;
+        explicit ScopedDispatchGuard(Impl& i) noexcept : impl(i) { ++impl.dispatch_depth; }
+        ~ScopedDispatchGuard() { --impl.dispatch_depth; }
+    };
+
+    struct ScopedNgtcp2IoGuard {
+        Impl& impl;
+        explicit ScopedNgtcp2IoGuard(Impl& i) noexcept : impl(i) { impl.in_ngtcp2_io = true; }
+        ~ScopedNgtcp2IoGuard() { impl.in_ngtcp2_io = false; }
+    };
 
     // Datagrams (RFC 9221)
     std::deque<std::vector<uint8_t>> tx_datagrams;
@@ -509,6 +560,87 @@ struct QuicConnection::Impl {
         conn.reset();
         ossl_ctx.reset();
         ssl.reset();
+        OPENSSL_cleanse(stateless_reset_secret.data(), stateless_reset_secret.size());
+    }
+
+    void sync_tx_ready(const StreamState& st) {
+        if (st.has_unsent_tx()) {
+            tx_ready_streams.insert(st.id);
+        } else {
+            tx_ready_streams.erase(st.id);
+        }
+    }
+
+    void release_stream_rx_buf(StreamState& st) {
+        if (!st.rx_buf.empty()) {
+            if (conn) {
+                ngtcp2_conn_extend_max_offset(conn.get(), st.rx_buf.size());
+            }
+            st.rx_buf.clear();
+        }
+    }
+
+    void mark_remote_stream_accepted(StreamState& st) {
+        if (!st.is_local && !st.accepted_by_app) {
+            st.accepted_by_app = true;
+            auto& q = st.is_bidi ? incoming_bidi : incoming_uni;
+            q.erase(std::remove(q.begin(), q.end(), st.id), q.end());
+        }
+    }
+
+    void maybe_finalize_stream(StreamId sid) {
+        auto it = streams.find(sid);
+        if (it == streams.end()) {
+            return;
+        }
+        auto& st = it->second;
+        if (!st.ngtcp2_closed) {
+            return;
+        }
+        if (!st.is_local && !st.accepted_by_app) {
+            return;
+        }
+        const bool rx_done = (st.is_local && !st.is_bidi) ||
+                             (st.rx_buf.empty() &&
+                              (st.rx_fin_delivered || st.rx_reset_delivered ||
+                               st.rx_stopped_locally));
+        if (!rx_done) {
+            return;
+        }
+        const bool awaiting_stop_observation =
+            (st.is_bidi || st.is_local) && st.tx_stopped_by_peer &&
+            !st.tx_stop_delivered && !st.fin_requested && !st.tx_reset;
+
+        if (!st.is_local && !st.stream_credit_replenished && conn) {
+            st.stream_credit_replenished = true;
+            if (st.is_bidi) {
+                ngtcp2_conn_extend_max_streams_bidi(conn.get(), 1);
+            } else {
+                ngtcp2_conn_extend_max_streams_uni(conn.get(), 1);
+            }
+        }
+
+        if (awaiting_stop_observation) {
+            constexpr size_t kMaxStoppedTombstones = 64;
+            stopped_tombstone_order.push_back(sid);
+            while (stopped_tombstone_order.size() > kMaxStoppedTombstones) {
+                const StreamId old_sid = stopped_tombstone_order.front();
+                stopped_tombstone_order.pop_front();
+                if (old_sid == sid) {
+                    continue;
+                }
+                tx_ready_streams.erase(old_sid);
+                if (auto oit = streams.find(old_sid); oit != streams.end()) {
+                    release_stream_rx_buf(oit->second);
+                    streams.erase(oit);
+                }
+            }
+            return;
+        }
+
+        release_stream_rx_buf(st);
+        tx_ready_streams.erase(sid);
+        streams.erase(it);
     }
 
     static ngtcp2_conn* get_conn_cb(ngtcp2_crypto_conn_ref* ref) {
@@ -533,7 +665,13 @@ struct QuicConnection::Impl {
     }
 
     void emit_path_event(const PathEvent& ev) {
-        path_state->events.push_back(ev);
+        if (auto ps = path_state) {
+            ps->events.push_back(ev);
+            while (ps->events.size() > PathWatcher::SharedState::kMaxBufferedPathEvents) {
+                ps->events.pop_front();
+                ++ps->base_event_seq;
+            }
+        }
         if (auto cb = on_path_event) {
             cb(ev);
         }
@@ -581,6 +719,27 @@ struct QuicConnection::Impl {
             }
         }
 
+        auto ps = path_state;
+        if (!ps) {
+            return 0;
+        }
+        while (ps->open_paths.size() >= PathWatcher::SharedState::kMaxTrackedOpenPaths) {
+            auto evict_it = std::find_if(
+                ps->open_paths.begin(), ps->open_paths.end(),
+                [](const PathInfo& p) { return !p.is_selected && !p.is_validated; });
+            if (evict_it == ps->open_paths.end()) {
+                evict_it = std::find_if(
+                    ps->open_paths.begin(), ps->open_paths.end(),
+                    [](const PathInfo& p) { return !p.is_selected; });
+            }
+            if (evict_it == ps->open_paths.end()) {
+                break;
+            }
+            PathInfo evicted = *evict_it;
+            ps->open_paths.erase(evict_it);
+            emit_path_event(PathEvent{PathEventKind::Closed, evicted});
+        }
+
         PathInfo info;
         info.id = next_path_id++;
         info.local_addr = loc;
@@ -591,33 +750,35 @@ struct QuicConnection::Impl {
         info.rtt_us = current_rtt_us();
 
         if (mark_selected) {
-            for (auto& other : path_state->open_paths) {
+            for (auto& other : ps->open_paths) {
                 other.is_selected = false;
             }
             selected_path_id = info.id;
         }
 
-        path_state->open_paths.push_back(info);
+        ps->open_paths.push_back(info);
         emit_path_event(PathEvent{PathEventKind::Opened, info});
         if (mark_selected) {
             emit_path_event(PathEvent{PathEventKind::Selected, info});
         }
-        path_state->notify_all();
+        ps->notify_all();
         return info.id;
     }
 
     void close_all_paths_on_conn_close() {
-        if (path_state->closed) {
+        auto ps = path_state;
+        if (!ps || ps->closed) {
             return;
         }
         const uint64_t rtt = current_rtt_us();
-        for (auto& p : path_state->open_paths) {
+        auto paths_snapshot = std::move(ps->open_paths);
+        ps->open_paths.clear();
+        ps->closed = true;
+        for (auto& p : paths_snapshot) {
             p.rtt_us = rtt;
             emit_path_event(PathEvent{PathEventKind::Closed, p});
         }
-        path_state->open_paths.clear();
-        path_state->closed = true;
-        path_state->notify_all();
+        ps->notify_all();
     }
 
     void update_negotiated_tls_metadata() {
@@ -660,7 +821,8 @@ struct QuicConnection::Impl {
             if (st.opened_in_0rtt) {
                 st.zero_rtt_rejected = true;
                 st.tx_chunks.clear();
-                st.rx_buf.clear();
+                release_stream_rx_buf(st);
+                tx_ready_streams.erase(sid);
                 rejected_ids.push_back(sid);
             }
         }
@@ -677,10 +839,18 @@ struct QuicConnection::Impl {
     }
 
     void handle_new_session_ticket(SSL* s, SSL_SESSION* session) {
-        if (!tls_ctx || !conn || !verify_state.expected_peer.has_value()) {
+        if (!tls_ctx || !conn || !handshake_completed ||
+            !verify_state.expected_peer.has_value() ||
+            !verify_state.verified_peer.has_value() ||
+            verify_state.verified_peer->is_small_order() ||
+            *verify_state.verified_peer != *verify_state.expected_peer) {
             return;
         }
         if (SSL_SESSION_get_max_early_data(session) == 0) {
+            return;
+        }
+        update_negotiated_tls_metadata();
+        if (negotiated_alpn.empty()) {
             return;
         }
         std::array<uint8_t, 512> tp_buf{};
@@ -690,7 +860,6 @@ struct QuicConnection::Impl {
             return;
         }
 
-        update_negotiated_tls_metadata();
         if (SSL_SESSION_up_ref(session) != 1) {
             return;
         }
@@ -712,10 +881,10 @@ struct QuicConnection::Impl {
         if (state == ConnectionState::Closed) {
             return;
         }
-        state = next_state;
         if (!close_reason.is_closed()) {
             close_reason = reason;
         }
+        state = next_state;
         if (next_state == ConnectionState::Closing || next_state == ConnectionState::Draining) {
             uint64_t pto = conn ? ngtcp2_conn_get_pto2(conn.get())
                                 : 300ULL * NGTCP2_MILLISECONDS;
@@ -730,7 +899,8 @@ struct QuicConnection::Impl {
         if (!closed_notified) {
             closed_notified = true;
             if (auto cb = on_closed) {
-                cb(close_reason);
+                const CloseReason reason_copy = close_reason;
+                cb(reason_copy);
             }
         }
     }
@@ -867,9 +1037,11 @@ struct QuicConnection::Impl {
             }
         }
 
-        if (!self->verify_state.verified_peer.has_value()) {
+        if (!self->verify_state.verified_peer.has_value() ||
+            self->verify_state.verified_peer->is_small_order()) {
             self->verify_state.rejected = true;
-            self->verify_state.reject_reason = "peer EndpointId was not authenticated";
+            self->verify_state.reject_reason =
+                "peer EndpointId was not authenticated or is a small-order torsion point";
             return NGTCP2_ERR_CALLBACK_FAILURE;
         }
         if (self->negotiated_alpn.empty()) {
@@ -906,17 +1078,21 @@ struct QuicConnection::Impl {
 
     static int cb_stream_open(ngtcp2_conn* c, int64_t stream_id, void* user_data) {
         auto* self = static_cast<Impl*>(user_data);
-        bool bidi = (ngtcp2_is_bidi_stream(stream_id) != 0);
+        const bool bidi = (ngtcp2_is_bidi_stream(stream_id) != 0);
+        const bool local = (ngtcp2_conn_is_local_stream2(c, stream_id) != 0);
         StreamState st;
         st.id = stream_id;
         st.is_bidi = bidi;
-        st.is_local = (ngtcp2_conn_is_local_stream2(c, stream_id) != 0);
+        st.is_local = local;
+        st.accepted_by_app = local;
         st.opened_in_0rtt = !self->handshake_completed;
         self->streams.insert_or_assign(stream_id, std::move(st));
-        if (bidi) {
-            self->incoming_bidi.push_back(stream_id);
-        } else {
-            self->incoming_uni.push_back(stream_id);
+        if (!local) {
+            if (bidi) {
+                self->incoming_bidi.push_back(stream_id);
+            } else {
+                self->incoming_uni.push_back(stream_id);
+            }
         }
         if (auto cb = self->on_stream_opened) {
             cb(stream_id, bidi);
@@ -936,10 +1112,12 @@ struct QuicConnection::Impl {
         auto it = self->streams.find(stream_id);
         if (it == self->streams.end()) {
             // Defensive: create stream state if somehow not created by stream_open.
+            const bool local = (ngtcp2_conn_is_local_stream2(c, stream_id) != 0);
             StreamState st;
             st.id = stream_id;
             st.is_bidi = (ngtcp2_is_bidi_stream(stream_id) != 0);
-            st.is_local = (ngtcp2_conn_is_local_stream2(c, stream_id) != 0);
+            st.is_local = local;
+            st.accepted_by_app = local;
             st.opened_in_0rtt = ((flags & NGTCP2_STREAM_DATA_FLAG_0RTT) != 0);
             it = self->streams.emplace(stream_id, std::move(st)).first;
         }
@@ -951,9 +1129,9 @@ struct QuicConnection::Impl {
                 self->early_data_accepted = true;
             }
         }
-        if (datalen > 0 && !st.rx_stopped_locally) {
+        if (datalen > 0 && !st.rx_stopped_locally && !st.rx_reset) {
             st.rx_buf.insert(st.rx_buf.end(), data, data + datalen);
-        } else if (datalen > 0 && st.rx_stopped_locally) {
+        } else if (datalen > 0) {
             // Immediately return connection-level flow control credit for discarded bytes.
             ngtcp2_conn_extend_max_offset(c, datalen);
         }
@@ -1028,6 +1206,9 @@ struct QuicConnection::Impl {
         if (it != self->streams.end()) {
             it->second.rx_reset = true;
             it->second.rx_reset_error_code = app_error_code;
+            // Immediately discard unread buffered bytes and return connection-level MAX_DATA
+            // credit so reset streams can never deadlock connection flow control.
+            self->release_stream_rx_buf(it->second);
         }
         if (auto cb = self->on_stream_reset) {
             cb(stream_id, app_error_code);
@@ -1049,6 +1230,7 @@ struct QuicConnection::Impl {
             it->second.tx_stopped_by_peer = true;
             it->second.tx_stop_error_code = app_error_code;
             it->second.tx_chunks.clear();
+            self->sync_tx_ready(it->second);
         }
         if (auto cb = self->on_stream_stopped) {
             cb(stream_id, app_error_code);
@@ -1059,7 +1241,7 @@ struct QuicConnection::Impl {
         return 0;
     }
 
-    static int cb_stream_close2(ngtcp2_conn* c,
+    static int cb_stream_close2(ngtcp2_conn* /*c*/,
                                 uint32_t flags,
                                 int64_t stream_id,
                                 uint64_t rx_app_error_code,
@@ -1072,23 +1254,21 @@ struct QuicConnection::Impl {
             auto& st = it->second;
             st.ngtcp2_closed = true;
             st.tx_chunks.clear();
+            self->tx_ready_streams.erase(stream_id);
             if ((flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) && !st.rx_reset) {
                 st.rx_reset = true;
                 st.rx_reset_error_code = rx_app_error_code;
+                self->release_stream_rx_buf(st);
             }
             if ((flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET) &&
                 !st.tx_stopped_by_peer && !st.tx_reset) {
                 st.tx_stopped_by_peer = true;
                 st.tx_stop_error_code = tx_app_error_code;
             }
-        }
-        // Replenish peer stream concurrency window for closed remote-initiated streams.
-        if (!ngtcp2_conn_is_local_stream2(c, stream_id)) {
-            if (ngtcp2_is_bidi_stream(stream_id)) {
-                ngtcp2_conn_extend_max_streams_bidi(c, 1);
-            } else {
-                ngtcp2_conn_extend_max_streams_uni(c, 1);
-            }
+            // Note: MAX_STREAMS credit is ONLY replenished (and StreamState erased) inside
+            // `maybe_finalize_stream()` AFTER the local application has accepted and finished
+            // consuming the stream, preventing unaccepted stream-flood memory/CPU DoS.
+            self->maybe_finalize_stream(stream_id);
         }
         return 0;
     }
@@ -1216,6 +1396,9 @@ Result<std::unique_ptr<QuicConnection>, Error> QuicConnection::create_client(
     bool allow_0rtt,
     const std::array<uint8_t, 32>& stateless_reset_secret,
     CidCallbacks cid_cbs) {
+    if (remote_id.is_small_order()) {
+        return make_err(Error("Refusing to connect to small-order Ed25519 EndpointId"));
+    }
     auto alpn_wire = TlsContext::encode_alpn_wire(alpns);
     if (!alpn_wire) {
         return make_err(alpn_wire.error());
@@ -1244,6 +1427,11 @@ Result<std::unique_ptr<QuicConnection>, Error> QuicConnection::create_client(
     }
     if (ngtcp2_crypto_ossl_configure_client_session(impl->ssl.get()) != 0) {
         return make_err(Error("ngtcp2_crypto_ossl_configure_client_session failed"));
+    }
+    const std::string kex_groups(key_exchange_groups_list(config.key_exchange_groups));
+    if (SSL_set1_groups_list(impl->ssl.get(), kex_groups.c_str()) != 1) {
+        return make_err(Error("SSL_set1_groups_list(" + kex_groups + ") failed: " +
+                              last_openssl_error()));
     }
     SSL_set_connect_state(impl->ssl.get());
 
@@ -1303,11 +1491,15 @@ Result<std::unique_ptr<QuicConnection>, Error> QuicConnection::create_client(
 
     ngtcp2_cid dcid{};
     dcid.datalen = kLocalCidLen;
-    RAND_bytes(dcid.data, static_cast<int>(dcid.datalen));
+    if (RAND_bytes(dcid.data, static_cast<int>(dcid.datalen)) != 1) {
+        return make_err(Error("CSPRNG RAND_bytes failed generating client QUIC DCID"));
+    }
 
     ngtcp2_cid scid{};
     scid.datalen = kLocalCidLen;
-    RAND_bytes(scid.data, static_cast<int>(scid.datalen));
+    if (RAND_bytes(scid.data, static_cast<int>(scid.datalen)) != 1) {
+        return make_err(Error("CSPRNG RAND_bytes failed generating client QUIC SCID"));
+    }
 
     ngtcp2_path path = impl->current_path();
     ngtcp2_conn* raw_conn = nullptr;
@@ -1440,7 +1632,9 @@ Result<std::unique_ptr<QuicConnection>, Error> QuicConnection::create_server(
 
     ngtcp2_cid scid{};
     scid.datalen = kLocalCidLen;
-    RAND_bytes(scid.data, static_cast<int>(scid.datalen));
+    if (RAND_bytes(scid.data, static_cast<int>(scid.datalen)) != 1) {
+        return make_err(Error("CSPRNG RAND_bytes failed generating server QUIC SCID"));
+    }
 
     compute_stateless_reset_token(params.stateless_reset_token, stateless_reset_secret, &scid);
     params.stateless_reset_token_present = 1;
@@ -1489,9 +1683,10 @@ void QuicConnection::handle_packet(const base::SocketAddr& remote_addr,
                                    std::span<const uint8_t> packet_bytes,
                                    uint64_t now_ns,
                                    EcnCodepoint ecn) {
-    if (!impl_->conn || impl_->state == ConnectionState::Closed) {
+    if (!impl_->conn || impl_->state == ConnectionState::Closed || impl_->in_ngtcp2_io) {
         return;
     }
+    Impl::ScopedDispatchGuard dispatch_guard(*impl_);
     impl_->last_now_ns = now_ns;
 
     sockaddr_storage pkt_local_sa{};
@@ -1518,19 +1713,49 @@ void QuicConnection::handle_packet(const base::SocketAddr& remote_addr,
     ngtcp2_pkt_info pi{};
     pi.ecn = ecn_to_ngtcp2(ecn);
 
-    // Track peer address changes (e.g. passive migration on server).
-    if (remote_addr != impl_->remote_addr &&
+    ngtcp2_conn_info ci_before{};
+    ngtcp2_conn_get_conn_info2(impl_->conn.get(), &ci_before);
+
+    int rv = 0;
+    {
+        Impl::ScopedNgtcp2IoGuard io_guard(*impl_);
+        rv = ngtcp2_conn_read_pkt(
+            impl_->conn.get(), &path, &pi, packet_bytes.data(), packet_bytes.size(), now_ns);
+    }
+
+    ngtcp2_conn_info ci_after{};
+    ngtcp2_conn_get_conn_info2(impl_->conn.get(), &ci_after);
+
+    // Refresh live negotiated metadata and enforce QUIC-1 server 0-RTT PSK invariant:
+    // Once OpenSSL finishes parsing ClientHello, if PSK session resumption was NOT accepted
+    // (`SSL_session_reused(ssl) != 1`), clear `ticket_peer` and demote `ZeroRtt` -> `Connecting`.
+    if (impl_->ssl) {
+        const OSSL_HANDSHAKE_STATE hst = SSL_get_state(impl_->ssl.get());
+        const bool client_hello_processed =
+            (hst != TLS_ST_BEFORE && hst != TLS_ST_SR_CLNT_HELLO);
+        if (impl_->state == ConnectionState::ZeroRtt ||
+            impl_->state == ConnectionState::Established ||
+            (impl_->side == ConnectionSide::Server && client_hello_processed)) {
+            impl_->update_negotiated_tls_metadata();
+        }
+        if (impl_->side == ConnectionSide::Server && client_hello_processed &&
+            !impl_->session_resumed && !impl_->handshake_completed) {
+            impl_->verify_state.ticket_peer.reset();
+            if (impl_->state == ConnectionState::ZeroRtt) {
+                impl_->state = ConnectionState::Connecting;
+            }
+        }
+    }
+
+    // Track passive peer address changes ONLY after at least one packet in this datagram
+    // passed AEAD decryption (`pkt_recv` increased, excluding discarded packets) on an
+    // authenticated connection.
+    if (rv == 0 && ci_after.pkt_recv > ci_before.pkt_recv &&
+        (impl_->handshake_completed || impl_->session_resumed) &&
+        remote_addr != impl_->remote_addr &&
         !(impl_->pending_probe_path.has_value() &&
           impl_->pending_probe_path->first == remote_addr)) {
         impl_->ensure_path_open(remote_addr, pkt_local_addr, false, false);
-    }
-
-    int rv = ngtcp2_conn_read_pkt(
-        impl_->conn.get(), &path, &pi, packet_bytes.data(), packet_bytes.size(), now_ns);
-
-    // Refresh live negotiated metadata if ALPN or early data status just became known.
-    if (impl_->state == ConnectionState::ZeroRtt || impl_->state == ConnectionState::Established) {
-        impl_->update_negotiated_tls_metadata();
     }
 
     if (rv == 0) {
@@ -1589,9 +1814,11 @@ void QuicConnection::handle_packet(const base::SocketAddr& remote_addr,
 
 void QuicConnection::poll_transmit(uint64_t now_ns, std::vector<OutgoingPacket>& out_packets) {
     if (!impl_->conn || impl_->state == ConnectionState::Closed ||
-        impl_->state == ConnectionState::Draining) {
+        impl_->state == ConnectionState::Draining || impl_->in_ngtcp2_io) {
         return;
     }
+    Impl::ScopedDispatchGuard dispatch_guard(*impl_);
+    Impl::ScopedNgtcp2IoGuard io_guard(*impl_);
     impl_->last_now_ns = now_ns;
 
     const size_t max_pkt_len = std::max<size_t>(impl_->config.max_udp_payload_size, 1280);
@@ -1707,11 +1934,18 @@ void QuicConnection::poll_transmit(uint64_t now_ns, std::vector<OutgoingPacket>&
 
         // 3. Round-robin over streams with unsent TX data or pending FIN.
         bool sent_stream_pkt = false;
-        if (impl_->handshake_completed || impl_->state == ConnectionState::ZeroRtt) {
+        if ((impl_->handshake_completed || impl_->state == ConnectionState::ZeroRtt) &&
+            !impl_->tx_ready_streams.empty()) {
             std::vector<StreamId> ready_streams;
-            for (const auto& [sid, st] : impl_->streams) {
-                if (st.has_unsent_tx()) {
-                    ready_streams.push_back(sid);
+            ready_streams.reserve(impl_->tx_ready_streams.size());
+            for (auto tit = impl_->tx_ready_streams.begin();
+                 tit != impl_->tx_ready_streams.end();) {
+                auto sit = impl_->streams.find(*tit);
+                if (sit != impl_->streams.end() && sit->second.has_unsent_tx()) {
+                    ready_streams.push_back(*tit);
+                    ++tit;
+                } else {
+                    tit = impl_->tx_ready_streams.erase(tit);
                 }
             }
 
@@ -1761,6 +1995,7 @@ void QuicConnection::poll_transmit(uint64_t now_ns, std::vector<OutgoingPacket>&
                     if (nwrite == NGTCP2_ERR_STREAM_SHUT_WR ||
                         nwrite == NGTCP2_ERR_STREAM_NOT_FOUND) {
                         st.fin_sent = true;
+                        impl_->sync_tx_ready(st);
                         continue;
                     }
                     if (nwrite < 0 && nwrite != NGTCP2_ERR_WRITE_MORE) {
@@ -1799,6 +2034,7 @@ void QuicConnection::poll_transmit(uint64_t now_ns, std::vector<OutgoingPacket>&
                         static_cast<size_t>(wdatalen) == total_vec_len) {
                         st.fin_sent = true;
                     }
+                    impl_->sync_tx_ready(st);
 
                     if (nwrite > 0) {
                         wrote_any = true;
@@ -1894,9 +2130,10 @@ uint64_t QuicConnection::next_expiry_ns() const noexcept {
 }
 
 void QuicConnection::handle_expiry(uint64_t now_ns) {
-    if (!impl_->conn || impl_->state == ConnectionState::Closed) {
+    if (!impl_->conn || impl_->state == ConnectionState::Closed || impl_->in_ngtcp2_io) {
         return;
     }
+    Impl::ScopedDispatchGuard dispatch_guard(*impl_);
     impl_->last_now_ns = now_ns;
 
     if (impl_->state == ConnectionState::Closing || impl_->state == ConnectionState::Draining) {
@@ -1906,7 +2143,11 @@ void QuicConnection::handle_expiry(uint64_t now_ns) {
         return;
     }
 
-    int rv = ngtcp2_conn_handle_expiry(impl_->conn.get(), now_ns);
+    int rv = 0;
+    {
+        Impl::ScopedNgtcp2IoGuard io_guard(*impl_);
+        rv = ngtcp2_conn_handle_expiry(impl_->conn.get(), now_ns);
+    }
     if (rv == 0) {
         return;
     }
@@ -1932,6 +2173,10 @@ std::vector<std::vector<uint8_t>> QuicConnection::active_local_cids() const {
     return impl_->local_cids;
 }
 
+bool QuicConnection::is_in_dispatch() const noexcept {
+    return impl_->dispatch_depth > 0;
+}
+
 // --- Identity & Inspection ---
 
 ConnectionId QuicConnection::stable_id() const noexcept { return impl_->stable_id; }
@@ -1954,7 +2199,9 @@ std::optional<base::EndpointId> QuicConnection::remote_id() const noexcept {
     if (impl_->side == ConnectionSide::Client) {
         return impl_->verify_state.expected_peer;
     }
-    if (impl_->state == ConnectionState::ZeroRtt && impl_->verify_state.ticket_peer.has_value()) {
+    if (impl_->state == ConnectionState::ZeroRtt &&
+        impl_->session_resumed &&
+        impl_->verify_state.ticket_peer.has_value()) {
         return impl_->verify_state.ticket_peer;
     }
     return std::nullopt;
@@ -2093,12 +2340,17 @@ Result<StreamId, StreamError> QuicConnection::open_bi() {
 }
 
 std::optional<StreamId> QuicConnection::accept_bi() {
-    if (impl_->incoming_bidi.empty()) {
-        return std::nullopt;
+    while (!impl_->incoming_bidi.empty()) {
+        StreamId sid = impl_->incoming_bidi.front();
+        impl_->incoming_bidi.pop_front();
+        auto it = impl_->streams.find(sid);
+        if (it == impl_->streams.end() || it->second.accepted_by_app) {
+            continue;
+        }
+        it->second.accepted_by_app = true;
+        return sid;
     }
-    StreamId sid = impl_->incoming_bidi.front();
-    impl_->incoming_bidi.pop_front();
-    return sid;
+    return std::nullopt;
 }
 
 Result<StreamId, StreamError> QuicConnection::open_uni() {
@@ -2125,12 +2377,17 @@ Result<StreamId, StreamError> QuicConnection::open_uni() {
 }
 
 std::optional<StreamId> QuicConnection::accept_uni() {
-    if (impl_->incoming_uni.empty()) {
-        return std::nullopt;
+    while (!impl_->incoming_uni.empty()) {
+        StreamId sid = impl_->incoming_uni.front();
+        impl_->incoming_uni.pop_front();
+        auto it = impl_->streams.find(sid);
+        if (it == impl_->streams.end() || it->second.accepted_by_app) {
+            continue;
+        }
+        it->second.accepted_by_app = true;
+        return sid;
     }
-    StreamId sid = impl_->incoming_uni.front();
-    impl_->incoming_uni.pop_front();
-    return sid;
+    return std::nullopt;
 }
 
 Result<size_t, StreamError> QuicConnection::stream_write(StreamId id,
@@ -2153,8 +2410,11 @@ Result<size_t, StreamError> QuicConnection::stream_write(StreamId id,
             StreamError{StreamErrorKind::NotWritable, 0, "remote uni stream is read-only"});
     }
     if (st.tx_stopped_by_peer) {
+        const uint64_t code = st.tx_stop_error_code;
+        st.tx_stop_delivered = true;
+        impl_->maybe_finalize_stream(id);
         return make_err(StreamError{StreamErrorKind::StoppedByPeer,
-                                    st.tx_stop_error_code,
+                                    code,
                                     "peer sent STOP_SENDING"});
     }
     if (st.tx_reset) {
@@ -2194,6 +2454,7 @@ Result<size_t, StreamError> QuicConnection::stream_write(StreamId id,
         st.write_offset += n;
         off += n;
     }
+    impl_->sync_tx_ready(st);
     return to_copy;
 }
 
@@ -2216,8 +2477,11 @@ Result<void, StreamError> QuicConnection::stream_finish(StreamId id) {
             StreamError{StreamErrorKind::NotWritable, 0, "remote uni stream is read-only"});
     }
     if (st.tx_stopped_by_peer) {
+        const uint64_t code = st.tx_stop_error_code;
+        st.tx_stop_delivered = true;
+        impl_->maybe_finalize_stream(id);
         return make_err(StreamError{StreamErrorKind::StoppedByPeer,
-                                    st.tx_stop_error_code,
+                                    code,
                                     "peer sent STOP_SENDING"});
     }
     if (st.tx_reset) {
@@ -2225,6 +2489,7 @@ Result<void, StreamError> QuicConnection::stream_finish(StreamId id) {
             StreamError{StreamErrorKind::NotWritable, st.tx_error_code, "stream was reset"});
     }
     st.fin_requested = true;
+    impl_->sync_tx_ready(st);
     return Result<void, StreamError>::ok();
 }
 
@@ -2250,6 +2515,8 @@ Result<void, StreamError> QuicConnection::stream_reset(StreamId id, uint64_t app
     st.tx_reset = true;
     st.tx_error_code = app_error_code;
     st.tx_chunks.clear();
+    impl_->tx_ready_streams.erase(id);
+    impl_->maybe_finalize_stream(id);
     return Result<void, StreamError>::ok();
 }
 
@@ -2267,8 +2534,18 @@ Result<StreamReadResult, StreamError> QuicConnection::stream_read(StreamId id, s
         return make_err(
             StreamError{StreamErrorKind::NotReadable, 0, "local uni stream is write-only"});
     }
+    impl_->mark_remote_stream_accepted(st);
 
-    // Deliver any buffered bytes first before reporting peer reset.
+    if (st.rx_reset) {
+        const uint64_t code = st.rx_reset_error_code;
+        st.rx_reset_delivered = true;
+        impl_->release_stream_rx_buf(st);
+        impl_->maybe_finalize_stream(id);
+        return make_err(StreamError{StreamErrorKind::ResetByPeer,
+                                    code,
+                                    "stream reset by peer"});
+    }
+
     if (!st.rx_buf.empty() && max_bytes > 0) {
         const size_t n = std::min(max_bytes, st.rx_buf.size());
         StreamReadResult res;
@@ -2286,18 +2563,14 @@ Result<StreamReadResult, StreamError> QuicConnection::stream_read(StreamId id, s
         if (st.rx_fin && st.rx_buf.empty()) {
             res.fin = true;
             st.rx_fin_delivered = true;
+            impl_->maybe_finalize_stream(id);
         }
         return res;
     }
 
-    if (st.rx_reset) {
-        return make_err(StreamError{StreamErrorKind::ResetByPeer,
-                                    st.rx_reset_error_code,
-                                    "stream reset by peer"});
-    }
-
     if (st.rx_fin) {
         st.rx_fin_delivered = true;
+        impl_->maybe_finalize_stream(id);
         return StreamReadResult{{}, true};
     }
 
@@ -2325,18 +2598,17 @@ Result<void, StreamError> QuicConnection::stream_stop_sending(StreamId id,
         return make_err(StreamError{
             StreamErrorKind::NotReadable, 0, "local uni stream does not support STOP_SENDING"});
     }
+    impl_->mark_remote_stream_accepted(st);
     if (!st.zero_rtt_rejected && !st.ngtcp2_closed) {
         int rv = ngtcp2_conn_shutdown_stream_read(impl_->conn.get(), 0, id, app_error_code);
         if (rv != 0) {
             return make_err(StreamError{StreamErrorKind::Internal, 0, ngtcp2_strerror(rv)});
         }
     }
-    if (!st.rx_buf.empty()) {
-        ngtcp2_conn_extend_max_offset(impl_->conn.get(), st.rx_buf.size());
-        st.rx_buf.clear();
-    }
+    impl_->release_stream_rx_buf(st);
     st.rx_stopped_locally = true;
     st.rx_stop_error_code = app_error_code;
+    impl_->maybe_finalize_stream(id);
     return Result<void, StreamError>::ok();
 }
 
@@ -2440,6 +2712,7 @@ std::vector<PathInfo> QuicConnection::paths() const {
 PathId QuicConnection::open_path(const base::SocketAddr& remote_addr,
                                  std::optional<base::SocketAddr> local_addr,
                                  std::optional<base::TransportAddr> transport_addr) {
+    Impl::ScopedDispatchGuard dispatch_guard(*impl_);
     const base::SocketAddr loc = local_addr.value_or(impl_->local_addr);
     return impl_->ensure_path_open(
         remote_addr, loc, /*mark_selected=*/false, /*mark_validated=*/false,
@@ -2447,6 +2720,7 @@ PathId QuicConnection::open_path(const base::SocketAddr& remote_addr,
 }
 
 Result<void, Error> QuicConnection::close_path(PathId path_id) {
+    Impl::ScopedDispatchGuard dispatch_guard(*impl_);
     if (impl_->path_state->closed) {
         return make_err(Error("connection is closed"));
     }
@@ -2483,6 +2757,10 @@ Result<void, Error> QuicConnection::migrate_path(const base::SocketAddr& new_rem
                                                  std::optional<base::SocketAddr> new_local_addr,
                                                  bool immediate,
                                                  std::optional<base::TransportAddr> transport_addr) {
+    if (impl_->in_ngtcp2_io) {
+        return make_err(Error("cannot migrate path reentrantly during QUIC packet processing"));
+    }
+    Impl::ScopedDispatchGuard dispatch_guard(*impl_);
     if (impl_->side != ConnectionSide::Client) {
         return make_err(Error("only client may initiate active QUIC path migration"));
     }
@@ -2524,9 +2802,13 @@ Result<void, Error> QuicConnection::migrate_path(const base::SocketAddr& new_rem
     new_path.remote.addr = reinterpret_cast<ngtcp2_sockaddr*>(&new_rem_sa);
     new_path.remote.addrlen = new_rem_len;
 
-    int rv = immediate
+    int rv = 0;
+    {
+        Impl::ScopedNgtcp2IoGuard io_guard(*impl_);
+        rv = immediate
                  ? ngtcp2_conn_initiate_immediate_migration(impl_->conn.get(), &new_path, now_ns)
                  : ngtcp2_conn_initiate_migration(impl_->conn.get(), &new_path, now_ns);
+    }
     if (rv != 0) {
         return make_err(Error(std::string("QUIC path migration failed: ") + ngtcp2_strerror(rv)));
     }
@@ -2564,6 +2846,7 @@ void QuicConnection::close(uint64_t app_error_code, std::string_view reason) {
         impl_->state == ConnectionState::Closed) {
         return;
     }
+    Impl::ScopedDispatchGuard dispatch_guard(*impl_);
     // ngtcp2_ccerr_set_application_error retains a non-owning pointer to reason until
     // poll_transmit() serializes CONNECTION_CLOSE; store an owned copy in Impl.
     impl_->pending_close_reason.assign(reason.data(), reason.size());

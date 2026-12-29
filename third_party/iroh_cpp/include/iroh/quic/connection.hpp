@@ -216,7 +216,7 @@ private:
 
     std::shared_ptr<SharedState> shared_;
     uint64_t seen_version_ = 0;
-    size_t event_cursor_ = 0;
+    uint64_t event_cursor_ = 0;
     bool has_pending_snapshot_ = false;
     std::vector<PathInfo> cached_snapshot_;
     bool closed_ = false;
@@ -437,6 +437,7 @@ private:
     void poll_transmit(uint64_t now_ns, std::vector<OutgoingPacket>& out_packets);
     void handle_expiry(uint64_t now_ns);
     [[nodiscard]] std::vector<std::vector<uint8_t>> active_local_cids() const;
+    [[nodiscard]] bool is_in_dispatch() const noexcept;
 
     std::unique_ptr<Impl> impl_;
 };

@@ -91,12 +91,15 @@ public:
     /// - `allow_0rtt`: if true and `SessionTicketStore` holds a matching ticket for `remote_id`,
     ///   immediately enters `ConnectionState::ZeroRtt` so 0-RTT streams can be opened before
     ///   calling `poll_transmit()`.
+    /// - `transport_config_override`: optional per-connection `QuicTransportConfig` override
+    ///   (validated via `QuicTransportConfig::validate()` when provided).
     [[nodiscard]] Result<QuicConnection*, Error> connect(
         const base::EndpointId& remote_id,
         const base::SocketAddr& remote_mapped_addr,
         const std::vector<std::vector<uint8_t>>& alpns,
         uint64_t now_ns,
-        bool allow_0rtt = true);
+        bool allow_0rtt = true,
+        std::optional<QuicTransportConfig> transport_config_override = std::nullopt);
 
     /// Feeds an incoming UDP/relay packet from `remote_mapped_addr` at timestamp `now_ns`.
     ///

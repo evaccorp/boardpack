@@ -1,13 +1,21 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "iroh/base/result.hpp"
 #include "iroh/quic/tls.hpp"
 
 namespace iroh::quic {
+
+/// Maximum 62-bit QUIC variable-length integer (RFC 9000 §16).
+inline constexpr uint64_t kMaxQuicVarInt = (1ULL << 62) - 1;
+
+/// Maximum QUIC stream count limit (RFC 9000 §4.6: cannot exceed 2^60).
+inline constexpr uint64_t kMaxQuicStreamsLimit = (1ULL << 60);
 
 /// QUIC transport configuration matching `iroh` v1.7.0 defaults.
 struct QuicTransportConfig {
@@ -74,6 +82,12 @@ struct QuicTransportConfig {
     /// Disable active connection migration if true (default: false).
     bool disable_active_migration = false;
 
+    /// Maximum concurrent non-closed connections tracked on a QuicEndpoint (default: 1024).
+    size_t max_concurrent_connections = 1024;
+
+    /// Maximum concurrent unestablished incoming server handshakes on a QuicEndpoint (default: 256).
+    size_t max_handshaking_connections = 256;
+
     /// Validates configuration invariants.
     [[nodiscard]] Result<void, Error> validate() const {
         if (initial_mtu < 1200) {
@@ -91,19 +105,61 @@ struct QuicTransportConfig {
         if (initial_mtu > max_udp_payload_size) {
             return make_err(Error("initial_mtu must be <= max_udp_payload_size"));
         }
-        if (active_connection_id_limit < 2) {
-            return make_err(Error("active_connection_id_limit must be at least 2"));
+        if (active_connection_id_limit < 2 || active_connection_id_limit > kMaxQuicVarInt) {
+            return make_err(Error("active_connection_id_limit must be in [2, 2^62 - 1]"));
+        }
+        if (max_concurrent_bidi_streams > kMaxQuicStreamsLimit) {
+            return make_err(Error("max_concurrent_bidi_streams exceeds QUIC 2^60 limit"));
+        }
+        if (max_concurrent_uni_streams > kMaxQuicStreamsLimit) {
+            return make_err(Error("max_concurrent_uni_streams exceeds QUIC 2^60 limit"));
+        }
+        if (initial_max_data > kMaxQuicVarInt) {
+            return make_err(Error("initial_max_data exceeds QUIC 62-bit varint limit"));
+        }
+        if (initial_max_stream_data > kMaxQuicVarInt) {
+            return make_err(Error("initial_max_stream_data exceeds QUIC 62-bit varint limit"));
+        }
+        if (max_datagram_frame_size > kMaxQuicVarInt) {
+            return make_err(Error("max_datagram_frame_size exceeds QUIC 62-bit varint limit"));
+        }
+        constexpr uint64_t kMaxDurationMsForNs =
+            std::numeric_limits<uint64_t>::max() / 1'000'000ULL;
+        constexpr uint64_t kMaxVarIntDurationMs = kMaxQuicVarInt / 1'000'000ULL;
+        if (keep_alive_interval.count() < 0 ||
+            static_cast<uint64_t>(keep_alive_interval.count()) > kMaxDurationMsForNs) {
+            return make_err(Error("keep_alive_interval is negative or overflows nanoseconds"));
+        }
+        if (max_idle_timeout.count() < 0 ||
+            static_cast<uint64_t>(max_idle_timeout.count()) > kMaxVarIntDurationMs) {
+            return make_err(Error("max_idle_timeout is negative or exceeds QUIC varint limit"));
+        }
+        if (retry_token_lifetime.count() <= 0 ||
+            static_cast<uint64_t>(retry_token_lifetime.count()) > kMaxDurationMsForNs) {
+            return make_err(Error("retry_token_lifetime must be positive and within 64-bit ns"));
+        }
+        if (initial_rtt.count() <= 0 ||
+            static_cast<uint64_t>(initial_rtt.count()) > kMaxDurationMsForNs) {
+            return make_err(Error("initial_rtt must be positive and within 64-bit ns"));
+        }
+        if (max_concurrent_connections == 0) {
+            return make_err(Error("max_concurrent_connections must be at least 1"));
+        }
+        if (max_handshaking_connections == 0) {
+            return make_err(Error("max_handshaking_connections must be at least 1"));
         }
         return Result<void, Error>::ok();
     }
 
-    /// Returns the effective per-stream TX backpressure buffer limit.
+    /// Returns the effective per-stream TX backpressure buffer limit (saturated to SIZE_MAX on 32-bit WASM).
     [[nodiscard]] size_t effective_stream_send_buffer_limit() const noexcept {
         if (stream_send_buffer_limit > 0) {
             return stream_send_buffer_limit;
         }
-        return static_cast<size_t>(initial_max_stream_data > 0 ? initial_max_stream_data
-                                                               : 65536ULL);
+        const uint64_t base_limit = initial_max_stream_data > 0 ? initial_max_stream_data
+                                                                : 65536ULL;
+        const uint64_t max_sz = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+        return static_cast<size_t>(std::min<uint64_t>(base_limit, max_sz));
     }
 };
 

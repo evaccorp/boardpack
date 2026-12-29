@@ -143,5 +143,53 @@ TEST(MappedAddrsTest, AddrMapWithCustomAddr) {
     EXPECT_EQ(custom_map.lookup(m2), c2);
 }
 
+TEST(MappedAddrsTest, AddrMapBoundedLruEvictionPreservesActiveEntries) {
+    AddrMap<int, RelayMappedAddr> map(3);
+    EXPECT_EQ(map.capacity(), 3u);
+
+    auto a1 = map.get(1);
+    auto a2 = map.get(2);
+    auto a3 = map.get(3);
+    EXPECT_EQ(map.size(), 3u);
+
+    // Touch entry 1 via lookup() so entry 2 becomes the least-recently-used entry.
+    EXPECT_EQ(map.lookup(a1), 1);
+
+    // Inserting entry 4 must evict entry 2 while keeping active entry 1 intact.
+    auto a4 = map.get(4);
+    EXPECT_EQ(map.size(), 3u);
+    EXPECT_TRUE(map.contains_key(1));
+    EXPECT_FALSE(map.contains_key(2));
+    EXPECT_FALSE(map.contains_addr(a2));
+    EXPECT_TRUE(map.contains_key(3));
+    EXPECT_TRUE(map.contains_key(4));
+    EXPECT_EQ(map.lookup(a4), 4);
+
+    // Shrinking capacity evicts oldest remaining entries.
+    map.set_capacity(1);
+    EXPECT_EQ(map.size(), 1u);
+    EXPECT_TRUE(map.contains_key(4));
+    (void)a3;
+}
+
+TEST(MappedAddrsTest, RejectsNonFakePortAndDetectsReservedUlaPrefix) {
+    auto relay = RelayMappedAddr::generate();
+    base::SocketAddr wrong_port(relay.ipv6(), 9999);
+
+    EXPECT_TRUE(RelayMappedAddr::try_from(wrong_port).is_err());
+    EXPECT_TRUE(EndpointIdMappedAddr::try_from(wrong_port).is_err());
+    EXPECT_TRUE(CustomMappedAddr::try_from(wrong_port).is_err());
+
+    // MultipathMappedAddr must not silently rewrite port 9999 to 12345, while
+    // is_iroh_mapped_ula still flags any address inside fd15:70a:510b::/48.
+    auto classified = MultipathMappedAddr::from_socket_addr(wrong_port);
+    EXPECT_TRUE(classified.is_ip());
+    EXPECT_EQ(classified.to_socket_addr().port(), 9999);
+    EXPECT_TRUE(is_iroh_mapped_ula(wrong_port));
+
+    auto real_v6 = base::SocketAddr::parse("[2001:db8::1]:4433").value();
+    EXPECT_FALSE(is_iroh_mapped_ula(real_v6));
+}
+
 }  // namespace
 }  // namespace iroh::quic

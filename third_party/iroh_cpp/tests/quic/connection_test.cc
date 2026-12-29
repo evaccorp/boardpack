@@ -14,6 +14,22 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <ngtcp2/ngtcp2_crypto_ossl.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <openssl/ssl.h>
+
+#ifdef _WIN32
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#else
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <sys/socket.h>
+#endif
 
 #include "iroh/base/endpoint_addr.hpp"
 #include "iroh/base/key.hpp"
@@ -1414,6 +1430,639 @@ TEST(QuicConnectionTest, ReentrantCallbackMutationDuringEndpointIterationIsSafe)
     // Also test close_all() with re-entrant connect() inside on_closed.
     pair.client->close_all(0, "shutdown");
     (void)pair.client->poll_transmit(pair.now_ns);
+}
+
+// ============================================================================
+// Phase 2B Security Audit Regression Tests (QUIC-1..QUIC-10 & EP-5)
+// ============================================================================
+
+namespace {
+
+// Raw ngtcp2 + OpenSSL client harness used to craft adversarial TLS 1.3 ClientHello packets
+// (e.g. QUIC-1 cipher-mismatch stolen ticket spoofing & QUIC-9 missing ALPN).
+struct RawAdversarialQuicClient {
+    sockaddr_in6 local_sa{};
+    sockaddr_in6 remote_sa{};
+    SSL_CTX* ssl_ctx = nullptr;
+    SSL* ssl = nullptr;
+    ngtcp2_crypto_ossl_ctx* ossl_ctx = nullptr;
+    ngtcp2_conn* conn = nullptr;
+    ngtcp2_crypto_conn_ref conn_ref{};
+    PeerVerifyState verify_state;
+
+    static ngtcp2_conn* get_conn_cb(ngtcp2_crypto_conn_ref* ref) {
+        return static_cast<RawAdversarialQuicClient*>(ref->user_data)->conn;
+    }
+
+    static void rand_cb_raw(uint8_t* dst, size_t len, const ngtcp2_rand_ctx*) {
+        if (len > 0) RAND_bytes(dst, static_cast<int>(len));
+    }
+
+    static int get_new_cid_cb(ngtcp2_conn*, ngtcp2_cid* cid, uint8_t* token, size_t cidlen, void*) {
+        RAND_bytes(cid->data, static_cast<int>(cidlen));
+        cid->datalen = cidlen;
+        RAND_bytes(token, NGTCP2_STATELESS_RESET_TOKENLEN);
+        return 0;
+    }
+
+    bool init(SSL_CTX* base_client_ctx,
+              const base::EndpointId& expected_server_id,
+              std::optional<std::vector<uint8_t>> alpn,
+              const char* override_ciphersuites,
+              SSL_SESSION* stolen_ticket,
+              uint64_t now_ns) {
+        local_sa.sin6_family = AF_INET6;
+        local_sa.sin6_port = htons(kDefaultFakePort);
+        std::memcpy(&local_sa.sin6_addr, make_peer_addr(99).as_ipv6().octets.data(), 16);
+
+        remote_sa.sin6_family = AF_INET6;
+        remote_sa.sin6_port = htons(kDefaultFakePort);
+        std::memcpy(&remote_sa.sin6_addr, make_peer_addr(2).as_ipv6().octets.data(), 16);
+
+        ssl = SSL_new(base_client_ctx);
+        if (!ssl) return false;
+        if (ngtcp2_crypto_ossl_configure_client_session(ssl) != 0) return false;
+        SSL_set_connect_state(ssl);
+
+        if (override_ciphersuites != nullptr) {
+            if (SSL_set_ciphersuites(ssl, override_ciphersuites) != 1) return false;
+        }
+        if (alpn.has_value()) {
+            std::vector<uint8_t> wire;
+            wire.push_back(static_cast<uint8_t>(alpn->size()));
+            wire.insert(wire.end(), alpn->begin(), alpn->end());
+            if (SSL_set_alpn_protos(ssl, wire.data(), static_cast<unsigned int>(wire.size())) != 0) {
+                return false;
+            }
+        }
+        verify_state.expected_peer = expected_server_id;
+        SSL_set_ex_data(ssl, TlsContext::peer_verify_ex_data_index(), &verify_state);
+
+        if (stolen_ticket != nullptr) {
+            if (SSL_set_session(ssl, stolen_ticket) != 1) return false;
+        }
+
+        if (ngtcp2_crypto_ossl_ctx_new(&ossl_ctx, ssl) != 0) return false;
+        conn_ref.get_conn = &RawAdversarialQuicClient::get_conn_cb;
+        conn_ref.user_data = this;
+        SSL_set_app_data(ssl, &conn_ref);
+
+        ngtcp2_callbacks cb{};
+        cb.client_initial = ngtcp2_crypto_client_initial_cb;
+        cb.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+        cb.encrypt = ngtcp2_crypto_encrypt_cb;
+        cb.decrypt = ngtcp2_crypto_decrypt_cb;
+        cb.hp_mask = ngtcp2_crypto_hp_mask_cb;
+        cb.recv_retry = ngtcp2_crypto_recv_retry_cb;
+        cb.update_key = ngtcp2_crypto_update_key_cb;
+        cb.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+        cb.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+        cb.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
+        cb.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
+        cb.rand = &RawAdversarialQuicClient::rand_cb_raw;
+        cb.get_new_connection_id = &RawAdversarialQuicClient::get_new_cid_cb;
+
+        ngtcp2_settings settings{};
+        ngtcp2_settings_default(&settings);
+        settings.initial_ts = now_ns;
+        settings.max_tx_udp_payload_size = 1200;
+
+        ngtcp2_transport_params params{};
+        ngtcp2_transport_params_default(&params);
+        params.initial_max_data = 1 << 20;
+        params.initial_max_stream_data_bidi_local = 1 << 18;
+        params.initial_max_stream_data_bidi_remote = 1 << 18;
+        params.initial_max_stream_data_uni = 1 << 18;
+        params.initial_max_streams_bidi = 16;
+        params.initial_max_streams_uni = 16;
+        params.max_idle_timeout = 30 * NGTCP2_SECONDS;
+
+        ngtcp2_cid dcid{};
+        dcid.datalen = 16;
+        RAND_bytes(dcid.data, 16);
+        ngtcp2_cid scid{};
+        scid.datalen = 16;
+        RAND_bytes(scid.data, 16);
+
+        ngtcp2_path path{};
+        path.local.addr = reinterpret_cast<ngtcp2_sockaddr*>(&local_sa);
+        path.local.addrlen = sizeof(local_sa);
+        path.remote.addr = reinterpret_cast<ngtcp2_sockaddr*>(&remote_sa);
+        path.remote.addrlen = sizeof(remote_sa);
+
+        if (ngtcp2_conn_client_new(&conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1,
+                                   &cb, &settings, &params, nullptr, this) != 0) {
+            return false;
+        }
+        ngtcp2_conn_set_tls_native_handle(conn, ossl_ctx);
+        return true;
+    }
+
+    std::vector<std::vector<uint8_t>> emit_packets(uint64_t now_ns) {
+        std::vector<std::vector<uint8_t>> pkts;
+        std::array<uint8_t, 1452> buf{};
+        ngtcp2_path_storage ps{};
+        ngtcp2_pkt_info pi{};
+        for (int i = 0; i < 16; ++i) {
+            ngtcp2_path_storage_zero(&ps);
+            ngtcp2_ssize wdatalen = 0;
+            ngtcp2_ssize n = ngtcp2_conn_writev_stream(
+                conn, &ps.path, &pi, buf.data(), buf.size(), &wdatalen,
+                NGTCP2_WRITE_STREAM_FLAG_NONE, -1, nullptr, 0, now_ns);
+            if (n <= 0) break;
+            pkts.emplace_back(buf.data(), buf.data() + n);
+        }
+        return pkts;
+    }
+
+    int feed_packet(const std::vector<uint8_t>& pkt, uint64_t now_ns) {
+        ngtcp2_path path{};
+        path.local.addr = reinterpret_cast<ngtcp2_sockaddr*>(&local_sa);
+        path.local.addrlen = sizeof(local_sa);
+        path.remote.addr = reinterpret_cast<ngtcp2_sockaddr*>(&remote_sa);
+        path.remote.addrlen = sizeof(remote_sa);
+        ngtcp2_pkt_info pi{};
+        return ngtcp2_conn_read_pkt(conn, &path, &pi, pkt.data(), pkt.size(), now_ns);
+    }
+
+    ~RawAdversarialQuicClient() {
+        if (ssl) {
+            SSL_set_app_data(ssl, nullptr);
+            SSL_set_ex_data(ssl, TlsContext::peer_verify_ex_data_index(), nullptr);
+        }
+        if (conn) ngtcp2_conn_del(conn);
+        if (ossl_ctx) ngtcp2_crypto_ossl_ctx_del(ossl_ctx);
+        if (ssl) SSL_free(ssl);
+        if (ssl_ctx) SSL_CTX_free(ssl_ctx);
+        ERR_clear_error();
+    }
+};
+
+}  // namespace
+
+// QUIC-1: Attacker replaying Victim's captured SHA-384 session ticket while forcing SHA-256
+// (`TLS_AES_128_GCM_SHA256`) causes OpenSSL to run server_decrypt_ticket_cb without resuming PSK.
+// Server MUST demote ZeroRtt -> Connecting and MUST NOT expose Victim's EndpointId via remote_id().
+TEST(QuicSecurityRegressionTest, Quic1RejectsCipherMismatchTicketPeerSpoofingInZeroRtt) {
+    auto victim_key = base::SecretKey::generate();
+    auto server_key = base::SecretKey::generate();
+    auto attacker_key = base::SecretKey::generate();
+
+    auto pair = PeerPair::create(victim_key, server_key);
+    run_first_handshake_echo(pair, *pair.client, *pair.server);
+
+    // Extract Victim's SHA-384 session ticket (modeling passive wire/relay sniffing of PskIdentity).
+    auto victim_ticket =
+        pair.client->session_ticket_store().take(pair.server->local_id(), {kTestAlpn});
+    ASSERT_TRUE(victim_ticket.has_value());
+    ASSERT_NE(victim_ticket->session, nullptr);
+
+    // Enable AcceptZeroRtt on server.
+    pair.server->set_incoming_filter(
+        [](const IncomingInitialInfo&) { return IncomingAction::AcceptZeroRtt; });
+
+    auto attacker_ep = QuicEndpoint::create(attacker_key, {}, {}, make_peer_addr(99)).value();
+    RawAdversarialQuicClient adv;
+    ASSERT_TRUE(adv.init(attacker_ep->tls_context().raw_client_ctx(),
+                         pair.server->local_id(),
+                         kTestAlpn,
+                         "TLS_AES_128_GCM_SHA256",
+                         victim_ticket->session.get(),
+                         pair.now_ns));
+
+    pair.now_ns += 5 * kMs;
+    auto c_hello_pkts = adv.emit_packets(pair.now_ns);
+    ASSERT_FALSE(c_hello_pkts.empty());
+    for (const auto& pkt : c_hello_pkts) {
+        pair.server->handle_packet(make_peer_addr(99), pkt, pair.now_ns);
+    }
+
+    QuicConnection* s_conn = pair.server->accept();
+    ASSERT_NE(s_conn, nullptr);
+
+    // CRITICAL QUIC-1 invariants during 0.5-RTT window BEFORE client flight 2:
+    EXPECT_FALSE(s_conn->is_session_resumed());
+    EXPECT_EQ(s_conn->state(), ConnectionState::Connecting);
+    EXPECT_EQ(s_conn->remote_id(), std::nullopt);
+}
+
+// QUIC-2: QuicEndpoint::connect rejects small-order Ed25519 torsion EndpointIds immediately.
+TEST(QuicSecurityRegressionTest, Quic2ConnectRejectsSmallOrderEd25519EndpointIds) {
+    auto ep = QuicEndpoint::create(base::SecretKey::generate(), {kTestAlpn}, {}, make_peer_addr(1))
+                  .value();
+
+    std::array<uint8_t, 32> id_point{};
+    id_point[0] = 0x01;  // Edwards25519 identity (0, 1)
+    auto id_pk = base::EndpointId::from_bytes(id_point);
+    ASSERT_TRUE(id_pk.is_ok());
+    EXPECT_TRUE(id_pk.value().is_small_order());
+
+    auto res1 = ep->connect(id_pk.value(), make_peer_addr(2), {kTestAlpn}, 10 * kSec, false);
+    EXPECT_TRUE(res1.is_err());
+
+    std::array<uint8_t, 32> order4_point{};  // (0, 0) order-4 point
+    auto o4_pk = base::EndpointId::from_bytes(order4_point);
+    ASSERT_TRUE(o4_pk.is_ok());
+    EXPECT_TRUE(o4_pk.value().is_small_order());
+
+    auto res2 = ep->connect(o4_pk.value(), make_peer_addr(2), {kTestAlpn}, 10 * kSec, false);
+    EXPECT_TRUE(res2.is_err());
+}
+
+// QUIC-3: Verbatim replay of a captured 0-RTT Initial + early-data flight MUST be rejected by
+// TlsContext's single-use ticket strike register while honest clients receive renewed tickets.
+TEST(QuicSecurityRegressionTest, Quic3RejectsReplayedZeroRttFlightAndRenewsHonestTickets) {
+    auto pair = PeerPair::create(base::SecretKey::generate(), base::SecretKey::generate());
+    run_first_handshake_echo(pair, *pair.client, *pair.server);
+
+    pair.server->set_incoming_filter(
+        [](const IncomingInitialInfo&) { return IncomingAction::AcceptZeroRtt; });
+
+    // Honest 0-RTT connection #2: capture raw outgoing Initial + 0-RTT packets on wire!
+    auto c_res = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, true);
+    ASSERT_TRUE(c_res.is_ok());
+    QuicConnection* c_conn = c_res.value();
+    ASSERT_EQ(c_conn->state(), ConnectionState::ZeroRtt);
+
+    StreamId c_sid = c_conn->open_bi().value();
+    ASSERT_TRUE(c_conn->stream_write(c_sid, to_bytes("transfer-$100")).is_ok());
+    ASSERT_TRUE(c_conn->stream_finish(c_sid).is_ok());
+
+    pair.now_ns += 5 * kMs;
+    auto captured_0rtt_flight = pair.client->poll_transmit(pair.now_ns);
+    ASSERT_FALSE(captured_0rtt_flight.empty());
+
+    for (const auto& pkt : captured_0rtt_flight) {
+        pair.server->handle_packet(pair.client->local_addr(), pkt.bytes, pair.now_ns, pkt.ecn);
+    }
+    QuicConnection* s_conn = pair.server->accept();
+    ASSERT_NE(s_conn, nullptr);
+
+    // Complete connection #2, receive renewed ticket, close, drain past 3*PTO, and reap DCIDs.
+    pair.pump_until([&]() {
+        return c_conn->is_established() && s_conn->is_established() &&
+               pair.client->session_ticket_store().has_ticket(pair.server->local_id(), {kTestAlpn});
+    });
+    ASSERT_TRUE(c_conn->is_0rtt_accepted());
+    ASSERT_TRUE(s_conn->is_0rtt_accepted());
+
+    c_conn->close(0, "done");
+    pair.pump_idle(10);
+    pair.now_ns += 5 * kSec;
+    pair.client->handle_expiry(pair.now_ns);
+    pair.server->handle_expiry(pair.now_ns);
+    ASSERT_GE(pair.server->reap_closed_connections(), 1u);
+
+    // REPLAY ATTACK: Feed the exact captured 0-RTT flight verbatim after original DCID was reaped!
+    pair.now_ns += 5 * kMs;
+    for (const auto& pkt : captured_0rtt_flight) {
+        pair.server->handle_packet(pair.client->local_addr(), pkt.bytes, pair.now_ns, pkt.ecn);
+    }
+
+    QuicConnection* replayed_conn = pair.server->accept();
+    if (replayed_conn != nullptr) {
+        EXPECT_FALSE(replayed_conn->is_0rtt_accepted());
+        EXPECT_FALSE(replayed_conn->is_session_resumed());
+        EXPECT_EQ(replayed_conn->state(), ConnectionState::Connecting);
+        EXPECT_EQ(replayed_conn->remote_id(), std::nullopt);
+        EXPECT_EQ(replayed_conn->accept_bi(), std::nullopt);
+    }
+
+    // Honest client still has a renewed single-use ticket and succeeds on fresh 0-RTT connection #3!
+    run_0rtt_connect_and_verify(pair, *pair.client, *pair.server, /*expect_server_accepts=*/true);
+}
+
+// QUIC-4: Reentrant reap_closed_connections() inside on_path_event, PathWatcher listener, and
+// on_closed (followed by reading CloseReason&) must not cause Use-After-Free.
+TEST(QuicSecurityRegressionTest, Quic4ReentrantReapInPathAndCloseCallbacksHasNoUaf) {
+    QuicTransportConfig cfg;
+    cfg.keep_alive_interval = std::chrono::milliseconds(0);
+    cfg.max_idle_timeout = std::chrono::milliseconds(400);
+
+    auto pair = PeerPair::create(
+        base::SecretKey::generate(), base::SecretKey::generate(), {kTestAlpn}, cfg, cfg);
+    auto c_res = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, false);
+    ASSERT_TRUE(c_res.is_ok());
+    QuicConnection* c_conn = c_res.value();
+
+    pair.pump_until([&]() { return c_conn->is_established(); });
+    ASSERT_TRUE(c_conn->is_established());
+
+    PathWatcher watcher = c_conn->watch_paths();
+    int path_closed_events = 0;
+    int watcher_notifications = 0;
+    CloseKind seen_close_kind = CloseKind::None;
+    std::string seen_close_reason;
+
+    c_conn->set_on_path_event([&](const PathEvent& ev) {
+        if (ev.kind == PathEventKind::Closed) {
+            ++path_closed_events;
+            (void)pair.client->reap_closed_connections();
+        }
+    });
+    watcher.set_on_change([&]() {
+        ++watcher_notifications;
+        (void)pair.client->reap_closed_connections();
+    });
+    c_conn->set_on_closed([&](const CloseReason& cr) {
+        (void)pair.client->reap_closed_connections();
+        // Access `cr` AFTER calling reap_closed_connections()!
+        seen_close_kind = cr.kind;
+        seen_close_reason = cr.reason;
+    });
+
+    pair.now_ns += 2 * kSec;
+    pair.client->handle_expiry(pair.now_ns);
+
+    EXPECT_GE(path_closed_events, 1);
+    EXPECT_GE(watcher_notifications, 1);
+    EXPECT_EQ(seen_close_kind, CloseKind::IdleTimeout);
+    EXPECT_EQ(seen_close_reason, "idle timeout");
+    // Deferred reap must have cleaned up the connection once handle_expiry unwound.
+    EXPECT_TRUE(pair.client->connections().empty());
+}
+
+// QUIC-5: Unaccepted finished remote streams must not replenish MAX_STREAMS prematurely, and
+// RESET_STREAM must return buffered rx_buf credit to connection-level MAX_DATA without deadlock.
+TEST(QuicSecurityRegressionTest, Quic5StreamLimitNotBypassedAndResetReturnsMaxDataCredit) {
+    QuicTransportConfig cfg;
+    cfg.max_concurrent_uni_streams = 4;
+    cfg.initial_max_data = 128 * 1024;
+    cfg.initial_max_stream_data = 64 * 1024;
+
+    auto pair = PeerPair::create(
+        base::SecretKey::generate(), base::SecretKey::generate(), {kTestAlpn}, cfg, cfg);
+    auto c_res = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, false);
+    ASSERT_TRUE(c_res.is_ok());
+    QuicConnection* c_conn = c_res.value();
+    QuicConnection* s_conn = nullptr;
+
+    pair.pump_until([&]() {
+        if (!s_conn) s_conn = pair.server->accept();
+        return c_conn->is_established() && c_conn->is_handshake_confirmed() && s_conn &&
+               s_conn->is_established();
+    });
+    ASSERT_NE(s_conn, nullptr);
+
+    // 1. Open and finish 4 0-byte uni streams WITHOUT server calling accept_uni().
+    for (int i = 0; i < 4; ++i) {
+        auto u = c_conn->open_uni();
+        ASSERT_TRUE(u.is_ok());
+        ASSERT_TRUE(c_conn->stream_finish(u.value()).is_ok());
+    }
+    pair.pump_idle(10);
+
+    // 5th uni stream MUST be blocked until server accepts and consumes the streams!
+    auto blocked_u = c_conn->open_uni();
+    ASSERT_TRUE(blocked_u.is_err());
+    EXPECT_EQ(blocked_u.error().kind, StreamErrorKind::StreamLimitBlocked);
+
+    // Once server accepts and reads all 4 to FIN, MAX_STREAMS replenishes!
+    for (int i = 0; i < 4; ++i) {
+        auto s_uid = s_conn->accept_uni();
+        ASSERT_TRUE(s_uid.has_value());
+        auto r = s_conn->stream_read(*s_uid);
+        ASSERT_TRUE(r.is_ok());
+        EXPECT_TRUE(r.value().fin);
+    }
+    pair.pump_idle(10);
+
+    auto unblocked_u = c_conn->open_uni();
+    ASSERT_TRUE(unblocked_u.is_ok());
+    ASSERT_TRUE(c_conn->stream_finish(unblocked_u.value()).is_ok());
+    pair.pump_idle(5);
+    if (auto s_uid = s_conn->accept_uni()) {
+        (void)s_conn->stream_read(*s_uid);
+    }
+    pair.pump_idle(5);
+
+    // 2. Send 8 streams x 48 KiB = 384 KiB (3x connection initial_max_data = 128 KiB!), resetting
+    // each stream after server buffers the bytes WITHOUT server draining the payload bytes!
+    const std::vector<uint8_t> chunk(48 * 1024, 0x5A);
+    for (int round = 0; round < 8; ++round) {
+        auto b = c_conn->open_bi();
+        ASSERT_TRUE(b.is_ok()) << "round " << round << ": " << b.error().message;
+        auto w = c_conn->stream_write(b.value(), chunk);
+        ASSERT_TRUE(w.is_ok());
+        EXPECT_EQ(w.value(), chunk.size());
+
+        StreamId sb = -1;
+        pair.pump_until([&]() {
+            if (sb < 0) {
+                if (auto acc = s_conn->accept_bi()) sb = *acc;
+            }
+            return sb >= 0 && s_conn->stream_readable_bytes(sb) == chunk.size();
+        });
+        ASSERT_EQ(s_conn->stream_readable_bytes(sb), chunk.size());
+
+        // Peer abruptly resets stream; server observes ResetByPeer without reading 48 KiB payload,
+        // and server closes its write half too.
+        ASSERT_TRUE(c_conn->stream_reset(b.value(), 88).is_ok());
+        ASSERT_TRUE(s_conn->stream_finish(sb).is_ok());
+        pair.pump_until([&]() {
+            auto rr = s_conn->stream_read(sb);
+            return rr.is_err() && rr.error().kind == StreamErrorKind::ResetByPeer;
+        });
+        auto cr = c_conn->stream_read(b.value());
+        if (cr.is_ok() && !cr.value().fin) {
+            pair.pump_until([&]() {
+                auto r2 = c_conn->stream_read(b.value());
+                return r2.is_ok() && r2.value().fin;
+            });
+        }
+        pair.pump_idle(4);
+    }
+
+    // Connection MAX_DATA window must NOT be deadlocked: a fresh 48 KiB stream succeeds!
+    auto final_bi = c_conn->open_bi();
+    ASSERT_TRUE(final_bi.is_ok());
+    ASSERT_EQ(c_conn->stream_write(final_bi.value(), chunk).value(), chunk.size());
+    ASSERT_TRUE(c_conn->stream_finish(final_bi.value()).is_ok());
+
+    StreamId s_final = -1;
+    std::vector<uint8_t> final_recv;
+    bool final_fin = false;
+    pair.pump_until([&]() {
+        if (s_final < 0) {
+            if (auto acc = s_conn->accept_bi()) s_final = *acc;
+        }
+        if (s_final >= 0) {
+            auto r = s_conn->stream_read(s_final, 65536);
+            if (r.is_ok()) {
+                final_recv.insert(final_recv.end(), r.value().data.begin(), r.value().data.end());
+                if (r.value().fin) final_fin = true;
+            }
+        }
+        return final_fin;
+    });
+    EXPECT_TRUE(final_fin);
+    EXPECT_EQ(final_recv.size(), chunk.size());
+}
+
+// QUIC-6: Forged undecryptable short-header packets carrying the real connection DCID from spoofed
+// addresses MUST NOT pollute conn->paths() or PathWatcher events.
+TEST(QuicSecurityRegressionTest, Quic6ForgedPacketsDoNotPolluteOpenPathsOrEvents) {
+    auto pair = PeerPair::create(base::SecretKey::generate(), base::SecretKey::generate());
+    auto c_res = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, false);
+    ASSERT_TRUE(c_res.is_ok());
+    QuicConnection* c_conn = c_res.value();
+    QuicConnection* s_conn = nullptr;
+
+    pair.pump_until([&]() {
+        if (!s_conn) s_conn = pair.server->accept();
+        return c_conn->is_established() && c_conn->is_handshake_confirmed() && s_conn &&
+               s_conn->is_established();
+    });
+    ASSERT_NE(s_conn, nullptr);
+
+    // Send a 1-RTT datagram from client to observe server's active 16-byte DCID on the wire.
+    ASSERT_TRUE(c_conn->send_datagram(to_bytes("probe")).is_ok());
+    pair.now_ns += 5 * kMs;
+    auto pkts = pair.client->poll_transmit(pair.now_ns);
+    ASSERT_FALSE(pkts.empty());
+    ASSERT_GE(pkts[0].bytes.size(), 1 + 16 + 20u);
+    std::array<uint8_t, 16> server_dcid{};
+    std::memcpy(server_dcid.data(), pkts[0].bytes.data() + 1, 16);
+    pair.server->handle_packet(pair.client->local_addr(), pkts[0].bytes, pair.now_ns);
+
+    PathWatcher watcher = s_conn->watch_paths();
+    std::vector<PathInfo> snap;
+    ASSERT_EQ(watcher.poll_next(snap), WatchStatus::Ready);
+    ASSERT_EQ(snap.size(), 1u);
+
+    // Inject 50 undecryptable forged short-header packets addressed to server_dcid from 50 spoofed IPs.
+    for (uint8_t i = 1; i <= 50; ++i) {
+        std::vector<uint8_t> forged(64, static_cast<uint8_t>(0xA0 + i));
+        forged[0] = 0x40;  // QUIC Short Header fixed bit
+        std::memcpy(forged.data() + 1, server_dcid.data(), 16);
+        auto spoof_ip =
+            base::SocketAddr::parse("192.0.2." + std::to_string(i) + ":4444").value();
+        pair.server->handle_packet(spoof_ip, forged, pair.now_ns + i * kMs);
+    }
+
+    EXPECT_EQ(s_conn->paths().size(), 1u);
+    EXPECT_EQ(watcher.poll_next(snap), WatchStatus::Pending);
+    EXPECT_EQ(watcher.pop_event(), std::nullopt);
+    EXPECT_GE(s_conn->stats().packets_discarded, 50u);
+}
+
+// QUIC-7: Server connection & handshaking caps refuse Initial floods statelessly, and
+// set_on_incoming_connection mode does not leak ConnectionIds into incoming_queue.
+TEST(QuicSecurityRegressionTest, Quic7ConnectionCapsAndCallbackQueueNoLeak) {
+    QuicTransportConfig srv_cfg;
+    srv_cfg.max_handshaking_connections = 2;
+    srv_cfg.max_concurrent_connections = 3;
+
+    auto server = QuicEndpoint::create(
+        base::SecretKey::generate(), {kTestAlpn}, srv_cfg, make_peer_addr(2)).value();
+
+    int incoming_cb_count = 0;
+    server->set_on_incoming_connection([&](QuicConnection*) { ++incoming_cb_count; });
+
+    uint64_t now_ns = 10 * kSec;
+    std::vector<std::unique_ptr<QuicEndpoint>> clients;
+    std::vector<QuicConnection*> client_conns;
+    for (uint8_t i = 0; i < 4; ++i) {
+        auto cli = QuicEndpoint::create(
+            base::SecretKey::generate(), {}, {}, make_peer_addr(static_cast<uint8_t>(20 + i)))
+                       .value();
+        auto cr = cli->connect(server->local_id(), server->local_addr(), {kTestAlpn}, now_ns, false);
+        ASSERT_TRUE(cr.is_ok());
+        client_conns.push_back(cr.value());
+        clients.push_back(std::move(cli));
+    }
+
+    // Send first Initial flight from all 4 clients simultaneously (all 4 handshaking at once).
+    now_ns += 5 * kMs;
+    for (size_t i = 0; i < clients.size(); ++i) {
+        for (const auto& pkt : clients[i]->poll_transmit(now_ns)) {
+            server->handle_packet(clients[i]->local_addr(), pkt.bytes, now_ns, pkt.ecn);
+        }
+    }
+
+    // Only 2 handshaking connections accepted; clients 2 and 3 refused statelessly!
+    EXPECT_EQ(incoming_cb_count, 2);
+    EXPECT_EQ(server->connections().size(), 2u);
+    // Callback mode must not duplicate into accept() queue.
+    EXPECT_EQ(server->accept(), nullptr);
+
+    for (const auto& pkt : server->poll_transmit(now_ns)) {
+        for (size_t i = 0; i < clients.size(); ++i) {
+            if (pkt.remote_mapped_addr == clients[i]->local_addr()) {
+                clients[i]->handle_packet(server->local_addr(), pkt.bytes, now_ns, pkt.ecn);
+            }
+        }
+    }
+    EXPECT_EQ(client_conns[2]->close_reason().kind, CloseKind::Refused);
+    EXPECT_EQ(client_conns[3]->close_reason().kind, CloseKind::Refused);
+}
+
+// QUIC-9: ClientHello omitting ALPN extension is rejected immediately during ClientHello with
+// RFC 9001 §8.1 QUIC error code 0x178 (no_application_protocol, TLS alert 120).
+TEST(QuicSecurityRegressionTest, Quic9MissingAlpnClientHelloAbortsImmediatelyWith0x178) {
+    auto server_key = base::SecretKey::generate();
+    auto client_key = base::SecretKey::generate();
+
+    auto server = QuicEndpoint::create(server_key, {kTestAlpn}, {}, make_peer_addr(2)).value();
+    server->set_incoming_filter(
+        [](const IncomingInitialInfo&) { return IncomingAction::AcceptZeroRtt; });
+
+    auto client_ep = QuicEndpoint::create(client_key, {}, {}, make_peer_addr(99)).value();
+    RawAdversarialQuicClient adv;
+    ASSERT_TRUE(adv.init(client_ep->tls_context().raw_client_ctx(),
+                         server->local_id(),
+                         /*alpn=*/std::nullopt,
+                         /*override_ciphersuites=*/nullptr,
+                         /*stolen_ticket=*/nullptr,
+                         10 * kSec));
+
+    uint64_t now_ns = 10 * kSec + 5 * kMs;
+    auto pkts = adv.emit_packets(now_ns);
+    ASSERT_FALSE(pkts.empty());
+    for (const auto& pkt : pkts) {
+        server->handle_packet(make_peer_addr(99), pkt, now_ns);
+    }
+
+    QuicConnection* s_conn = server->accept();
+    ASSERT_NE(s_conn, nullptr);
+    EXPECT_FALSE(s_conn->is_established());
+    EXPECT_EQ(s_conn->state(), ConnectionState::Closing);
+    EXPECT_EQ(s_conn->close_reason().kind, CloseKind::HandshakeFailed);
+    EXPECT_EQ(s_conn->close_reason().tls_alert, 120u);
+    EXPECT_EQ(s_conn->close_reason().error_code, 0x178u);
+}
+
+// EP-5: QuicEndpoint::connect honors per-connection transport_config_override (and validates it).
+TEST(QuicSecurityRegressionTest, Ep5ConnectPerConnectionTransportConfigOverride) {
+    auto pair = PeerPair::create(base::SecretKey::generate(), base::SecretKey::generate());
+
+    // Invalid override rejected before creating connection.
+    QuicTransportConfig bad_override;
+    bad_override.initial_mtu = 500;
+    EXPECT_TRUE(pair.client
+                    ->connect(pair.server->local_id(), pair.server->local_addr(), {kTestAlpn},
+                              pair.now_ns, false, bad_override)
+                    .is_err());
+
+    // Valid override forcing Classical KEX (`X25519`) on an endpoint whose default is PQ hybrid!
+    QuicTransportConfig classical_override;
+    classical_override.key_exchange_groups = KeyExchangeGroup::Classical;
+    auto c_res = pair.client->connect(pair.server->local_id(), pair.server->local_addr(),
+                                      {kTestAlpn}, pair.now_ns, false, classical_override);
+    ASSERT_TRUE(c_res.is_ok());
+    QuicConnection* c_conn = c_res.value();
+    QuicConnection* s_conn = nullptr;
+
+    pair.pump_until([&]() {
+        if (!s_conn) s_conn = pair.server->accept();
+        return c_conn->is_established() && s_conn && s_conn->is_established();
+    });
+    ASSERT_TRUE(c_conn->is_established());
+    EXPECT_EQ(c_conn->negotiated_group(), "X25519");
 }
 
 }  // namespace

@@ -2,16 +2,21 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <compare>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <list>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -69,6 +74,26 @@ void write_be32(uint8_t* p, uint32_t v) {
     p[3] = static_cast<uint8_t>(v & 0xff);
 }
 
+uint64_t read_be64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v = (v << 8) | static_cast<uint64_t>(p[i]);
+    }
+    return v;
+}
+
+void write_be64(uint8_t* p, uint64_t v) {
+    for (int i = 7; i >= 0; --i) {
+        p[7 - i] = static_cast<uint8_t>((v >> (i * 8)) & 0xff);
+    }
+}
+
+uint64_t now_steady_ms() noexcept {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+    return ms > 0 ? static_cast<uint64_t>(ms) : 0ULL;
+}
+
 bool alpn_matches(const std::vector<uint8_t>& ticket_alpn,
                   const std::vector<std::vector<uint8_t>>& requested_alpns) {
     if (requested_alpns.empty()) {
@@ -82,8 +107,16 @@ bool alpn_matches(const std::vector<uint8_t>& ticket_alpn,
     return false;
 }
 
-// Server ticket appdata layout: [4B BE quic_version][32B verified_client_endpoint_id]
-constexpr size_t kTicketAppDataLen = 4 + base::PublicKey::kLength;
+// Server ticket appdata layout (68 bytes):
+// [0..4)   4B  BE quic_version
+// [4..36)  32B verified_client_endpoint_id
+// [36..44) 8B  BE issued_steady_ms
+// [44..52) 8B  BE monotonic ticket_seq
+// [52..68) 16B CSPRNG single-use ticket_nonce
+constexpr size_t kTicketNonceLen = 16;
+constexpr size_t kTicketAppDataLen = 4 + base::PublicKey::kLength + 8 + 8 + kTicketNonceLen;
+constexpr size_t kMaxTicketReplayWindow = 16384;
+constexpr uint64_t kMaxTicketAgeMs = 2ULL * 60ULL * 60ULL * 1000ULL;  // 2 hours
 
 int verify_peer_rpk_cb(X509_STORE_CTX* xctx, void* /*arg*/) {
     auto* ssl = static_cast<SSL*>(
@@ -126,9 +159,10 @@ int verify_peer_rpk_cb(X509_STORE_CTX* xctx, void* /*arg*/) {
     }
 
     auto peer_key = base::EndpointId::from_bytes(raw);
-    if (!peer_key) {
+    if (!peer_key || peer_key.value().is_small_order()) {
         state->rejected = true;
-        state->reject_reason = "peer Ed25519 RPK is not a valid curve point";
+        state->reject_reason =
+            "peer Ed25519 RPK is not a valid prime-order Edwards25519 curve point";
         X509_STORE_CTX_set_error(xctx, X509_V_ERR_RPK_UNTRUSTED);
         return 0;
     }
@@ -158,94 +192,6 @@ int client_new_session_cb(SSL* ssl, SSL_SESSION* session) {
     // Returning 0 tells OpenSSL it retains ownership of its reference (our callback uses
     // SSL_SESSION_up_ref if it saves the session).
     return 0;
-}
-
-int server_gen_ticket_cb(SSL* ssl, void* /*arg*/) {
-    auto* state = static_cast<PeerVerifyState*>(
-        SSL_get_ex_data(ssl, TlsContext::peer_verify_ex_data_index()));
-    if (!state) {
-        return 0;
-    }
-    const bool reused = (SSL_session_reused(ssl) == 1);
-    const std::optional<base::EndpointId>& peer_id =
-        reused ? state->ticket_peer : state->verified_peer;
-    if (!peer_id.has_value()) {
-        return 0;
-    }
-    auto ver_val = static_cast<uint32_t>(
-        reinterpret_cast<uintptr_t>(
-            SSL_get_ex_data(ssl, TlsContext::quic_version_ex_data_index())));
-
-    std::array<uint8_t, kTicketAppDataLen> appdata{};
-    write_be32(appdata.data(), ver_val);
-    const auto& peer_bytes = peer_id->as_bytes();
-    std::memcpy(appdata.data() + 4, peer_bytes.data(), peer_bytes.size());
-
-    SSL_SESSION* sess = SSL_get0_session(ssl);
-    if (!sess) {
-        return 0;
-    }
-    if (SSL_SESSION_set1_ticket_appdata(sess, appdata.data(), appdata.size()) != 1) {
-        return 0;
-    }
-    return 1;
-}
-
-SSL_TICKET_RETURN server_decrypt_ticket_cb(SSL* ssl,
-                                           SSL_SESSION* session,
-                                           const unsigned char* /*keyname*/,
-                                           size_t /*keynamelen*/,
-                                           SSL_TICKET_STATUS status,
-                                           void* /*arg*/) {
-    switch (status) {
-        case SSL_TICKET_EMPTY:
-        case SSL_TICKET_NO_DECRYPT:
-            return SSL_TICKET_RETURN_IGNORE_RENEW;
-        case SSL_TICKET_SUCCESS:
-        case SSL_TICKET_SUCCESS_RENEW:
-            break;
-        default:
-            return SSL_TICKET_RETURN_IGNORE_RENEW;
-    }
-
-    auto ignore_result = (status == SSL_TICKET_SUCCESS)
-                             ? SSL_TICKET_RETURN_IGNORE
-                             : SSL_TICKET_RETURN_IGNORE_RENEW;
-
-    void* ptr = nullptr;
-    size_t len = 0;
-    if (SSL_SESSION_get0_ticket_appdata(session, &ptr, &len) != 1 ||
-        ptr == nullptr || len != kTicketAppDataLen) {
-        return ignore_result;
-    }
-
-    const auto* bytes = static_cast<const uint8_t*>(ptr);
-    uint32_t ticket_ver = read_be32(bytes);
-    auto current_ver = static_cast<uint32_t>(
-        reinterpret_cast<uintptr_t>(
-            SSL_get_ex_data(ssl, TlsContext::quic_version_ex_data_index())));
-    if (current_ver != 0 && ticket_ver != current_ver) {
-        return ignore_result;
-    }
-
-    std::array<uint8_t, base::PublicKey::kLength> raw_id{};
-    std::memcpy(raw_id.data(), bytes + 4, raw_id.size());
-    auto peer_id = base::EndpointId::from_bytes(raw_id);
-    if (!peer_id) {
-        return ignore_result;
-    }
-
-    auto* state = static_cast<PeerVerifyState*>(
-        SSL_get_ex_data(ssl, TlsContext::peer_verify_ex_data_index()));
-    if (!state) {
-        return ignore_result;
-    }
-
-    state->ticket_peer = peer_id.value();
-
-    return (status == SSL_TICKET_SUCCESS)
-               ? SSL_TICKET_RETURN_USE
-               : SSL_TICKET_RETURN_USE_RENEW;
 }
 
 }  // namespace
@@ -348,6 +294,16 @@ void SessionTicketStore::put_by_bucket(const std::string& bucket_name,
     if (impl_->capacity == 0) {
         return;
     }
+    if (auto bit = impl_->buckets.find(bucket_name); bit != impl_->buckets.end()) {
+        while (bit->second.size() >= kDefaultMaxTicketsPerPeer) {
+            auto oldest_in_bucket = bit->second.front();
+            bit->second.erase(bit->second.begin());
+            impl_->lru.erase(oldest_in_bucket);
+        }
+        if (bit->second.empty()) {
+            impl_->buckets.erase(bit);
+        }
+    }
     impl_->evict_if_needed();
     ticket.bucket_name = bucket_name;
     impl_->lru.push_front(Impl::Entry{bucket_name, std::move(ticket)});
@@ -425,20 +381,186 @@ void SessionTicketStore::clear() {
 // --- TlsContext ---
 
 struct TlsContext::Impl {
+    struct ConsumedTicketKey {
+        uint64_t seq = 0;
+        std::array<uint8_t, kTicketNonceLen> nonce{};
+        auto operator<=>(const ConsumedTicketKey& other) const = default;
+    };
+
     base::EndpointId local_id;
     KeyExchangeGroup key_exchange_groups = KeyExchangeGroup::PostQuantumHybrid;
     bool enable_0rtt = true;
+    /// Member-owned ALPN wire buffer! Lifetime MUST outlive OpenSSL's ALPN select & ClientHello
+    /// callbacks, because SSL_select_next_proto returns a pointer directly into this buffer.
+    std::vector<uint8_t> server_alpn_wire;
+    /// Single-use 0-RTT session ticket strike register (declared BEFORE server_ctx so
+    /// SSL_CTX_free runs before replay state destruction).
+    uint64_t next_ticket_seq = 1;
+    uint64_t min_valid_ticket_seq = 1;
+    std::set<ConsumedTicketKey> consumed_tickets;
+    SessionTicketStore ticket_store;
     UniqueSslCtx client_ctx;
     UniqueSslCtx server_ctx;
-    /// Member-owned ALPN wire buffer! Lifetime MUST outlive OpenSSL's ALPN select callback,
-    /// because SSL_select_next_proto returns a pointer directly into this buffer.
-    std::vector<uint8_t> server_alpn_wire;
-    SessionTicketStore ticket_store;
 
     explicit Impl(size_t max_tickets) : ticket_store(max_tickets) {}
+
+    void advance_replay_window() {
+        if (next_ticket_seq > min_valid_ticket_seq &&
+            (next_ticket_seq - min_valid_ticket_seq) > kMaxTicketReplayWindow) {
+            min_valid_ticket_seq = next_ticket_seq - kMaxTicketReplayWindow;
+        }
+        while (!consumed_tickets.empty() &&
+               consumed_tickets.begin()->seq < min_valid_ticket_seq) {
+            consumed_tickets.erase(consumed_tickets.begin());
+        }
+    }
+
+    static int server_gen_ticket_cb(SSL* ssl, void* arg) {
+        auto* tls_impl = static_cast<Impl*>(arg);
+        if (!tls_impl) {
+            return 0;
+        }
+        auto* state = static_cast<PeerVerifyState*>(
+            SSL_get_ex_data(ssl, TlsContext::peer_verify_ex_data_index()));
+        if (!state) {
+            return 0;
+        }
+        const bool reused = (SSL_session_reused(ssl) == 1);
+        const std::optional<base::EndpointId>& peer_id =
+            reused ? state->ticket_peer : state->verified_peer;
+        if (!peer_id.has_value() || peer_id->is_small_order()) {
+            return 0;
+        }
+        auto ver_val = static_cast<uint32_t>(
+            reinterpret_cast<uintptr_t>(
+                SSL_get_ex_data(ssl, TlsContext::quic_version_ex_data_index())));
+
+        std::array<uint8_t, kTicketNonceLen> nonce{};
+        if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1) {
+            return 0;
+        }
+        const uint64_t issued_ms = now_steady_ms();
+        const uint64_t seq = tls_impl->next_ticket_seq++;
+        tls_impl->advance_replay_window();
+
+        std::array<uint8_t, kTicketAppDataLen> appdata{};
+        write_be32(appdata.data(), ver_val);
+        const auto& peer_bytes = peer_id->as_bytes();
+        std::memcpy(appdata.data() + 4, peer_bytes.data(), peer_bytes.size());
+        write_be64(appdata.data() + 36, issued_ms);
+        write_be64(appdata.data() + 44, seq);
+        std::memcpy(appdata.data() + 52, nonce.data(), nonce.size());
+
+        SSL_SESSION* sess = SSL_get0_session(ssl);
+        int ok = 0;
+        if (sess &&
+            SSL_SESSION_set1_ticket_appdata(sess, appdata.data(), appdata.size()) == 1) {
+            ok = 1;
+        }
+        OPENSSL_cleanse(appdata.data(), appdata.size());
+        OPENSSL_cleanse(nonce.data(), nonce.size());
+        return ok;
+    }
+
+    static SSL_TICKET_RETURN server_decrypt_ticket_cb(SSL* ssl,
+                                                      SSL_SESSION* session,
+                                                      const unsigned char* /*keyname*/,
+                                                      size_t /*keynamelen*/,
+                                                      SSL_TICKET_STATUS status,
+                                                      void* arg) {
+        switch (status) {
+            case SSL_TICKET_EMPTY:
+            case SSL_TICKET_NO_DECRYPT:
+                return SSL_TICKET_RETURN_IGNORE_RENEW;
+            case SSL_TICKET_SUCCESS:
+            case SSL_TICKET_SUCCESS_RENEW:
+                break;
+            default:
+                return SSL_TICKET_RETURN_IGNORE_RENEW;
+        }
+
+        auto* tls_impl = static_cast<Impl*>(arg);
+        if (!tls_impl) {
+            return SSL_TICKET_RETURN_IGNORE_RENEW;
+        }
+
+        void* ptr = nullptr;
+        size_t len = 0;
+        if (SSL_SESSION_get0_ticket_appdata(session, &ptr, &len) != 1 ||
+            ptr == nullptr || len != kTicketAppDataLen) {
+            return SSL_TICKET_RETURN_IGNORE_RENEW;
+        }
+
+        const auto* bytes = static_cast<const uint8_t*>(ptr);
+        const uint32_t ticket_ver = read_be32(bytes);
+        const auto current_ver = static_cast<uint32_t>(
+            reinterpret_cast<uintptr_t>(
+                SSL_get_ex_data(ssl, TlsContext::quic_version_ex_data_index())));
+        if (current_ver != 0 && ticket_ver != current_ver) {
+            return SSL_TICKET_RETURN_IGNORE_RENEW;
+        }
+
+        std::array<uint8_t, base::PublicKey::kLength> raw_id{};
+        std::memcpy(raw_id.data(), bytes + 4, raw_id.size());
+        auto peer_id = base::EndpointId::from_bytes(raw_id);
+        if (!peer_id || peer_id.value().is_small_order()) {
+            return SSL_TICKET_RETURN_IGNORE_RENEW;
+        }
+
+        const uint64_t issued_ms = read_be64(bytes + 36);
+        const uint64_t seq = read_be64(bytes + 44);
+        const uint64_t cur_ms = now_steady_ms();
+        if (cur_ms < issued_ms || (cur_ms - issued_ms) > kMaxTicketAgeMs) {
+            return SSL_TICKET_RETURN_IGNORE_RENEW;
+        }
+        if (seq < tls_impl->min_valid_ticket_seq || seq >= tls_impl->next_ticket_seq) {
+            return SSL_TICKET_RETURN_IGNORE_RENEW;
+        }
+
+        ConsumedTicketKey key;
+        key.seq = seq;
+        std::memcpy(key.nonce.data(), bytes + 52, key.nonce.size());
+        if (!tls_impl->consumed_tickets.insert(key).second) {
+            // Replay of an already-consumed single-use ticket: reject 0-RTT early data and
+            // fall back cleanly to a full 1-RTT RPK handshake with ticket renewal.
+            return SSL_TICKET_RETURN_IGNORE_RENEW;
+        }
+        tls_impl->advance_replay_window();
+
+        auto* state = static_cast<PeerVerifyState*>(
+            SSL_get_ex_data(ssl, TlsContext::peer_verify_ex_data_index()));
+        if (!state) {
+            return SSL_TICKET_RETURN_IGNORE_RENEW;
+        }
+
+        state->ticket_peer = peer_id.value();
+        // Single-use ticket consumed: always renew so honest clients receive a fresh ticket.
+        return SSL_TICKET_RETURN_USE_RENEW;
+    }
 };
 
 namespace {
+
+int server_client_hello_cb(SSL* ssl, int* al, void* arg) {
+    const auto* alpn_wire = static_cast<const std::vector<uint8_t>*>(arg);
+    if (!alpn_wire || alpn_wire->empty()) {
+        if (al) {
+            *al = SSL_AD_NO_APPLICATION_PROTOCOL;
+        }
+        return SSL_CLIENT_HELLO_ERROR;
+    }
+    const unsigned char* ext = nullptr;
+    size_t ext_len = 0;
+    if (SSL_client_hello_get0_ext(
+            ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &ext, &ext_len) != 1 ||
+        ext == nullptr || ext_len == 0) {
+        if (al) {
+            *al = SSL_AD_NO_APPLICATION_PROTOCOL;
+        }
+        return SSL_CLIENT_HELLO_ERROR;
+    }
+    return SSL_CLIENT_HELLO_SUCCESS;
+}
 
 int server_alpn_select_cb(SSL* /*ssl*/,
                           const unsigned char** out,
@@ -613,7 +735,10 @@ Result<std::unique_ptr<TlsContext>, Error> TlsContext::create(TlsContextConfig c
         return make_err(r.error());
     }
 
-    // Server ALPN select callback points to member-owned `impl->server_alpn_wire`.
+    // Enforce mandatory RFC 9001 §8.1 ALPN extension presence on incoming ClientHello before
+    // performing server key-signing or entering 0.5-RTT, and select ALPN from member-owned wire.
+    SSL_CTX_set_client_hello_cb(
+        impl->server_ctx.get(), server_client_hello_cb, &impl->server_alpn_wire);
     SSL_CTX_set_alpn_select_cb(
         impl->server_ctx.get(), server_alpn_select_cb, &impl->server_alpn_wire);
 
@@ -629,9 +754,13 @@ Result<std::unique_ptr<TlsContext>, Error> TlsContext::create(TlsContextConfig c
 
     if (config.enable_0rtt) {
         SSL_CTX_set_max_early_data(impl->server_ctx.get(), UINT32_MAX);
+        // OpenSSL's internal anti-replay only covers stateful session cache entries; single-use
+        // 0-RTT anti-replay is enforced authoritatively by `Impl::consumed_tickets`.
         SSL_CTX_set_options(impl->server_ctx.get(), SSL_OP_NO_ANTI_REPLAY);
-        SSL_CTX_set_session_ticket_cb(
-            impl->server_ctx.get(), server_gen_ticket_cb, server_decrypt_ticket_cb, nullptr);
+        SSL_CTX_set_session_ticket_cb(impl->server_ctx.get(),
+                                      &Impl::server_gen_ticket_cb,
+                                      &Impl::server_decrypt_ticket_cb,
+                                      impl.get());
     } else {
         SSL_CTX_set_max_early_data(impl->server_ctx.get(), 0);
         SSL_CTX_set_num_tickets(impl->server_ctx.get(), 0);

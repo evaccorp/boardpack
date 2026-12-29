@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -11,6 +12,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "iroh/base/key.hpp"
 
 #ifdef _WIN32
 #  include <winsock2.h>
@@ -269,6 +272,12 @@ int VerifyPeerRpkCallback(X509_STORE_CTX* xctx, void* arg) {
     X509_STORE_CTX_set_error(xctx, X509_V_ERR_RPK_UNTRUSTED);
     return 0;
   }
+  auto parsed_pk = iroh::base::PublicKey::from_bytes(raw);
+  if (!parsed_pk || parsed_pk.value().is_small_order()) {
+    vctx->rejected = true;
+    X509_STORE_CTX_set_error(xctx, X509_V_ERR_RPK_UNTRUSTED);
+    return 0;
+  }
   if (vctx->expected_peer.has_value() && raw != *vctx->expected_peer) {
     vctx->rejected = true;
     X509_STORE_CTX_set_error(xctx, X509_V_ERR_RPK_UNTRUSTED);
@@ -363,7 +372,9 @@ bool ConfigureRpkSslCtx(bool is_server, EVP_PKEY* local_key,
 
 void RandCallback(uint8_t* dest, size_t destlen,
                   const ngtcp2_rand_ctx* /*rand_ctx*/) {
-  RAND_bytes(dest, static_cast<int>(destlen));
+  if (destlen > 0 && RAND_bytes(dest, static_cast<int>(destlen)) != 1) {
+    std::abort();
+  }
 }
 
 int GetNewConnectionIdCallback(ngtcp2_conn* /*conn*/, ngtcp2_cid* cid,
@@ -383,12 +394,13 @@ struct QuicPeer {
   bool is_server = false;
   sockaddr_in6 local_addr{};
   sockaddr_in6 remote_addr{};
+  // Declare verify_ctx BEFORE ssl_ctx so it outlives SSL_CTX_free(ssl_ctx).
+  RpkVerifyContext verify_ctx;
   UniqueSslCtx ssl_ctx;
   UniqueSsl ssl;
   UniqueOsslCtx ossl_ctx;
   UniqueNgtcp2Conn conn;
   ngtcp2_crypto_conn_ref conn_ref{};
-  RpkVerifyContext verify_ctx;
 
   bool handshake_completed = false;
   bool handshake_failed = false;
@@ -539,10 +551,16 @@ struct QuicPeer {
 
     ngtcp2_cid dcid{};
     dcid.datalen = 16;
-    RAND_bytes(dcid.data, static_cast<int>(dcid.datalen));
+    if (RAND_bytes(dcid.data, static_cast<int>(dcid.datalen)) != 1) {
+      *err = "RAND_bytes failed for client DCID: " + LastOpenSslError();
+      return false;
+    }
     ngtcp2_cid scid{};
     scid.datalen = 16;
-    RAND_bytes(scid.data, static_cast<int>(scid.datalen));
+    if (RAND_bytes(scid.data, static_cast<int>(scid.datalen)) != 1) {
+      *err = "RAND_bytes failed for client SCID: " + LastOpenSslError();
+      return false;
+    }
 
     ngtcp2_path path = Path();
     ngtcp2_conn* raw_conn = nullptr;
@@ -626,7 +644,10 @@ struct QuicPeer {
 
     ngtcp2_cid scid{};
     scid.datalen = 16;
-    RAND_bytes(scid.data, static_cast<int>(scid.datalen));
+    if (RAND_bytes(scid.data, static_cast<int>(scid.datalen)) != 1) {
+      *err = "RAND_bytes failed for server SCID: " + LastOpenSslError();
+      return false;
+    }
 
     ngtcp2_path path = Path();
     ngtcp2_conn* raw_conn = nullptr;
@@ -925,8 +946,14 @@ HandshakeOutcome RunInMemoryQuicExchange(EVP_PKEY* client_key,
   const unsigned char* s_alpn = nullptr;
   unsigned int s_alpn_len = 0;
   SSL_get0_alpn_selected(sssl, &s_alpn, &s_alpn_len);
-  std::string client_alpn(reinterpret_cast<const char*>(c_alpn), c_alpn_len);
-  std::string server_alpn(reinterpret_cast<const char*>(s_alpn), s_alpn_len);
+  std::string client_alpn =
+      (c_alpn != nullptr && c_alpn_len > 0)
+          ? std::string(reinterpret_cast<const char*>(c_alpn), c_alpn_len)
+          : std::string();
+  std::string server_alpn =
+      (s_alpn != nullptr && s_alpn_len > 0)
+          ? std::string(reinterpret_cast<const char*>(s_alpn), s_alpn_len)
+          : std::string();
   if (client_alpn != kSmokeAlpn || server_alpn != kSmokeAlpn) {
     out.error = "ALPN mismatch: client=" + client_alpn + " server=" + server_alpn;
     return out;

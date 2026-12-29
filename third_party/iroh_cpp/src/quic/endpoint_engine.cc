@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -23,6 +24,7 @@ constexpr uint8_t kRetryTokenMagic = 0x52;  // 'R'
 constexpr size_t kRetryNonceLen = 16;
 constexpr size_t kRetryMacLen = BLAKE3_OUT_LEN;  // 32 bytes
 constexpr std::string_view kRetryMacDomain = "iroh-quic-retry-v1";
+constexpr size_t kMaxStatelessOutboundQueue = 1024;
 
 struct CidKey {
     std::array<uint8_t, NGTCP2_MAX_CIDLEN> bytes{};
@@ -128,9 +130,61 @@ struct QuicEndpoint::Impl {
     std::unordered_map<CidKey, ConnectionId, CidKeyHash> cid_to_conn;
     std::deque<ConnectionId> incoming_queue;
     std::deque<OutgoingPacket> stateless_outbound;
+    uint32_t dispatch_depth = 0;
+    bool deferred_reap_needed = false;
 
     IncomingFilter incoming_filter;
     std::function<void(QuicConnection*)> on_incoming_connection;
+
+    struct ScopedEndpointDispatch {
+        Impl& impl;
+        explicit ScopedEndpointDispatch(Impl& i) noexcept : impl(i) { ++impl.dispatch_depth; }
+        ~ScopedEndpointDispatch() {
+            --impl.dispatch_depth;
+            if (impl.dispatch_depth == 0 && impl.deferred_reap_needed) {
+                impl.reap_closed_impl();
+            }
+        }
+    };
+
+    ~Impl() {
+        // Destroy connections before cleansing endpoint secrets.
+        connections.clear();
+        cid_to_conn.clear();
+        OPENSSL_cleanse(retry_secret.data(), retry_secret.size());
+        OPENSSL_cleanse(stateless_reset_secret.data(), stateless_reset_secret.size());
+    }
+
+    size_t reap_closed_impl() {
+        deferred_reap_needed = false;
+        size_t removed = 0;
+        for (auto it = connections.begin(); it != connections.end();) {
+            if (it->second->is_closed()) {
+                if (it->second->is_in_dispatch()) {
+                    deferred_reap_needed = true;
+                    ++it;
+                    continue;
+                }
+                for (const auto& cid : it->second->active_local_cids()) {
+                    cid_to_conn.erase(CidKey::from_span(cid));
+                }
+                it = connections.erase(it);
+                ++removed;
+            } else {
+                ++it;
+            }
+        }
+        // Prune any closed or already-reaped ConnectionIds from incoming_queue.
+        for (auto qit = incoming_queue.begin(); qit != incoming_queue.end();) {
+            auto cit = connections.find(*qit);
+            if (cit == connections.end() || cit->second->is_closed()) {
+                qit = incoming_queue.erase(qit);
+            } else {
+                ++qit;
+            }
+        }
+        return removed;
+    }
 
     QuicConnection::CidCallbacks make_cid_callbacks() {
         return QuicConnection::CidCallbacks{
@@ -148,6 +202,9 @@ struct QuicEndpoint::Impl {
     void enqueue_stateless_close(const base::SocketAddr& remote_addr,
                                  const ngtcp2_pkt_hd& hd,
                                  uint64_t error_code) {
+        if (stateless_outbound.size() >= kMaxStatelessOutboundQueue) {
+            return;
+        }
         std::array<uint8_t, 1280> buf{};
         ngtcp2_ssize nwrite = ngtcp2_crypto_write_connection_close(
             buf.data(), buf.size(), hd.version, &hd.scid, &hd.dcid, error_code, nullptr, 0);
@@ -163,6 +220,9 @@ struct QuicEndpoint::Impl {
     void enqueue_stateless_retry(const base::SocketAddr& remote_addr,
                                  const ngtcp2_pkt_hd& hd,
                                  uint64_t now_ns) {
+        if (stateless_outbound.size() >= kMaxStatelessOutboundQueue) {
+            return;
+        }
         ngtcp2_cid retry_scid{};
         retry_scid.datalen = kLocalCidLen;
         if (RAND_bytes(retry_scid.data, static_cast<int>(retry_scid.datalen)) != 1) {
@@ -214,7 +274,9 @@ struct QuicEndpoint::Impl {
         if (!odcid.empty()) {
             std::memcpy(token.data() + 10, odcid.data(), odcid.size());
         }
-        RAND_bytes(token.data() + 10 + odcid.size(), static_cast<int>(kRetryNonceLen));
+        if (RAND_bytes(token.data() + 10 + odcid.size(), static_cast<int>(kRetryNonceLen)) != 1) {
+            std::abort();
+        }
 
         compute_retry_mac(token.data() + prefix_len,
                           retry_secret,
@@ -301,9 +363,11 @@ Result<std::unique_ptr<QuicEndpoint>, Error> QuicEndpoint::create(
     impl->tls_ctx = std::move(tls_ctx.value());
     impl->config = config;
     impl->local_addr = local_addr;
-    RAND_bytes(impl->retry_secret.data(), static_cast<int>(impl->retry_secret.size()));
-    RAND_bytes(impl->stateless_reset_secret.data(),
-               static_cast<int>(impl->stateless_reset_secret.size()));
+    if (RAND_bytes(impl->retry_secret.data(), static_cast<int>(impl->retry_secret.size())) != 1 ||
+        RAND_bytes(impl->stateless_reset_secret.data(),
+                   static_cast<int>(impl->stateless_reset_secret.size())) != 1) {
+        return make_err(Error("CSPRNG RAND_bytes failed initializing QuicEndpoint secrets"));
+    }
 
     return std::unique_ptr<QuicEndpoint>(new QuicEndpoint(std::move(impl)));
 }
@@ -345,11 +409,23 @@ Result<QuicConnection*, Error> QuicEndpoint::connect(
     const base::SocketAddr& remote_mapped_addr,
     const std::vector<std::vector<uint8_t>>& alpns,
     uint64_t now_ns,
-    bool allow_0rtt) {
+    bool allow_0rtt,
+    std::optional<QuicTransportConfig> transport_config_override) {
+    if (remote_id.is_small_order()) {
+        return make_err(Error("Refusing to connect to small-order Ed25519 EndpointId"));
+    }
+    if (transport_config_override.has_value()) {
+        if (auto v = transport_config_override->validate(); !v) {
+            return make_err(v.error());
+        }
+    }
+    const QuicTransportConfig& effective_cfg =
+        transport_config_override.has_value() ? *transport_config_override : impl_->config;
+
     const ConnectionId cid = impl_->next_conn_id++;
     auto conn_res = QuicConnection::create_client(cid,
                                                   *impl_->tls_ctx,
-                                                  impl_->config,
+                                                  effective_cfg,
                                                   remote_id,
                                                   impl_->local_addr,
                                                   remote_mapped_addr,
@@ -373,6 +449,7 @@ void QuicEndpoint::handle_packet(const base::SocketAddr& remote_mapped_addr,
     if (packet_bytes.empty()) {
         return;
     }
+    Impl::ScopedEndpointDispatch ep_dispatch(*impl_);
 
     ngtcp2_version_cid vc{};
     int rv = ngtcp2_pkt_decode_version_cid(
@@ -449,7 +526,27 @@ void QuicEndpoint::handle_packet(const base::SocketAddr& remote_mapped_addr,
             break;
     }
 
-    // 5. Create new server QuicConnection and feed this Initial (+ any coalesced 0-RTT) packet.
+    // 5. Enforce active & handshaking connection caps against Initial floods before allocating SSL*.
+    size_t active_conns = 0;
+    size_t handshaking_server_conns = 0;
+    for (const auto& [_, existing] : impl_->connections) {
+        if (existing->is_closed()) {
+            continue;
+        }
+        ++active_conns;
+        if (existing->side() == ConnectionSide::Server &&
+            (existing->state() == ConnectionState::Connecting ||
+             existing->state() == ConnectionState::ZeroRtt)) {
+            ++handshaking_server_conns;
+        }
+    }
+    if (active_conns >= impl_->config.max_concurrent_connections ||
+        handshaking_server_conns >= impl_->config.max_handshaking_connections) {
+        impl_->enqueue_stateless_close(remote_mapped_addr, hd, NGTCP2_CONNECTION_REFUSED);
+        return;
+    }
+
+    // 6. Create new server QuicConnection and feed this Initial (+ any coalesced 0-RTT) packet.
     const ConnectionId cid = impl_->next_conn_id++;
     auto conn_res = QuicConnection::create_server(
         cid,
@@ -472,16 +569,22 @@ void QuicEndpoint::handle_packet(const base::SocketAddr& remote_mapped_addr,
 
     QuicConnection* raw = conn_res.value().get();
     impl_->connections.emplace(cid, std::move(conn_res.value()));
-    impl_->incoming_queue.push_back(cid);
+    if (!impl_->on_incoming_connection) {
+        impl_->incoming_queue.push_back(cid);
+    }
 
     if (auto cb = impl_->on_incoming_connection) {
         cb(raw);
     }
 
-    raw->handle_packet(remote_mapped_addr, packet_bytes, now_ns, ecn);
+    // Re-lookup `cid` in case `on_incoming_connection` mutated `impl_->connections`.
+    if (auto cit = impl_->connections.find(cid); cit != impl_->connections.end()) {
+        cit->second->handle_packet(remote_mapped_addr, packet_bytes, now_ns, ecn);
+    }
 }
 
 std::vector<OutgoingPacket> QuicEndpoint::poll_transmit(uint64_t now_ns) {
+    Impl::ScopedEndpointDispatch ep_dispatch(*impl_);
     std::vector<OutgoingPacket> out;
     while (!impl_->stateless_outbound.empty()) {
         out.push_back(std::move(impl_->stateless_outbound.front()));
@@ -512,6 +615,7 @@ uint64_t QuicEndpoint::next_expiry_ns() const noexcept {
 }
 
 void QuicEndpoint::handle_expiry(uint64_t now_ns) {
+    Impl::ScopedEndpointDispatch ep_dispatch(*impl_);
     std::vector<ConnectionId> ids;
     ids.reserve(impl_->connections.size());
     for (const auto& [id, _] : impl_->connections) {
@@ -551,22 +655,11 @@ std::vector<QuicConnection*> QuicEndpoint::connections() const {
 }
 
 size_t QuicEndpoint::reap_closed_connections() {
-    size_t removed = 0;
-    for (auto it = impl_->connections.begin(); it != impl_->connections.end();) {
-        if (it->second->is_closed()) {
-            for (const auto& cid : it->second->active_local_cids()) {
-                impl_->cid_to_conn.erase(CidKey::from_span(cid));
-            }
-            it = impl_->connections.erase(it);
-            ++removed;
-        } else {
-            ++it;
-        }
-    }
-    return removed;
+    return impl_->reap_closed_impl();
 }
 
 void QuicEndpoint::close_all(uint64_t app_error_code, std::string_view reason) {
+    Impl::ScopedEndpointDispatch ep_dispatch(*impl_);
     std::vector<ConnectionId> ids;
     ids.reserve(impl_->connections.size());
     for (const auto& [id, _] : impl_->connections) {

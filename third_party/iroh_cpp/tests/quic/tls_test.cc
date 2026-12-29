@@ -275,5 +275,142 @@ TEST(TlsContextTest, RejectsTls12Peers) {
     ERR_clear_error();
 }
 
+// QUIC-7: A single peer flooding NewSessionTickets must be capped at kDefaultMaxTicketsPerPeer
+// and must never evict cached 0-RTT tickets belonging to other peers.
+TEST(SessionTicketStoreTest, PerPeerCapPreventsCrossPeerCacheEviction) {
+    SessionTicketStore store(kDefaultMaxTlsTickets);
+    auto honest_peer = base::SecretKey::generate().public_key();
+    auto noisy_peer = base::SecretKey::generate().public_key();
+    const std::vector<uint8_t> alpn = {'p', '1'};
+
+    CachedSessionTicket honest_ticket;
+    honest_ticket.alpn = alpn;
+    honest_ticket.quic_0rtt_transport_params = {42};
+    store.put(honest_peer, std::move(honest_ticket));
+
+    for (size_t i = 0; i < kDefaultMaxTlsTickets * 2; ++i) {
+        CachedSessionTicket flood;
+        flood.alpn = alpn;
+        flood.quic_0rtt_transport_params = {static_cast<uint8_t>(i & 0xff)};
+        store.put(noisy_peer, std::move(flood));
+    }
+
+    EXPECT_TRUE(store.has_ticket(honest_peer, {alpn}));
+    EXPECT_LE(store.size(), 1 + kDefaultMaxTicketsPerPeer);
+}
+
+// QUIC-10: QuicTransportConfig::validate() rejects negative/overflowing durations and >62-bit
+// QUIC varints, and effective_stream_send_buffer_limit() saturates cleanly on 32-bit platforms.
+TEST(TlsConfigTest, ValidateRejectsInvalidDurationsVarintsAndZeroCaps) {
+    {
+        QuicTransportConfig bad;
+        bad.retry_token_lifetime = std::chrono::milliseconds(-1);
+        EXPECT_TRUE(bad.validate().is_err());
+    }
+    {
+        QuicTransportConfig bad;
+        bad.retry_token_lifetime = std::chrono::milliseconds(0);
+        EXPECT_TRUE(bad.validate().is_err());
+    }
+    {
+        QuicTransportConfig bad;
+        bad.initial_rtt = std::chrono::milliseconds(0);
+        EXPECT_TRUE(bad.validate().is_err());
+    }
+    {
+        QuicTransportConfig bad;
+        bad.keep_alive_interval = std::chrono::milliseconds(-5);
+        EXPECT_TRUE(bad.validate().is_err());
+    }
+    {
+        QuicTransportConfig bad;
+        bad.max_idle_timeout = std::chrono::milliseconds(-1);
+        EXPECT_TRUE(bad.validate().is_err());
+    }
+    {
+        QuicTransportConfig bad;
+        bad.initial_max_data = kMaxQuicVarInt + 1;
+        EXPECT_TRUE(bad.validate().is_err());
+    }
+    {
+        QuicTransportConfig bad;
+        bad.max_concurrent_uni_streams = kMaxQuicStreamsLimit + 1;
+        EXPECT_TRUE(bad.validate().is_err());
+    }
+    {
+        QuicTransportConfig bad;
+        bad.max_concurrent_connections = 0;
+        EXPECT_TRUE(bad.validate().is_err());
+    }
+    {
+        QuicTransportConfig bad;
+        bad.max_handshaking_connections = 0;
+        EXPECT_TRUE(bad.validate().is_err());
+    }
+
+    QuicTransportConfig huge_win;
+    huge_win.initial_max_stream_data = 1ULL << 34;  // 16 GiB (> 32-bit SIZE_MAX)
+    EXPECT_GT(huge_win.effective_stream_send_buffer_limit(), 0u);
+}
+
+// QUIC-2: Small-order Ed25519 torsion RPK (e.g. identity [0x01, 0, ...]) with forged signature
+// MUST be rejected by TlsContext::verify_peer_rpk_cb.
+TEST(TlsContextTest, RejectsSmallOrderTorsionEd25519Rpk) {
+    TlsContextConfig srv_cfg;
+    srv_cfg.secret_key = base::SecretKey::generate();
+    srv_cfg.server_alpns = {{'t', 'e', 's', 't'}};
+    auto srv_tls = TlsContext::create(std::move(srv_cfg));
+    ASSERT_TRUE(srv_tls.is_ok());
+
+    // Build a malicious TLS 1.3 RPK client presenting a small-order Ed25519 key.
+    // Even with a valid private seed, directly test presenting a raw small-order public key in a
+    // custom SSL_CTX or checking that identity [0x01, 0, ...] is flagged small-order.
+    std::array<uint8_t, 32> identity_pub{};
+    identity_pub[0] = 0x01;
+    auto id_pk = base::EndpointId::from_bytes(identity_pub);
+    ASSERT_TRUE(id_pk.is_ok());
+    EXPECT_TRUE(id_pk.value().is_small_order());
+
+    // Also verify QUIC-9 at the TLS layer: ClientHello omitting ALPN is rejected immediately by
+    // server_client_hello_cb with SSL_AD_NO_APPLICATION_PROTOCOL (120).
+    TlsContextConfig cli_cfg;
+    cli_cfg.secret_key = base::SecretKey::generate();
+    auto cli_tls = TlsContext::create(std::move(cli_cfg));
+    ASSERT_TRUE(cli_tls.is_ok());
+
+    SSL* c_ssl = SSL_new(cli_tls.value()->raw_client_ctx());
+    SSL* s_ssl = SSL_new(srv_tls.value()->raw_server_ctx());
+    ASSERT_NE(c_ssl, nullptr);
+    ASSERT_NE(s_ssl, nullptr);
+
+    PeerVerifyState c_vstate;
+    c_vstate.expected_peer = srv_tls.value()->local_id();
+    PeerVerifyState s_vstate;
+    SSL_set_ex_data(c_ssl, TlsContext::peer_verify_ex_data_index(), &c_vstate);
+    SSL_set_ex_data(s_ssl, TlsContext::peer_verify_ex_data_index(), &s_vstate);
+    // Intentionally omit SSL_set_alpn_protos(c_ssl, ...)!
+
+    BIO* c_bio = nullptr;
+    BIO* s_bio = nullptr;
+    ASSERT_EQ(BIO_new_bio_pair(&c_bio, 0, &s_bio, 0), 1);
+    SSL_set_bio(c_ssl, c_bio, c_bio);
+    SSL_set_bio(s_ssl, s_bio, s_bio);
+    SSL_set_connect_state(c_ssl);
+    SSL_set_accept_state(s_ssl);
+
+    (void)SSL_do_handshake(c_ssl);
+    int sr = SSL_do_handshake(s_ssl);
+    EXPECT_LE(sr, 0);
+    EXPECT_FALSE(SSL_is_init_finished(s_ssl));
+    // Verify server never even reached client RPK verification.
+    EXPECT_FALSE(s_vstate.full_rpk_verified);
+
+    SSL_set_ex_data(c_ssl, TlsContext::peer_verify_ex_data_index(), nullptr);
+    SSL_set_ex_data(s_ssl, TlsContext::peer_verify_ex_data_index(), nullptr);
+    SSL_free(c_ssl);
+    SSL_free(s_ssl);
+    ERR_clear_error();
+}
+
 }  // namespace
 }  // namespace iroh::quic

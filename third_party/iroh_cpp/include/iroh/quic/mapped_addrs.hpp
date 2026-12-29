@@ -5,11 +5,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <map>
 #include <optional>
 #include <ostream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 
 #include "iroh/base/endpoint_addr.hpp"
@@ -58,6 +60,14 @@ inline constexpr base::Ipv6Addr kDefaultFakeIpv6{{
 
 /// Default fake socket address: `[fd15:70a:510b:0:ffff:ffff:ffff:ffff]:12345`.
 inline const base::SocketAddr kDefaultFakeAddr(kDefaultFakeIpv6, kDefaultFakePort);
+
+/// Default maximum entries in an `AddrMap` before LRU eviction (4096).
+inline constexpr size_t kDefaultAddrMapCapacity = 4096;
+
+/// Returns true if `addr` falls anywhere inside iroh's reserved synthetic ULA prefix
+/// `fd15:70a:510b::/48` (used to reject spoofed external ULA addresses on real IP paths).
+[[nodiscard]] bool is_iroh_mapped_ula(const base::Ipv6Addr& addr) noexcept;
+[[nodiscard]] bool is_iroh_mapped_ula(const base::SocketAddr& addr) noexcept;
 
 struct MappedAddrError {
     std::string message;
@@ -217,26 +227,34 @@ struct hash<iroh::quic::CustomMappedAddr> {
 
 namespace iroh::quic {
 
-/// Single-threaded, WASM-safe bidirectional map between a key `K` and a mapped address `V`.
+/// Single-threaded, WASM-safe, bounded-LRU bidirectional map between a key `K` and a mapped
+/// address `V`.
 ///
 /// `V` must provide `static V generate()`, equality, and `std::hash<V>`.
 /// `K` must be strictly weak ordered (`operator<` / `operator<=>`).
 template <typename K, typename V>
 class AddrMap {
 public:
-    AddrMap() = default;
+    explicit AddrMap(size_t max_entries = kDefaultAddrMapCapacity) : max_entries_(max_entries) {}
 
-    /// Returns the mapped address for `key`, generating a unique random one if absent.
+    /// Returns the mapped address for `key`, generating a unique random one if absent and
+    /// evicting the least-recently-used entry when `size() >= capacity()`.
     [[nodiscard]] V get(const K& key) {
         auto it = forward_.find(key);
         if (it != forward_.end()) {
-            return it->second;
+            lru_.splice(lru_.begin(), lru_, it->second.second);
+            return it->second.first;
         }
         V candidate = V::generate();
         while (reverse_.find(candidate) != reverse_.end()) {
             candidate = V::generate();
         }
-        forward_.emplace(key, candidate);
+        if (max_entries_ == 0) {
+            return candidate;
+        }
+        evict_to_fit(max_entries_ - 1);
+        lru_.push_front(key);
+        forward_.emplace(key, std::make_pair(candidate, lru_.begin()));
         reverse_.emplace(candidate, key);
         return candidate;
     }
@@ -247,7 +265,8 @@ public:
         if (it == forward_.end()) {
             return std::nullopt;
         }
-        return it->second;
+        lru_.splice(lru_.begin(), lru_, it->second.second);
+        return it->second.first;
     }
 
     /// Performs the reverse lookup from mapped address `addr` to its original key `K`.
@@ -255,6 +274,9 @@ public:
         auto it = reverse_.find(addr);
         if (it == reverse_.end()) {
             return std::nullopt;
+        }
+        if (auto fit = forward_.find(it->second); fit != forward_.end()) {
+            lru_.splice(lru_.begin(), lru_, fit->second.second);
         }
         return it->second;
     }
@@ -272,7 +294,8 @@ public:
         if (it == forward_.end()) {
             return false;
         }
-        reverse_.erase(it->second);
+        reverse_.erase(it->second.first);
+        lru_.erase(it->second.second);
         forward_.erase(it);
         return true;
     }
@@ -282,21 +305,46 @@ public:
         if (it == reverse_.end()) {
             return false;
         }
-        forward_.erase(it->second);
+        if (auto fit = forward_.find(it->second); fit != forward_.end()) {
+            lru_.erase(fit->second.second);
+            forward_.erase(fit);
+        }
         reverse_.erase(it);
         return true;
     }
 
     [[nodiscard]] size_t size() const noexcept { return forward_.size(); }
+    [[nodiscard]] size_t capacity() const noexcept { return max_entries_; }
     [[nodiscard]] bool empty() const noexcept { return forward_.empty(); }
+
+    void set_capacity(size_t max_entries) {
+        max_entries_ = max_entries;
+        evict_to_fit(max_entries_);
+    }
 
     void clear() {
         forward_.clear();
         reverse_.clear();
+        lru_.clear();
     }
 
 private:
-    std::map<K, V> forward_;
+    using LruList = std::list<K>;
+
+    void evict_to_fit(size_t target_size) {
+        while (forward_.size() > target_size && !lru_.empty()) {
+            const K& oldest_key = lru_.back();
+            if (auto fit = forward_.find(oldest_key); fit != forward_.end()) {
+                reverse_.erase(fit->second.first);
+                forward_.erase(fit);
+            }
+            lru_.pop_back();
+        }
+    }
+
+    size_t max_entries_ = kDefaultAddrMapCapacity;
+    mutable LruList lru_;
+    std::map<K, std::pair<V, typename LruList::iterator>> forward_;
     std::unordered_map<V, K> reverse_;
 };
 

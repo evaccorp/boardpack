@@ -26,6 +26,9 @@ inline constexpr std::string_view kIrohInvalidSuffix = ".iroh.invalid";
 /// Default maximum number of TLS 1.3 session tickets cached for 0-RTT resumption (8 * 32 = 256).
 inline constexpr size_t kDefaultMaxTlsTickets = 8 * 32;
 
+/// Maximum number of cached TLS 1.3 session tickets retained per remote EndpointId bucket.
+inline constexpr size_t kDefaultMaxTicketsPerPeer = 8;
+
 /// RFC 7250 Raw Public Key certificate type identifier (`TLSEXT_cert_type_rpk`).
 inline constexpr int kTlsCertTypeRawPublicKey = 2;
 

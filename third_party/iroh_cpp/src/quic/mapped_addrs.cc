@@ -1,7 +1,9 @@
 #include "iroh/quic/mapped_addrs.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #include <openssl/rand.h>
 
@@ -12,9 +14,29 @@ void fill_random_bytes(uint8_t* dst, size_t len) {
     if (len == 0) {
         return;
     }
-    RAND_bytes(dst, static_cast<int>(len));
+    if (dst == nullptr) {
+        std::abort();
+    }
+    constexpr size_t kMaxChunk = static_cast<size_t>(std::numeric_limits<int>::max());
+    size_t offset = 0;
+    while (offset < len) {
+        const size_t chunk = std::min<size_t>(len - offset, kMaxChunk);
+        if (RAND_bytes(dst + offset, static_cast<int>(chunk)) != 1) {
+            std::abort();
+        }
+        offset += chunk;
+    }
 }
 }  // namespace detail
+
+bool is_iroh_mapped_ula(const base::Ipv6Addr& addr) noexcept {
+    return addr.octets[0] == kAddrPrefixL &&
+           std::equal(kAddrGlobalId.begin(), kAddrGlobalId.end(), addr.octets.begin() + 1);
+}
+
+bool is_iroh_mapped_ula(const base::SocketAddr& addr) noexcept {
+    return addr.is_ipv6() && is_iroh_mapped_ula(addr.as_ipv6());
+}
 
 namespace {
 
@@ -52,6 +74,9 @@ Result<EndpointIdMappedAddr, MappedAddrError> EndpointIdMappedAddr::try_from(
     if (!addr.is_ipv6()) {
         return make_err(MappedAddrError{"SocketAddr is IPv4, not EndpointIdMappedAddr"});
     }
+    if (addr.port() != kDefaultFakePort) {
+        return make_err(MappedAddrError{"SocketAddr port does not match kDefaultFakePort"});
+    }
     return try_from(addr.as_ipv6());
 }
 
@@ -73,6 +98,9 @@ Result<RelayMappedAddr, MappedAddrError> RelayMappedAddr::try_from(const base::I
 Result<RelayMappedAddr, MappedAddrError> RelayMappedAddr::try_from(const base::SocketAddr& addr) {
     if (!addr.is_ipv6()) {
         return make_err(MappedAddrError{"SocketAddr is IPv4, not RelayMappedAddr"});
+    }
+    if (addr.port() != kDefaultFakePort) {
+        return make_err(MappedAddrError{"SocketAddr port does not match kDefaultFakePort"});
     }
     return try_from(addr.as_ipv6());
 }
@@ -96,6 +124,9 @@ Result<CustomMappedAddr, MappedAddrError> CustomMappedAddr::try_from(const base:
     if (!addr.is_ipv6()) {
         return make_err(MappedAddrError{"SocketAddr is IPv4, not CustomMappedAddr"});
     }
+    if (addr.port() != kDefaultFakePort) {
+        return make_err(MappedAddrError{"SocketAddr port does not match kDefaultFakePort"});
+    }
     return try_from(addr.as_ipv6());
 }
 
@@ -105,14 +136,13 @@ std::string CustomMappedAddr::to_string() const {
 
 MultipathMappedAddr MultipathMappedAddr::from_socket_addr(const base::SocketAddr& addr) {
     if (addr.is_ipv6()) {
-        const auto& v6 = addr.as_ipv6();
-        if (auto mixed = EndpointIdMappedAddr::try_from(v6)) {
+        if (auto mixed = EndpointIdMappedAddr::try_from(addr)) {
             return MultipathMappedAddr(mixed.value());
         }
-        if (auto relay = RelayMappedAddr::try_from(v6)) {
+        if (auto relay = RelayMappedAddr::try_from(addr)) {
             return MultipathMappedAddr(relay.value());
         }
-        if (auto custom = CustomMappedAddr::try_from(v6)) {
+        if (auto custom = CustomMappedAddr::try_from(addr)) {
             return MultipathMappedAddr(custom.value());
         }
     }
