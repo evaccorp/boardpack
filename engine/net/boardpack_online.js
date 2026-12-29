@@ -1312,14 +1312,27 @@
     return { id, promise };
   }
 
-  function withWasmUtf8(mod, str, fn) {
-    const s = str ?? '';
-    const len = mod.lengthBytesUTF8(s) + 1;
-    const ptr = mod._malloc(len);
+  const MAX_WASM_UTF8_BYTES = 16 * 1024 * 1024;
+  const MAX_WASM_WRITE_BYTES = 1024 * 1024;
+
+  function withWasmUtf8(mod, str, fn, sensitive = false) {
+    const s = String(str ?? '');
+    const byteLen = mod.lengthBytesUTF8(s);
+    if (!Number.isSafeInteger(byteLen) || byteLen < 0 || byteLen >= MAX_WASM_UTF8_BYTES) {
+      throw new RangeError(`WASM UTF-8 buffer length out of bounds: ${byteLen}`);
+    }
+    const len = byteLen + 1;
+    const ptr = mod._malloc(len) >>> 0;
+    if (!ptr) {
+      throw new RangeError('WASM out of memory allocating UTF-8 buffer');
+    }
     try {
       mod.stringToUTF8(s, ptr, len);
       return fn(ptr);
     } finally {
+      if (sensitive) {
+        mod.HEAPU8.fill(0, ptr, ptr + len);
+      }
       mod._free(ptr);
     }
   }
@@ -1327,7 +1340,13 @@
   function withWasmBytes(mod, u8, fn) {
     const bytes = u8 instanceof Uint8Array ? u8 : new Uint8Array(u8);
     const len = bytes.byteLength;
-    const ptr = len > 0 ? mod._malloc(len) : 0;
+    if (!Number.isSafeInteger(len) || len < 0 || len > MAX_WASM_WRITE_BYTES) {
+      throw new RangeError(`WASM byte buffer length out of bounds: ${len}`);
+    }
+    const ptr = len > 0 ? (mod._malloc(len) >>> 0) : 0;
+    if (len > 0 && !ptr) {
+      throw new RangeError('WASM out of memory allocating byte buffer');
+    }
     try {
       if (len > 0) mod.HEAPU8.set(bytes, ptr);
       return fn(ptr, len);
@@ -1337,7 +1356,8 @@
   }
 
   function readWasmCString(mod, ptr) {
-    return ptr ? mod.UTF8ToString(ptr) : '';
+    const uptr = ptr >>> 0;
+    return uptr ? mod.UTF8ToString(uptr) : '';
   }
 
   function loadBpIrohWasmModule(baseDirOverride) {
@@ -1397,7 +1417,7 @@
           withWasmUtf8(mod, alpn, (alPtr) =>
             withWasmUtf8(mod, secretKeyHex, (skPtr) =>
               mod._bp_iroh_bind(rmPtr, cuPtr, alPtr, skPtr, enablePkarr, minimalNetReport, enforceV3) >>> 0
-            )
+            , /*sensitive=*/ true)
           )
         )
       );
@@ -1411,11 +1431,15 @@
         return {
           writeAll: (u8) => {
             if (!handle) return Promise.reject(new Error('Stream destroyed'));
-            const { id, promise } = createBpIrohDeferred();
-            withWasmBytes(mod, u8, (ptr, len) => {
-              mod._bp_iroh_stream_write_all(handle, ptr, len, id);
-            });
-            return promise;
+            try {
+              return withWasmBytes(mod, u8, (ptr, len) => {
+                const { id, promise } = createBpIrohDeferred();
+                mod._bp_iroh_stream_write_all(handle, ptr, len, id);
+                return promise;
+              });
+            } catch (err) {
+              return Promise.reject(err);
+            }
           },
           readExact: (numBytes) => {
             if (!handle) return Promise.reject(new Error('Stream destroyed'));
@@ -1505,7 +1529,15 @@
       let epId = epHandle;
       return {
         id: () => (epId ? readWasmCString(mod, mod._bp_iroh_id(epId)).toLowerCase() : ''),
-        secretKeyHex: () => (epId ? readWasmCString(mod, mod._bp_iroh_secret_key_hex(epId)).toLowerCase() : ''),
+        secretKeyHex: () => {
+          if (!epId) return '';
+          const ptr = mod._bp_iroh_secret_key_hex(epId) >>> 0;
+          try {
+            return readWasmCString(mod, ptr).toLowerCase();
+          } finally {
+            mod._bp_iroh_secret_key_hex(0);
+          }
+        },
         homeRelay: () => (epId ? readWasmCString(mod, mod._bp_iroh_home_relay(epId)) : ''),
         online: () => {
           if (!epId) return Promise.reject(new Error('Endpoint closed'));
@@ -1540,11 +1572,12 @@
         },
         connect: async (peerIdHex, relayUrl, connectAlpn = ALPN) => {
           if (!epId) throw new Error('Endpoint closed');
-          const { id, promise } = createBpIrohDeferred();
-          withWasmUtf8(mod, peerIdHex, (pPtr) =>
+          const promise = withWasmUtf8(mod, peerIdHex, (pPtr) =>
             withWasmUtf8(mod, relayUrl || '', (rPtr) =>
               withWasmUtf8(mod, connectAlpn, (aPtr) => {
+                const { id, promise: p } = createBpIrohDeferred();
                 mod._bp_iroh_connect(epId, pPtr, rPtr, aPtr, id);
+                return p;
               })
             )
           );

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -26,6 +27,212 @@ namespace {
 constexpr std::string_view kMatchAlpn = "/boardpack/match/1";
 constexpr uint32_t kMinFrameBytes = 2;
 constexpr uint32_t kMaxFrameBytes = 65536;
+constexpr size_t kMaxMoveHistoryPlies = 2048;
+constexpr size_t kMaxRelayUrlChars = 256;
+
+// Strict non-throwing JSON field accessors (never call nlohmann::json::value()
+// on untrusted network frames or tickets, which throws type_error on mismatch).
+std::string JsonGetString(const nlohmann::json& obj, const char* key,
+                          std::string fallback = {}) {
+  const auto it = obj.find(key);
+  if (it != obj.end() && it->is_string()) {
+    return it->get<std::string>();
+  }
+  return fallback;
+}
+
+bool JsonGetBool(const nlohmann::json& obj, const char* key, bool fallback) {
+  const auto it = obj.find(key);
+  if (it != obj.end() && it->is_boolean()) {
+    return it->get<bool>();
+  }
+  return fallback;
+}
+
+bool JsonExtractInt64(const nlohmann::json& val, int64_t& out) {
+  if (val.is_number_unsigned()) {
+    const uint64_t u = val.get<uint64_t>();
+    if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return false;
+    }
+    out = static_cast<int64_t>(u);
+    return true;
+  }
+  if (val.is_number_integer()) {
+    out = val.get<int64_t>();
+    return true;
+  }
+  return false;
+}
+
+bool JsonExtractInt32(const nlohmann::json& val, int32_t& out) {
+  int64_t tmp = 0;
+  if (!JsonExtractInt64(val, tmp) ||
+      tmp < std::numeric_limits<int32_t>::min() ||
+      tmp > std::numeric_limits<int32_t>::max()) {
+    return false;
+  }
+  out = static_cast<int32_t>(tmp);
+  return true;
+}
+
+int JsonGetInt(const nlohmann::json& obj, const char* key, int fallback) {
+  const auto it = obj.find(key);
+  if (it == obj.end()) return fallback;
+  int64_t tmp = 0;
+  if (!JsonExtractInt64(*it, tmp) ||
+      tmp < std::numeric_limits<int>::min() ||
+      tmp > std::numeric_limits<int>::max()) {
+    return fallback;
+  }
+  return static_cast<int>(tmp);
+}
+
+uint64_t JsonGetUint64(const nlohmann::json& obj, const char* key,
+                       uint64_t fallback) {
+  const auto it = obj.find(key);
+  if (it == obj.end()) return fallback;
+  if (it->is_number_unsigned()) {
+    return it->get<uint64_t>();
+  }
+  if (it->is_number_integer()) {
+    const int64_t s = it->get<int64_t>();
+    if (s >= 0) {
+      return static_cast<uint64_t>(s);
+    }
+  }
+  return fallback;
+}
+
+bool IsOfficialN0Relay(const iroh::base::RelayUrl& url) {
+  const auto eff_port = url.port_or_known_default();
+  if (!eff_port.has_value() || *eff_port != 443 || url.path() != "/") {
+    return false;
+  }
+  auto dom_opt = url.domain();
+  if (!dom_opt.has_value()) return false;
+  std::string_view host = *dom_opt;
+  if (!host.empty() && host.back() == '.') {
+    host.remove_suffix(1);
+  }
+  constexpr std::string_view kProdSuffix = ".relay.n0.iroh.link";
+  constexpr std::string_view kStagingSuffix = ".staging-relay.n0.iroh.link";
+  std::string_view prefix;
+  if (host.size() > kStagingSuffix.size() &&
+      host.substr(host.size() - kStagingSuffix.size()) == kStagingSuffix) {
+    prefix = host.substr(0, host.size() - kStagingSuffix.size());
+  } else if (host.size() > kProdSuffix.size() &&
+             host.substr(host.size() - kProdSuffix.size()) == kProdSuffix) {
+    prefix = host.substr(0, host.size() - kProdSuffix.size());
+  } else {
+    return false;
+  }
+  const size_t dash = prefix.find('-');
+  if (dash == std::string_view::npos || dash < 2 || dash > 16 ||
+      dash + 1 >= prefix.size() || (prefix.size() - dash - 1) > 4) {
+    return false;
+  }
+  for (size_t i = 0; i < dash; ++i) {
+    const unsigned char c = static_cast<unsigned char>(prefix[i]);
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return false;
+  }
+  for (size_t i = dash + 1; i < prefix.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(prefix[i]);
+    if (!(c >= '0' && c <= '9')) return false;
+  }
+  return true;
+}
+
+bool ValidateBotRelayUrl(std::string_view raw_url,
+                         iroh::base::RelayUrl& out_url,
+                         bool& out_is_official_n0,
+                         std::string& err_out) {
+  out_is_official_n0 = false;
+  if (raw_url.empty() || raw_url.size() > kMaxRelayUrlChars) {
+    err_out = "Relay URL is empty or exceeds 256 chars";
+    return false;
+  }
+  for (char ch : raw_url) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c <= 0x20 || c == 0x7F || ch == '\\') {
+      err_out = "Relay URL contains forbidden control, whitespace, or backslash characters";
+      return false;
+    }
+  }
+  if (raw_url.find("/..") != std::string_view::npos ||
+      raw_url.find("../") != std::string_view::npos) {
+    err_out = "Dot-segment path traversal in relay URL is not permitted";
+    return false;
+  }
+
+  auto parsed = iroh::base::RelayUrl::parse(raw_url);
+  if (parsed.is_err()) {
+    err_out = parsed.error().message;
+    return false;
+  }
+  const auto& url = parsed.value();
+  if (url.scheme() != "https" && url.scheme() != "wss") {
+    err_out = "Relay URL must use encrypted https or wss scheme";
+    return false;
+  }
+  const std::string_view serialized = url.as_str();
+  const size_t auth_start = url.scheme().size() + 3;
+  const size_t path_slash = serialized.find('/', auth_start);
+  const std::string_view authority =
+      (path_slash == std::string_view::npos)
+          ? serialized.substr(auth_start)
+          : serialized.substr(auth_start, path_slash - auth_start);
+  if (authority.find('@') != std::string_view::npos) {
+    err_out = "Relay URL must not include userinfo credentials";
+    return false;
+  }
+  if (url.query().has_value() || url.fragment().has_value()) {
+    err_out = "Relay URL must not include query or fragment parameters";
+    return false;
+  }
+  if (url.path().find("..") != std::string_view::npos) {
+    err_out = "Dot-segment path traversal in relay URL is not permitted";
+    return false;
+  }
+
+  // Reject all IPv4/IPv6 literals (loopback, RFC1918, cloud metadata, etc.).
+  auto dom_opt = url.domain();
+  if (!dom_opt.has_value()) {
+    err_out = "IP literal relay URLs are not permitted";
+    return false;
+  }
+  std::string_view host = *dom_opt;
+  if (!host.empty() && host.back() == '.') {
+    host.remove_suffix(1);
+  }
+  if (host.empty() || host.front() == '.' || host.back() == '.' ||
+      host.find("..") != std::string_view::npos) {
+    err_out = "Invalid domain dots in relay hostname";
+    return false;
+  }
+  if (host.find('.') == std::string_view::npos || host == "localhost" ||
+      (host.size() > 10 && host.substr(host.size() - 10) == ".localhost")) {
+    err_out = "Localhost or unqualified relay hostnames are not permitted";
+    return false;
+  }
+  for (char ch : host) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+          ch == '.' || ch == '-')) {
+      err_out = "Invalid characters in normalized relay domain";
+      return false;
+    }
+  }
+  if (const auto eff_port = url.port_or_known_default();
+      !eff_port.has_value() || *eff_port == 0) {
+    err_out = "Invalid port in relay URL";
+    return false;
+  }
+
+  out_is_official_n0 = IsOfficialN0Relay(url);
+  out_url = std::move(parsed.value());
+  return true;
+}
 
 struct GameShape {
   int rows = 8;
@@ -89,7 +296,7 @@ std::optional<DialConfig> DecodeTicket(std::string_view raw_arg,
     return std::nullopt;
   }
 
-  if (j.value("v", 0) != 1 || !j.contains("id") || !j["id"].is_string() ||
+  if (JsonGetInt(j, "v", 0) != 1 || !j.contains("id") || !j["id"].is_string() ||
       !j.contains("r") || !j["r"].is_string() || !j.contains("g") ||
       !j["g"].is_string()) {
     err_out = "Ticket missing required v=1 / id / r / g fields";
@@ -306,44 +513,69 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
   void SyncMoveHistory(const nlohmann::json& arr) {
     if (!arr.is_array()) return;
     history_.clear();
+    if (arr.size() > kMaxMoveHistoryPlies) {
+      std::fprintf(stderr, "[bot] moveHistory exceeds max plies (%zu > %zu)\n",
+                   arr.size(), kMaxMoveHistoryPlies);
+      Shutdown();
+      return;
+    }
+    history_.reserve(arr.size());
     for (const auto& item : arr) {
-      if (item.is_number_integer()) {
-        history_.push_back(item.get<int32_t>());
-      } else if (item.is_object() && item.contains("moveId") &&
-                 item["moveId"].is_number_integer()) {
-        history_.push_back(item["moveId"].get<int32_t>());
+      int32_t mv = 0;
+      if (JsonExtractInt32(item, mv)) {
+        history_.push_back(mv);
+      } else if (item.is_object()) {
+        const auto mit = item.find("moveId");
+        if (mit != item.end() && JsonExtractInt32(*mit, mv)) {
+          history_.push_back(mv);
+        }
       }
     }
   }
 
   void SyncClocks(const nlohmann::json& msg) {
-    if (!msg.contains("clocks") || !msg["clocks"].is_object()) return;
-    const auto& clk = msg["clocks"];
+    const auto cit = msg.find("clocks");
+    if (cit == msg.end() || !cit->is_object()) return;
+    const auto& clk = *cit;
     const std::string key = std::to_string(assigned_seat_);
-    if (clk.contains(key) && clk[key].is_number()) {
-      my_clock_ms_ = clk[key].get<int64_t>();
-    } else if (assigned_seat_ == 1 && clk.contains("p1Ms") &&
-               clk["p1Ms"].is_number()) {
-      my_clock_ms_ = clk["p1Ms"].get<int64_t>();
-    } else if (assigned_seat_ == 2 && clk.contains("p2Ms") &&
-               clk["p2Ms"].is_number()) {
-      my_clock_ms_ = clk["p2Ms"].get<int64_t>();
+    int64_t val = 0;
+    if (const auto it = clk.find(key);
+        it != clk.end() && JsonExtractInt64(*it, val)) {
+      my_clock_ms_ = val;
+    } else if (assigned_seat_ == 1) {
+      if (const auto it1 = clk.find("p1Ms");
+          it1 != clk.end() && JsonExtractInt64(*it1, val)) {
+        my_clock_ms_ = val;
+      }
+    } else if (assigned_seat_ == 2) {
+      if (const auto it2 = clk.find("p2Ms");
+          it2 != clk.end() && JsonExtractInt64(*it2, val)) {
+        my_clock_ms_ = val;
+      }
     }
   }
 
   void HandleMessage(const nlohmann::json& msg) {
-    const std::string type = msg.value("type", "");
+    const std::string type = JsonGetString(msg, "type", "");
+    if (type.empty()) {
+      return;
+    }
     if (type == "ROOM_SNAPSHOT" || type == "DESYNC_RESYNC" ||
         type == "REMATCH_START") {
-      match_id_ = msg.value("matchId", match_id_);
-      state_epoch_ = msg.value("stateEpoch", state_epoch_);
-      if (msg.contains("assignedSeat") && msg["assignedSeat"].is_number_integer()) {
-        assigned_seat_ = msg["assignedSeat"].get<int>();
+      match_id_ = JsonGetUint64(msg, "matchId", match_id_);
+      state_epoch_ = JsonGetUint64(msg, "stateEpoch", state_epoch_);
+      const int seat = JsonGetInt(msg, "assignedSeat", assigned_seat_);
+      if (seat >= 0 && seat <= 2) {
+        assigned_seat_ = seat;
       }
-      turn_ = msg.value("turn", 1);
-      match_ended_ = msg.value("matchEnded", false);
-      if (msg.contains("moveHistory")) {
-        SyncMoveHistory(msg["moveHistory"]);
+      const int next_turn = JsonGetInt(msg, "turn", 1);
+      if (next_turn == 1 || next_turn == 2) {
+        turn_ = next_turn;
+      }
+      match_ended_ = JsonGetBool(msg, "matchEnded", false);
+      if (const auto hit = msg.find("moveHistory"); hit != msg.end()) {
+        SyncMoveHistory(*hit);
+        if (finished_) return;
       } else if (type == "REMATCH_START") {
         history_.clear();
       }
@@ -356,14 +588,28 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
     }
 
     if (type == "MOVE_EVENT" || type == "MOVE_ACK") {
-      state_epoch_ = msg.value("stateEpoch", state_epoch_);
-      turn_ = msg.value("turn", turn_);
-      if (type == "MOVE_EVENT" && msg.contains("moveId") &&
-          msg["moveId"].is_number_integer()) {
-        const size_t wire_ply =
-            static_cast<size_t>(msg.value("ply", static_cast<int>(history_.size() + 1)));
-        if (wire_ply == history_.size() + 1) {
-          history_.push_back(msg["moveId"].get<int32_t>());
+      state_epoch_ = JsonGetUint64(msg, "stateEpoch", state_epoch_);
+      const int next_turn = JsonGetInt(msg, "turn", turn_);
+      if (next_turn == 1 || next_turn == 2) {
+        turn_ = next_turn;
+      }
+      if (type == "MOVE_EVENT") {
+        const auto mit = msg.find("moveId");
+        int32_t mv = 0;
+        if (mit != msg.end() && JsonExtractInt32(*mit, mv)) {
+          const int wire_ply_i =
+              JsonGetInt(msg, "ply", static_cast<int>(history_.size() + 1));
+          if (wire_ply_i >= 1 &&
+              static_cast<size_t>(wire_ply_i) == history_.size() + 1) {
+            if (history_.size() >= kMaxMoveHistoryPlies) {
+              std::fprintf(stderr,
+                           "[bot] move history exceeded cap (%zu); closing\n",
+                           kMaxMoveHistoryPlies);
+              Shutdown();
+              return;
+            }
+            history_.push_back(mv);
+          }
         }
       }
       SyncClocks(msg);
@@ -372,9 +618,13 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
     }
 
     if (type == "TAKEBACK_APPLIED") {
-      state_epoch_ = msg.value("stateEpoch", state_epoch_);
-      turn_ = msg.value("turn", turn_);
-      const int target_ply = msg.value("targetPly", static_cast<int>(history_.size()));
+      state_epoch_ = JsonGetUint64(msg, "stateEpoch", state_epoch_);
+      const int next_turn = JsonGetInt(msg, "turn", turn_);
+      if (next_turn == 1 || next_turn == 2) {
+        turn_ = next_turn;
+      }
+      const int target_ply =
+          JsonGetInt(msg, "targetPly", static_cast<int>(history_.size()));
       if (target_ply >= 0 && static_cast<size_t>(target_ply) <= history_.size()) {
         history_.resize(static_cast<size_t>(target_ply));
       }
@@ -387,7 +637,7 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
       SendFrame({
           {"type", "DRAW_RESPONSE"},
           {"matchId", match_id_},
-          {"offerId", msg.value("offerId", "")},
+          {"offerId", JsonGetString(msg, "offerId", "")},
           {"accept", false},
       });
       return;
@@ -397,7 +647,7 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
       SendFrame({
           {"type", "TAKEBACK_RESPONSE"},
           {"matchId", match_id_},
-          {"reqId", msg.value("reqId", "")},
+          {"reqId", JsonGetString(msg, "reqId", "")},
           {"accept", false},
       });
       return;
@@ -415,8 +665,9 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
     if (type == "MATCH_END") {
       match_ended_ = true;
       std::printf("[bot] MATCH_END reason=%s winner=%d finalPly=%d\n",
-                  msg.value("reason", "").c_str(), msg.value("winner", 0),
-                  msg.value("finalPly", static_cast<int>(history_.size())));
+                  JsonGetString(msg, "reason", "").c_str(),
+                  JsonGetInt(msg, "winner", 0),
+                  JsonGetInt(msg, "finalPly", static_cast<int>(history_.size())));
       if (!cfg_.auto_rematch) {
         Shutdown();
       }
@@ -425,9 +676,9 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
 
     if (type == "ERROR") {
       std::fprintf(stderr, "[bot] server ERROR code=%s msg=%s\n",
-                   msg.value("code", "").c_str(),
-                   msg.value("message", "").c_str());
-      if (msg.value("fatal", true)) {
+                   JsonGetString(msg, "code", "").c_str(),
+                   JsonGetString(msg, "message", "").c_str());
+      if (JsonGetBool(msg, "fatal", true)) {
         Shutdown();
       }
     }
@@ -454,6 +705,12 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
     const int64_t remaining_ms =
         my_clock_ms_ > 0 ? std::max<int64_t>(1, my_clock_ms_ - elapsed_ms) : 0;
 
+    if (history_.size() >= kMaxMoveHistoryPlies) {
+      std::fprintf(stderr, "[bot] move history reached cap (%zu); closing\n",
+                   kMaxMoveHistoryPlies);
+      Shutdown();
+      return;
+    }
     history_.push_back(*mv);
     turn_ = (assigned_seat_ == 1) ? 2 : 1;
 
@@ -567,10 +824,12 @@ int main(int argc, char** argv) {
                  peer_id_res.error().message.c_str());
     return 1;
   }
-  auto relay_res = iroh::base::RelayUrl::parse(cfg.relay_url);
-  if (relay_res.is_err()) {
-    std::fprintf(stderr, "Invalid relay URL: %s\n",
-                 relay_res.error().message.c_str());
+  iroh::base::RelayUrl validated_relay;
+  bool is_official_n0 = false;
+  std::string relay_err;
+  if (!ValidateBotRelayUrl(cfg.relay_url, validated_relay, is_official_n0,
+                           relay_err)) {
+    std::fprintf(stderr, "Invalid relay URL: %s\n", relay_err.c_str());
     return 1;
   }
 
@@ -582,14 +841,19 @@ int main(int argc, char** argv) {
   qcfg.max_concurrent_bidi_streams = 2;
   qcfg.max_concurrent_uni_streams = 0;
   qcfg.max_datagram_frame_size = 0;
+  qcfg.initial_max_stream_data = 128ULL * 1024ULL;
+  qcfg.initial_max_data = 256ULL * 1024ULL;
   qcfg.enable_0rtt = false;
 
-  auto ep_res =
+  auto ep_builder =
       iroh::endpoint::Endpoint::builder(iroh::endpoint::Preset::Empty)
-          .relay_mode(iroh::endpoint::RelayMode::custom_urls({relay_res.value()}))
+          .relay_mode(iroh::endpoint::RelayMode::custom_urls({validated_relay}))
           .net_report_config(iroh::net::net_report::NetReportConfig::minimal())
-          .transport_config(qcfg)
-          .bind(loop, http, ws);
+          .transport_config(qcfg);
+  if (is_official_n0) {
+    ep_builder.min_relay_protocol_version(iroh::relay::ProtocolVersion::V3);
+  }
+  auto ep_res = ep_builder.bind(loop, http, ws);
   if (ep_res.is_err()) {
     std::fprintf(stderr, "Endpoint::bind failed: %s\n",
                  ep_res.error().message.c_str());
@@ -598,11 +862,11 @@ int main(int argc, char** argv) {
 
   iroh::endpoint::Endpoint endpoint = std::move(ep_res.value());
   iroh::base::EndpointAddr target(peer_id_res.value());
-  target.with_relay_url(relay_res.value());
+  target.with_relay_url(validated_relay);
 
   std::printf("[bot] local_id=%s dialing host=%s via %s (game=%s)\n",
               endpoint.id().to_string().c_str(), cfg.peer_id_hex.c_str(),
-              relay_res.value().as_str().c_str(), cfg.game_id.c_str());
+              validated_relay.as_str().c_str(), cfg.game_id.c_str());
 
   int exit_code = 0;
   std::shared_ptr<NativeBotSession> session;
