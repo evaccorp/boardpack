@@ -1,0 +1,5818 @@
+// =============================================================================
+// BoardPack :: Online Multiplayer Companion (iroh-cpp v1.7.0 WASM + Protocol)
+// ALPN: /boardpack/match/1
+// Zero non-n0 external URLs; lazy-loaded only on Online click, #join=, or resume.
+// Works in both browsers (window.BoardPackOnline) and Node.js ESM/CJS tests.
+// =============================================================================
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) {
+    module.exports = api;
+  }
+  if (typeof root === 'object' && root) {
+    root.BoardPackOnline = api;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  const ALPN = '/boardpack/match/1';
+  const PROTO_VERSION = 1;
+  const MAX_FRAME_BYTES = 65536;
+  const MIN_FRAME_BYTES = 2;
+  const MAX_TICKET_CHARS = 512;
+  const MAX_SPECTATORS = 16;
+  const MAX_SPECTATOR_QUEUE_FRAMES = 64;
+  const MAX_SPECTATOR_QUEUE_BYTES = 131072;
+  const HELLO_TIMEOUT_MS = 5000;
+  const OFFER_EXPIRE_MS = 30000;
+  const PLY0_ABORT_MS = 30000;
+  const OTHELLO_AUTOPASS_DELAY_MS = 380;
+  const HOST_RELOAD_WINDOW_MS = 120000;
+  const MAX_CHAT_LEN = 280;
+  const CHAT_RING_CAP = 100;
+  const SNAPSHOT_CHAT_CAP = 40;
+  const CHAT_RATE_MAX = 5;
+  const CHAT_RATE_WINDOW_MS = 10000;
+  const MAX_DRIFT_BANK_MS = 2000;
+
+  const STORAGE_ACK_N0_HOST = 'bp_n0_host_ack_v1';
+  const STORAGE_ACK_N0_GUEST = 'bp_n0_relay_ack_v1';
+  const SESSION_KEY_PREFIX = 'bp_online_session_v1_';
+
+  const ERR_CODES = Object.freeze({
+    FRAME_SIZE: 4001,
+    HELLO_TIMEOUT: 4002,
+    DUPLICATE_HELLO: 4003,
+    SCHEMA_INVALID: 4004,
+    SESSION_SUPERSEDED: 4005,
+    RATE_LIMIT: 4006,
+    SLOW_SPECTATOR: 4007,
+    ROOM_CLOSED: 4008,
+  });
+
+  // Official n0.computer relay regions (matching iroh/net/discovery/defaults.hpp)
+  const OFFICIAL_N0_RELAYS = Object.freeze([
+    Object.freeze({
+      id: 'use1-1',
+      region: 'US East',
+      label: 'US East · use1-1',
+      host: 'use1-1.relay.n0.iroh.link',
+      url: 'https://use1-1.relay.n0.iroh.link/',
+    }),
+    Object.freeze({
+      id: 'usw1-1',
+      region: 'US West',
+      label: 'US West · usw1-1',
+      host: 'usw1-1.relay.n0.iroh.link',
+      url: 'https://usw1-1.relay.n0.iroh.link/',
+    }),
+    Object.freeze({
+      id: 'euc1-1',
+      region: 'Europe',
+      label: 'Europe · euc1-1',
+      host: 'euc1-1.relay.n0.iroh.link',
+      url: 'https://euc1-1.relay.n0.iroh.link/',
+    }),
+    Object.freeze({
+      id: 'aps1-1',
+      region: 'Asia-Pacific',
+      label: 'Asia-Pacific · aps1-1',
+      host: 'aps1-1.relay.n0.iroh.link',
+      url: 'https://aps1-1.relay.n0.iroh.link/',
+    }),
+  ]);
+
+  const STAGING_N0_REGIONS = Object.freeze({
+    'use1-1.staging-relay.n0.iroh.link': Object.freeze({
+      id: 'use1-1-staging',
+      region: 'US East (Staging)',
+      label: 'US East Staging · use1-1',
+    }),
+    'euc1-1.staging-relay.n0.iroh.link': Object.freeze({
+      id: 'euc1-1-staging',
+      region: 'Europe (Staging)',
+      label: 'Europe Staging · euc1-1',
+    }),
+  });
+
+  // Published standalone HTML filenames (matching games/BUILD.bazel)
+  const GAME_HTML_MAP = Object.freeze({
+    othello: Object.freeze({ file: 'marsv4_othello.html', title: 'Othello', R: 8, C: 8 }),
+    chess: Object.freeze({ file: 'chess_poincare130k.html', title: 'Chess', R: 8, C: 8 }),
+    go9: Object.freeze({ file: 'go9_poincare32k.html', title: 'Go 9×9', R: 9, C: 9 }),
+    hex9: Object.freeze({ file: 'hex9_poincare32k.html', title: 'Hex 9×9', R: 9, C: 9 }),
+    hex11: Object.freeze({ file: 'hex11_poincare32k.html', title: 'Hex 11×11', R: 11, C: 11 }),
+    connect4: Object.freeze({ file: 'connect4_sdk_demo.html', title: 'Connect Four', R: 6, C: 7 }),
+    tak: Object.freeze({ file: 'tak_poincare20k.html', title: 'Tak 5×5', R: 5, C: 5 }),
+    santorini: Object.freeze({ file: 'santorini_poincare20k.html', title: 'Santorini 5×5', R: 5, C: 5 }),
+  });
+
+  const CLOCK_PRESETS = Object.freeze([
+    Object.freeze({ id: 'untimed', label: 'Untimed', baseMs: 0, incMs: 0 }),
+    Object.freeze({ id: '3+2', label: '3 + 2 · Blitz', baseMs: 180000, incMs: 2000 }),
+    Object.freeze({ id: '5+3', label: '5 + 3 · Blitz', baseMs: 300000, incMs: 3000 }),
+    Object.freeze({ id: '10+5', label: '10 + 5 · Rapid', baseMs: 600000, incMs: 5000 }),
+    Object.freeze({ id: '15+10', label: '15 + 10 · Rapid', baseMs: 900000, incMs: 10000 }),
+  ]);
+
+  // ---------------------------------------------------------------------------
+  // Cryptographic, Encoding & String Sanitization Primitives
+  // ---------------------------------------------------------------------------
+  const BIDI_AND_CTRL_RE = /[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+
+  function stripUnsafeChars(s) {
+    return String(s ?? '').replace(BIDI_AND_CTRL_RE, '');
+  }
+
+  function sanitizeDisplayName(raw, fallback = 'Player') {
+    const cleaned = stripUnsafeChars(raw).replace(/\s+/g, ' ').trim();
+    if (!cleaned) return fallback;
+    return Array.from(cleaned).slice(0, 24).join('');
+  }
+
+  function sanitizeChatText(raw) {
+    const cleaned = stripUnsafeChars(raw).replace(/\r\n?/g, ' ').replace(/\n/g, ' ').trim();
+    if (!cleaned) return '';
+    return Array.from(cleaned).slice(0, MAX_CHAT_LEN).join('');
+  }
+
+  function randomHex(byteLen = 16) {
+    const buf = new Uint8Array(byteLen);
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      crypto.getRandomValues(buf);
+    } else {
+      for (let i = 0; i < byteLen; i++) buf[i] = Math.floor(Math.random() * 256);
+    }
+    let out = '';
+    for (let i = 0; i < buf.length; i++) out += buf[i].toString(16).padStart(2, '0');
+    return out;
+  }
+
+  function timingSafeEqualStr(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    if (a.length !== b.length || a.length === 0) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) diff |= (a.charCodeAt(i) ^ b.charCodeAt(i));
+    return diff === 0;
+  }
+
+  function isPlainObject(v) {
+    return typeof v === 'object' && v !== null && !Array.isArray(v) &&
+      Object.prototype.toString.call(v) === '[object Object]';
+  }
+
+  function isValidHex64(s) {
+    return typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
+  }
+
+  function isValidStateHashHex(s) {
+    return typeof s === 'string' && /^[0-9a-f]{16}$/.test(s);
+  }
+
+  function base64UrlEncodeBytes(u8) {
+    let b64 = '';
+    if (typeof Buffer !== 'undefined') {
+      b64 = Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength).toString('base64');
+    } else {
+      let bin = '';
+      for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+      b64 = btoa(bin);
+    }
+    return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function base64UrlDecodeBytes(b64url) {
+    if (typeof b64url !== 'string' || !/^[A-Za-z0-9_-]+$/.test(b64url)) {
+      throw new Error('Invalid base64url characters');
+    }
+    if (b64url.length % 4 === 1) {
+      throw new Error('Invalid base64url length');
+    }
+    const pad = b64url.length % 4 === 0 ? '' : '='.repeat(4 - (b64url.length % 4));
+    const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/') + pad;
+    if (typeof Buffer !== 'undefined') {
+      return new Uint8Array(Buffer.from(b64, 'base64'));
+    }
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Relay URL Validation & Official n0 Allowlist (Matches C++ RelayUrl::parse)
+  // ---------------------------------------------------------------------------
+  const N0_RELAY_HOST_RE = /^([a-z0-9]{2,16}-[0-9]{1,4})\.(staging-)?relay\.n0\.iroh\.link$/;
+  const IPV4_DOTTED_RE = /^\d+\.\d+\.\d+\.\d+$/;
+
+  function classifyRelayRegion(hostname) {
+    const h = String(hostname || '').toLowerCase().replace(/\.$/, '');
+    for (const r of OFFICIAL_N0_RELAYS) {
+      if (r.host === h) return r;
+    }
+    if (Object.prototype.hasOwnProperty.call(STAGING_N0_REGIONS, h)) {
+      return STAGING_N0_REGIONS[h];
+    }
+    const m = h.match(N0_RELAY_HOST_RE);
+    if (m) {
+      const code = m[1];
+      const prefix = code.slice(0, 3);
+      const area = prefix === 'use' ? 'US East'
+        : prefix === 'usw' ? 'US West'
+        : prefix === 'euc' || prefix === 'euw' ? 'Europe'
+        : prefix === 'aps' || prefix === 'apn' ? 'Asia-Pacific'
+        : 'Global';
+      const stg = m[2] ? ' (Staging)' : '';
+      return { id: code, region: area + stg, label: `${area}${stg} · ${code}`, host: h };
+    }
+    return null;
+  }
+
+  function validateRelayUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') {
+      return { ok: false, error: 'Relay URL must be a string.' };
+    }
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.length > 256) {
+      return { ok: false, error: 'Relay URL is empty or exceeds 256 chars.' };
+    }
+    // Block backslashes and control/whitespace chars before WHATWG URL parsing
+    // so authority splitting matches RFC 3986 / C++ RelayUrl::parse identically.
+    for (let i = 0; i < trimmed.length; i++) {
+      const c = trimmed.charCodeAt(i);
+      if (c <= 0x20 || c === 0x7F || trimmed[i] === '\\') {
+        return { ok: false, error: 'Relay URL contains forbidden characters.' };
+      }
+    }
+    let u;
+    try {
+      u = new URL(trimmed);
+    } catch (_) {
+      return { ok: false, error: 'Malformed relay URL.' };
+    }
+    if (u.protocol !== 'https:' && u.protocol !== 'wss:') {
+      return { ok: false, error: 'Relay URL must use encrypted https or wss.' };
+    }
+    if (u.username !== '' || u.password !== '') {
+      return { ok: false, error: 'Relay URL must not include user credentials.' };
+    }
+    if (u.search !== '' || u.hash !== '') {
+      return { ok: false, error: 'Relay URL must not include query or fragment parameters.' };
+    }
+    const rawHost = u.hostname.toLowerCase();
+    if (!rawHost || rawHost.startsWith('[') || rawHost.includes(':')) {
+      return { ok: false, error: 'IP literal relay URLs are not permitted.' };
+    }
+    // Normalize at most ONE trailing dot (matching codec.cc ParsedUrl::sni_host)
+    const hostNorm = rawHost.endsWith('.') ? rawHost.slice(0, -1) : rawHost;
+    if (!hostNorm || hostNorm.startsWith('.') || hostNorm.endsWith('.') || hostNorm.includes('..')) {
+      return { ok: false, error: 'Invalid domain dots in relay hostname.' };
+    }
+    if (IPV4_DOTTED_RE.test(hostNorm)) {
+      return { ok: false, error: 'IPv4 literal relay URLs are not permitted.' };
+    }
+    if (!hostNorm.includes('.') || hostNorm === 'localhost' || hostNorm.endsWith('.localhost')) {
+      return { ok: false, error: 'Localhost or unqualified relay hostnames are not permitted.' };
+    }
+    if (!/^[a-z0-9.-]+$/.test(hostNorm)) {
+      return { ok: false, error: 'Invalid characters in normalized relay domain.' };
+    }
+    if (u.pathname.includes('..') || rawUrl.includes('/..')) {
+      return { ok: false, error: 'Dot-segment path traversal in relay URL is not permitted.' };
+    }
+    const portStr = u.port;
+    if (portStr !== '') {
+      const pNum = Number(portStr);
+      if (!Number.isInteger(pNum) || pNum < 1 || pNum > 65535) {
+        return { ok: false, error: 'Invalid port in relay URL.' };
+      }
+    }
+    const canonPath = u.pathname.endsWith('/') ? u.pathname : (u.pathname + '/');
+    const schemeSep = 'https:' + '//';
+    const canonicalUrl = schemeSep + hostNorm + (portStr ? ':' + portStr : '') + canonPath;
+
+    const n0Match = hostNorm.match(N0_RELAY_HOST_RE);
+    const isOfficialN0 = Boolean(n0Match && portStr === '' && u.pathname === '/');
+    const isStagingN0 = Boolean(isOfficialN0 && n0Match[2]);
+    const regionInfo = isOfficialN0 ? classifyRelayRegion(hostNorm) : null;
+
+    return {
+      ok: true,
+      canonicalUrl,
+      hostname: hostNorm,
+      port: portStr,
+      pathname: canonPath,
+      isOfficialN0,
+      isStagingN0,
+      regionInfo,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Self-Contained Invite Ticket Codec (bp1_<base64url(JSON)>)
+  // ---------------------------------------------------------------------------
+  function validateClockSpec(clk) {
+    if (clk === null || clk === undefined) {
+      return { ok: true, clockCfg: { baseMs: 0, incMs: 0 } };
+    }
+    if (!isPlainObject(clk)) {
+      return { ok: false, error: 'Invalid clock configuration object.' };
+    }
+    const baseMs = clk.baseMs === undefined ? 0 : clk.baseMs;
+    const incMs = clk.incMs === undefined ? 0 : clk.incMs;
+    if (!Number.isSafeInteger(baseMs) || !Number.isSafeInteger(incMs)) {
+      return { ok: false, error: 'Clock values must be safe integers.' };
+    }
+    if (baseMs !== 0 && (baseMs < 10000 || baseMs > 10800000)) {
+      return { ok: false, error: 'Clock base time must be 0 or between 10s and 3h.' };
+    }
+    if (incMs < 0 || incMs > 180000 || (baseMs === 0 && incMs > 0)) {
+      return { ok: false, error: 'Clock increment must be between 0s and 180s.' };
+    }
+    return { ok: true, clockCfg: { baseMs, incMs } };
+  }
+
+  function formatClockSpecLabel(clockCfg) {
+    if (!clockCfg || !clockCfg.baseMs) return 'Untimed';
+    const mins = clockCfg.baseMs / 60000;
+    const minStr = Number.isInteger(mins) ? String(mins) : mins.toFixed(1);
+    const incSec = Math.round((clockCfg.incMs || 0) / 1000);
+    return `${minStr} + ${incSec}`;
+  }
+
+  function encodeTicket(spec) {
+    if (!isPlainObject(spec)) throw new Error('Ticket spec must be an object');
+    const g = String(spec.g || '').toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(GAME_HTML_MAP, g)) {
+      throw new Error('Unknown gameId in ticket: ' + g);
+    }
+    const id = String(spec.id || '').toLowerCase();
+    if (!isValidHex64(id)) throw new Error('Ticket EndpointId must be 64 hex chars');
+    const rv = validateRelayUrl(spec.r);
+    if (!rv.ok) throw new Error('Invalid ticket relay URL: ' + rv.error);
+    const cv = validateClockSpec(spec.clk);
+    if (!cv.ok) throw new Error(cv.error);
+
+    const pol = spec.pol === 'open' ? 'open' : 'fair';
+    const payload = {
+      v: 1,
+      g,
+      id,
+      r: rv.canonicalUrl,
+    };
+    if (rv.isOfficialN0 && spec.pk !== 0) payload.pk = 1;
+    if (spec.host) payload.host = sanitizeDisplayName(spec.host, 'Host');
+    payload.pol = pol;
+    if (spec.spec === 0 || spec.allowSpectators === false) payload.spec = 0;
+    else payload.spec = 1;
+    if (spec.ai === 0 || spec.allowAiSeats === false) payload.ai = 0;
+    if (cv.clockCfg.baseMs > 0) {
+      payload.clk = { baseMs: cv.clockCfg.baseMs, incMs: cv.clockCfg.incMs };
+    }
+    const utf8 = new TextEncoder().encode(JSON.stringify(payload));
+    const token = 'bp1_' + base64UrlEncodeBytes(utf8);
+    if (token.length > MAX_TICKET_CHARS) {
+      throw new Error('Encoded ticket exceeds MAX_TICKET_CHARS');
+    }
+    return token;
+  }
+
+  function extractTicketToken(rawInput) {
+    if (typeof rawInput !== 'string') return { ok: false, error: 'Ticket must be a string.' };
+    const s = rawInput.trim();
+    if (!s) return { ok: false, error: 'Empty invite ticket.' };
+    // Explicitly reject query-string tickets (?room= / ?join=) to prevent URL log leaks
+    if (/[?&](?:room|join|ticket)=/i.test(s) && !/#join=/.test(s)) {
+      return { ok: false, error: 'Query-string invite links are rejected for privacy; use #join= fragments.' };
+    }
+    let candidate = s;
+    const hashIdx = s.indexOf('#join=');
+    if (hashIdx >= 0) {
+      candidate = s.slice(hashIdx + 6);
+      const ampIdx = candidate.indexOf('&');
+      if (ampIdx >= 0) candidate = candidate.slice(0, ampIdx);
+      try { candidate = decodeURIComponent(candidate); } catch (_) {}
+    } else if (s.startsWith('#')) {
+      return { ok: false, error: 'Unrecognized URL fragment (expected #join=bp1_...).' };
+    }
+    if (candidate.length > MAX_TICKET_CHARS) {
+      return { ok: false, error: `Ticket exceeds maximum length (${MAX_TICKET_CHARS} chars).` };
+    }
+    const m = candidate.match(/^bp1_([A-Za-z0-9_-]{20,508})$/);
+    if (!m) {
+      return { ok: false, error: 'Malformed ticket token (expected bp1_...).' };
+    }
+    return { ok: true, token: candidate, b64: m[1] };
+  }
+
+  function decodeTicket(rawInput) {
+    const ext = extractTicketToken(rawInput);
+    if (!ext.ok) return ext;
+    let rawJson;
+    try {
+      const bytes = base64UrlDecodeBytes(ext.b64);
+      rawJson = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch (_) {
+      return { ok: false, error: 'Invalid base64url or UTF-8 in invite ticket.' };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch (_) {
+      return { ok: false, error: 'Malformed JSON inside invite ticket.' };
+    }
+    if (!isPlainObject(parsed)) {
+      return { ok: false, error: 'Ticket payload must be a JSON object.' };
+    }
+    if (parsed.v !== 1) {
+      return { ok: false, error: `Unsupported ticket protocol version: ${String(parsed.v)}` };
+    }
+    const g = typeof parsed.g === 'string' ? parsed.g.toLowerCase() : '';
+    if (!Object.prototype.hasOwnProperty.call(GAME_HTML_MAP, g)) {
+      return { ok: false, error: 'Unknown game identifier in ticket.' };
+    }
+    const id = typeof parsed.id === 'string' ? parsed.id.toLowerCase() : '';
+    if (!isValidHex64(id)) {
+      return { ok: false, error: 'Invalid 64-char hex EndpointId in ticket.' };
+    }
+    const relayCheck = validateRelayUrl(parsed.r);
+    if (!relayCheck.ok) {
+      return { ok: false, error: `Invalid relay URL in ticket: ${relayCheck.error}` };
+    }
+    if (parsed.pol !== undefined && parsed.pol !== 'fair' && parsed.pol !== 'open') {
+      return { ok: false, error: 'Invalid Fair Play policy in ticket.' };
+    }
+    const clkCheck = validateClockSpec(parsed.clk);
+    if (!clkCheck.ok) {
+      return { ok: false, error: clkCheck.error };
+    }
+
+    // Construct a fresh prototype-clean object with strictly allowlisted keys
+    const ticket = {
+      token: ext.token,
+      v: 1,
+      gameId: g,
+      gameInfo: GAME_HTML_MAP[g],
+      endpointId: id,
+      relayUrl: relayCheck.canonicalUrl,
+      relayHost: relayCheck.hostname,
+      isOfficialN0: relayCheck.isOfficialN0,
+      isStagingN0: relayCheck.isStagingN0,
+      regionInfo: relayCheck.regionInfo,
+      enablePkarr: Boolean(relayCheck.isOfficialN0 && parsed.pk === 1),
+      hostName: sanitizeDisplayName(parsed.host, 'Host'),
+      policy: parsed.pol === 'open' ? 'open' : 'fair',
+      allowSpectators: parsed.spec === 0 ? false : true,
+      allowAiSeats: parsed.ai === 0 ? false : true,
+      clockCfg: clkCheck.clockCfg,
+    };
+    return { ok: true, ticket };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Length-Prefixed Binary Framing (uint32be + UTF-8 JSON, 2 <= len <= 65536)
+  // ---------------------------------------------------------------------------
+  class ProtocolFrameError extends Error {
+    constructor(code, appCode, message) {
+      super(message);
+      this.name = 'ProtocolFrameError';
+      this.code = code;
+      this.appCode = appCode;
+    }
+  }
+
+  function encodeFrame(msgObj) {
+    if (!isPlainObject(msgObj) || typeof msgObj.type !== 'string') {
+      throw new ProtocolFrameError('SCHEMA_INVALID', ERR_CODES.SCHEMA_INVALID, 'Frame must be a JSON object with string type');
+    }
+    const payload = new TextEncoder().encode(JSON.stringify(msgObj));
+    if (payload.byteLength < MIN_FRAME_BYTES || payload.byteLength > MAX_FRAME_BYTES) {
+      throw new ProtocolFrameError(
+        'FRAME_SIZE',
+        ERR_CODES.FRAME_SIZE,
+        `Encoded frame size ${payload.byteLength} out of bounds [${MIN_FRAME_BYTES}, ${MAX_FRAME_BYTES}]`
+      );
+    }
+    // Single contiguous buffer so writeAll transmits [4B uint32be || payload] atomically
+    const frame = new Uint8Array(4 + payload.byteLength);
+    new DataView(frame.buffer).setUint32(0, payload.byteLength >>> 0, false);
+    frame.set(payload, 4);
+    return frame;
+  }
+
+  function validateFrameLength(header4Bytes) {
+    if (!(header4Bytes instanceof Uint8Array) || header4Bytes.byteLength !== 4) {
+      throw new ProtocolFrameError('FRAME_SIZE', ERR_CODES.FRAME_SIZE, 'Expected 4-byte uint32be frame header');
+    }
+    const dv = new DataView(header4Bytes.buffer, header4Bytes.byteOffset, 4);
+    const len = dv.getUint32(0, false) >>> 0;
+    if (len < MIN_FRAME_BYTES || len > MAX_FRAME_BYTES) {
+      throw new ProtocolFrameError(
+        'FRAME_SIZE',
+        ERR_CODES.FRAME_SIZE,
+        `Inbound uint32be frame length ${len} violates bounds [${MIN_FRAME_BYTES}, ${MAX_FRAME_BYTES}]`
+      );
+    }
+    return len;
+  }
+
+  async function readNextFrame(stream) {
+    const hdr = await stream.readExact(4);
+    // Validate BEFORE calling stream.readExact(len) to prevent OOM reserve()
+    const len = validateFrameLength(hdr);
+    const body = await stream.readExact(len);
+    if (!(body instanceof Uint8Array) || body.byteLength !== len) {
+      throw new ProtocolFrameError('FRAME_SIZE', ERR_CODES.FRAME_SIZE, 'Truncated frame payload');
+    }
+    let jsonText;
+    try {
+      jsonText = new TextDecoder('utf-8', { fatal: true }).decode(body);
+    } catch (_) {
+      throw new ProtocolFrameError('SCHEMA_INVALID', ERR_CODES.SCHEMA_INVALID, 'Invalid UTF-8 in frame');
+    }
+    let obj;
+    try {
+      obj = JSON.parse(jsonText);
+    } catch (_) {
+      throw new ProtocolFrameError('SCHEMA_INVALID', ERR_CODES.SCHEMA_INVALID, 'Malformed JSON in frame');
+    }
+    if (!isPlainObject(obj) || typeof obj.type !== 'string' || obj.type.length > 48) {
+      throw new ProtocolFrameError('SCHEMA_INVALID', ERR_CODES.SCHEMA_INVALID, 'Frame JSON missing valid type');
+    }
+    return obj;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Drift-Bank Self-Reported Turn Clocks (TurnClockAuthority)
+  // ---------------------------------------------------------------------------
+  class TurnClockAuthority {
+    constructor(clockCfg = { baseMs: 0, incMs: 0 }, clockSource = null) {
+      const baseMs = Number.isSafeInteger(clockCfg?.baseMs) && clockCfg.baseMs > 0 ? clockCfg.baseMs : 0;
+      const incMs = baseMs > 0 && Number.isSafeInteger(clockCfg?.incMs) && clockCfg.incMs >= 0 ? clockCfg.incMs : 0;
+      this.baseMs = baseMs;
+      this.incMs = incMs;
+      this._nowMono = clockSource?.nowMono || (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
+      this._nowWall = clockSource?.nowWall || (() => Date.now());
+
+      this.remainingMs = { 1: baseMs, 2: baseMs };
+      this.driftBankMs = { 1: MAX_DRIFT_BANK_MS, 2: MAX_DRIFT_BANK_MS };
+      this.activeSeat = 1;
+      this.running = false; // Starts at ply === 1 after P1 makes opening move
+      this.ended = false;
+      this.turnStartMono = this._nowMono();
+      this.turnStartWallMs = this._nowWall();
+      this.plySnapshots = new Map();
+      this.plySnapshots.set(0, { rem1: baseMs, rem2: baseMs, incSeat: 0, incMs: 0 });
+    }
+
+    isTimed() {
+      return this.baseMs > 0;
+    }
+
+    reset() {
+      this.remainingMs = { 1: this.baseMs, 2: this.baseMs };
+      this.driftBankMs = { 1: MAX_DRIFT_BANK_MS, 2: MAX_DRIFT_BANK_MS };
+      this.activeSeat = 1;
+      this.running = false;
+      this.ended = false;
+      this.turnStartMono = this._nowMono();
+      this.turnStartWallMs = this._nowWall();
+      this.plySnapshots.clear();
+      this.plySnapshots.set(0, { rem1: this.baseMs, rem2: this.baseMs, incSeat: 0, incMs: 0 });
+    }
+
+    // OS-sleep safe elapsed time: catches mobile/laptop sleep where performance.now() pauses
+    getCurrentTurnElapsedMs() {
+      if (!this.isTimed() || !this.running || this.ended) return 0;
+      const dMono = this._nowMono() - this.turnStartMono;
+      const dWall = this._nowWall() - this.turnStartWallMs;
+      return Math.max(0, Math.round(Math.max(dMono, dWall)));
+    }
+
+    getLiveRemainingMs(seat) {
+      if (!this.isTimed()) return 0;
+      const base = this.remainingMs[seat] ?? 0;
+      if (!this.running || this.ended || this.activeSeat !== seat) return base;
+      return Math.max(0, base - this.getCurrentTurnElapsedMs());
+    }
+
+    snapshot() {
+      return {
+        timed: this.isTimed(),
+        baseMs: this.baseMs,
+        incMs: this.incMs,
+        p1Ms: this.getLiveRemainingMs(1),
+        p2Ms: this.getLiveRemainingMs(2),
+        activeSeat: this.activeSeat,
+        running: this.running && !this.ended,
+      };
+    }
+
+    loadFromWireSnapshot(wireSnap) {
+      if (!wireSnap || !wireSnap.timed) {
+        this.baseMs = 0;
+        this.incMs = 0;
+        this.running = false;
+        return;
+      }
+      this.baseMs = Math.max(0, Math.round(wireSnap.baseMs || 0));
+      this.incMs = Math.max(0, Math.round(wireSnap.incMs || 0));
+      this.remainingMs[1] = Math.max(0, Math.round(wireSnap.p1Ms ?? this.baseMs));
+      this.remainingMs[2] = Math.max(0, Math.round(wireSnap.p2Ms ?? this.baseMs));
+      this.activeSeat = wireSnap.activeSeat === 2 ? 2 : 1;
+      this.running = Boolean(wireSnap.running);
+      this.turnStartMono = this._nowMono();
+      this.turnStartWallMs = this._nowWall();
+    }
+
+    pauseBetweenAutoPass() {
+      this.turnStartMono = this._nowMono();
+      this.turnStartWallMs = this._nowWall();
+    }
+
+    startTurnFor(nextSeat) {
+      this.activeSeat = nextSeat === 2 ? 2 : 1;
+      this.turnStartMono = this._nowMono();
+      this.turnStartWallMs = this._nowWall();
+    }
+
+    compensateHostReloadDowntime(downtimeMs) {
+      const dt = Math.max(0, Math.round(downtimeMs || 0));
+      if (dt > 0) {
+        this.turnStartMono += dt;
+        this.turnStartWallMs += dt;
+      }
+    }
+
+    getAuthoritativeFlagDelayMs(seat, isRemoteSeat, rttUs = 100000) {
+      if (!this.isTimed() || !this.running || this.ended) return null;
+      const rem = this.getLiveRemainingMs(seat);
+      if (!isRemoteSeat) return Math.max(1, rem);
+      const rttMs = Math.min(3000, Math.max(0, Math.round((rttUs || 0) / 1000)));
+      const graceMs = Math.min(1000, Math.max(250, Math.round(rttMs * 1.5)));
+      return Math.max(1, rem + graceMs);
+    }
+
+    applyMove(plyIndex, seat, nextSeat, opts = {}) {
+      const isAutoPass = Boolean(opts.isAutoPass);
+      const isRemote = Boolean(opts.isRemote);
+      const rttUs = opts.rttUs >>> 0;
+
+      if (!this.isTimed()) {
+        this.activeSeat = nextSeat;
+        return { flagged: false, effectiveElapsedMs: 0, snapshot: this.snapshot() };
+      }
+
+      // Record pre-move snapshot at plyIndex before mutating
+      this.plySnapshots.set(plyIndex, {
+        rem1: this.remainingMs[1],
+        rem2: this.remainingMs[2],
+        incSeat: 0,
+        incMs: 0,
+      });
+
+      // Ply 0 opening move: 0 deduction, 0 increment, starts the running match clock!
+      if (plyIndex === 0 || !this.running) {
+        this.running = true;
+        this.startTurnFor(nextSeat);
+        this.plySnapshots.set(plyIndex + 1, {
+          rem1: this.remainingMs[1],
+          rem2: this.remainingMs[2],
+          incSeat: 0,
+          incMs: 0,
+        });
+        return { flagged: false, effectiveElapsedMs: 0, snapshot: this.snapshot() };
+      }
+
+      // Othello forced autoPass (-1): 0 ms deducted and 0 ms Fischer increment added!
+      if (isAutoPass) {
+        this.startTurnFor(nextSeat);
+        this.plySnapshots.set(plyIndex + 1, {
+          rem1: this.remainingMs[1],
+          rem2: this.remainingMs[2],
+          incSeat: 0,
+          incMs: 0,
+        });
+        return { flagged: false, effectiveElapsedMs: 0, snapshot: this.snapshot() };
+      }
+
+      const hostElapsedMs = opts.hostElapsedMs !== undefined
+        ? Math.max(0, Math.round(opts.hostElapsedMs))
+        : this.getCurrentTurnElapsedMs();
+
+      let effectiveElapsedMs = hostElapsedMs;
+      if (isRemote) {
+        const rttMs = Math.min(3000, Math.max(0, Math.round(rttUs / 1000)));
+        const expectedMs = Math.max(0, hostElapsedMs - rttMs);
+        const reportedValid = Number.isSafeInteger(opts.reportedElapsedMs) && opts.reportedElapsedMs >= 0;
+        const reported = reportedValid ? opts.reportedElapsedMs : hostElapsedMs;
+
+        if (reported >= expectedMs) {
+          effectiveElapsedMs = Math.min(reported, hostElapsedMs + 1000);
+        } else {
+          const shortfall = expectedMs - reported;
+          const perMoveJitterCap = Math.min(600, Math.max(150, Math.round(rttMs * 0.5 + 120)));
+          const jitterCandidate = Math.min(shortfall, perMoveJitterCap);
+          const coveredByBank = Math.min(jitterCandidate, this.driftBankMs[seat]);
+          this.driftBankMs[seat] -= coveredByBank;
+          effectiveElapsedMs = expectedMs - coveredByBank;
+        }
+      }
+
+      // Check flag BEFORE adding Fischer increment!
+      const afterDeduct = this.remainingMs[seat] - effectiveElapsedMs;
+      if (afterDeduct <= 0) {
+        this.remainingMs[seat] = 0;
+        this.running = false;
+        this.ended = true;
+        return { flagged: true, effectiveElapsedMs, snapshot: this.snapshot() };
+      }
+
+      this.remainingMs[seat] = afterDeduct + this.incMs;
+      const preEntry = this.plySnapshots.get(plyIndex);
+      if (preEntry) {
+        preEntry.incSeat = seat;
+        preEntry.incMs = this.incMs;
+      }
+
+      if (opts.holdNextTurnStart) {
+        this.activeSeat = nextSeat;
+        this.pauseBetweenAutoPass();
+      } else {
+        this.startTurnFor(nextSeat);
+      }
+
+      this.plySnapshots.set(plyIndex + 1, {
+        rem1: this.remainingMs[1],
+        rem2: this.remainingMs[2],
+        incSeat: 0,
+        incMs: 0,
+      });
+
+      return { flagged: false, effectiveElapsedMs, snapshot: this.snapshot() };
+    }
+
+    // Anti-increment-farming takeback clock restoration
+    restoreOnTakeback(currentPly, targetPly, targetTurnSeat) {
+      if (!this.isTimed()) {
+        this.activeSeat = targetTurnSeat;
+        return this.snapshot();
+      }
+      const cur1 = this.getLiveRemainingMs(1);
+      const cur2 = this.getLiveRemainingMs(2);
+      let undoneInc1 = 0;
+      let undoneInc2 = 0;
+      for (let p = targetPly; p < currentPly; p++) {
+        const entry = this.plySnapshots.get(p);
+        if (entry) {
+          if (entry.incSeat === 1) undoneInc1 += entry.incMs;
+          else if (entry.incSeat === 2) undoneInc2 += entry.incMs;
+        }
+        if (p > targetPly) this.plySnapshots.delete(p);
+      }
+      const snapTarget = this.plySnapshots.get(targetPly) || { rem1: this.baseMs, rem2: this.baseMs };
+      const floorMs = targetPly === 0 ? this.baseMs : 1000;
+      this.remainingMs[1] = Math.max(
+        Math.min(floorMs, cur1),
+        Math.min(Math.max(0, cur1 - undoneInc1), snapTarget.rem1)
+      );
+      this.remainingMs[2] = Math.max(
+        Math.min(floorMs, cur2),
+        Math.min(Math.max(0, cur2 - undoneInc2), snapTarget.rem2)
+      );
+      const cleanEntry = this.plySnapshots.get(targetPly);
+      if (cleanEntry) {
+        cleanEntry.incSeat = 0;
+        cleanEntry.incMs = 0;
+      }
+      if (targetPly === 0) {
+        this.running = false;
+        this.activeSeat = 1;
+        this.turnStartMono = this._nowMono();
+        this.turnStartWallMs = this._nowWall();
+      } else {
+        this.running = true;
+        this.startTurnFor(targetTurnSeat);
+      }
+      return this.snapshot();
+    }
+
+    stop() {
+      if (this.isTimed() && this.running && !this.ended) {
+        this.remainingMs[this.activeSeat] = this.getLiveRemainingMs(this.activeSeat);
+      }
+      this.running = false;
+      this.ended = true;
+    }
+  }
+
+  function formatClockMs(ms) {
+    const clamped = Math.max(0, Math.round(ms || 0));
+    if (clamped < 10000) {
+      const tenths = Math.floor(clamped / 100);
+      return `0:${String(Math.floor(tenths / 10)).padStart(2, '0')}.${tenths % 10}`;
+    }
+    const totalSec = Math.ceil(clamped / 1000);
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Two-Channel Fair Play Chat Store (FairPlayChatStore)
+  // ---------------------------------------------------------------------------
+  class FairPlayChatStore {
+    constructor(policy = 'fair', nowFn = () => Date.now()) {
+      this.policy = policy === 'open' ? 'open' : 'fair';
+      this._now = nowFn;
+      this.matchChat = [];
+      this.spectatorChat = [];
+      this._rateBuckets = new Map(); // peerKey -> number[] timestamps
+      this._nextMsgId = 1;
+    }
+
+    resetForRematch() {
+      // Clear spectator analysis lounge so Game 1 engine chatter doesn't carry into Game 2
+      this.spectatorChat = [];
+    }
+
+    loadPersisted(matchChat, spectatorChat) {
+      this.matchChat = Array.isArray(matchChat) ? matchChat.slice(-CHAT_RING_CAP) : [];
+      this.spectatorChat = Array.isArray(spectatorChat) ? spectatorChat.slice(-CHAT_RING_CAP) : [];
+    }
+
+    checkRateLimit(peerKey) {
+      const now = this._now();
+      let arr = this._rateBuckets.get(peerKey);
+      if (!arr) {
+        arr = [];
+        this._rateBuckets.set(peerKey, arr);
+      }
+      while (arr.length > 0 && now - arr[0] > CHAT_RATE_WINDOW_MS) {
+        arr.shift();
+      }
+      if (arr.length >= CHAT_RATE_MAX) {
+        return false;
+      }
+      arr.push(now);
+      return true;
+    }
+
+    acceptIncomingChat(peerMeta, rawChannel, rawText, matchId, matchEnded) {
+      if (!this.checkRateLimit(peerMeta.rateKey)) {
+        return { ok: false, code: 'CHAT_RATE_LIMIT', error: 'Sending messages too quickly (max 5 per 10s).' };
+      }
+      const text = sanitizeChatText(rawText);
+      if (!text) {
+        return { ok: false, code: 'CHAT_EMPTY', error: 'Empty chat message.' };
+      }
+
+      let channel = 'match';
+      if (this.policy === 'fair') {
+        if (peerMeta.role === 'spectator') {
+          if (!matchEnded && rawChannel === 'match') {
+            return { ok: false, code: 'CHAT_FORBIDDEN', error: 'Spectators cannot post in Match Chat during a live Fair Play match.' };
+          }
+          channel = matchEnded && rawChannel === 'match' ? 'match' : 'spectator';
+        } else {
+          // Live Fair Play player can only post in match channel until game over
+          channel = (matchEnded && rawChannel === 'spectator') ? 'spectator' : 'match';
+        }
+      } else {
+        channel = 'match';
+      }
+
+      const entry = {
+        id: this._nextMsgId++,
+        matchId,
+        channel,
+        from: sanitizeDisplayName(peerMeta.name, peerMeta.role === 'spectator' ? 'Spectator' : 'Player'),
+        role: peerMeta.role === 'spectator' ? 'spectator' : 'player',
+        seat: peerMeta.seat || 0,
+        text,
+        ts: this._now(),
+      };
+
+      const targetBuf = channel === 'spectator' ? this.spectatorChat : this.matchChat;
+      targetBuf.push(entry);
+      if (targetBuf.length > CHAT_RING_CAP) {
+        targetBuf.splice(0, targetBuf.length - CHAT_RING_CAP);
+      }
+
+      const forwardToPlayers = !(this.policy === 'fair' && !matchEnded && channel === 'spectator');
+      return { ok: true, entry, forwardToPlayers, forwardToSpectators: true };
+    }
+
+    buildSnapshotForRole(role, matchEnded) {
+      const mChat = this.matchChat.slice(-SNAPSHOT_CHAT_CAP);
+      const canSeeSpectator = (this.policy === 'open') || Boolean(matchEnded) || (role === 'spectator');
+      const sChat = canSeeSpectator ? this.spectatorChat.slice(-SNAPSHOT_CHAT_CAP) : [];
+      return { matchChat: mChat, spectatorChat: sChat };
+    }
+
+    buildUnlockPayload() {
+      return this.spectatorChat.slice(-SNAPSHOT_CHAT_CAP);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Othello-Safe Takeback Target Ply Helper
+  // ---------------------------------------------------------------------------
+  function computeTakebackTargetPly(moveHistory, requesterSeat) {
+    if (!Array.isArray(moveHistory) || moveHistory.length === 0) return -1;
+    for (let i = moveHistory.length - 1; i >= 0; i--) {
+      const h = moveHistory[i];
+      if (h && h.side === requesterSeat && h.moveId !== -1) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  function mapSeatKind(seatType) {
+    if (seatType === 'builtin_ai') return 'builtin_ai';
+    if (seatType === 'worker_bot') return 'worker_bot';
+    if (seatType === 'native_bot') return 'remote';
+    return 'human';
+  }
+
+  function badgeForSeatType(seatType) {
+    if (seatType === 'builtin_ai') return '🤖 BoardPack AI';
+    if (seatType === 'worker_bot') return '⚙ Worker Bot';
+    if (seatType === 'native_bot') return '🤖 Native Bot';
+    return '';
+  }
+
+  function normalizeWinner(gameWinner) {
+    // Normalizes Tak C internal winner === 3 (draw) to canonical 0
+    return (gameWinner === 1 || gameWinner === 2) ? gameWinner : 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Transport 1: MockBroadcastTransport (?net=mock & Deterministic Node Tests)
+  // ---------------------------------------------------------------------------
+  const mockProcessHub = {
+    endpoints: new Map(), // endpointIdHex -> MockEndpoint
+    listeners: new Set(),
+  };
+
+  function deriveMockEndpointIdFromSecret(secretKeyHex) {
+    // Deterministic 64-hex public ID derived from 64-hex secret key so Host/Guest
+    // sessionStorage reload re-binds the exact same EndpointId!
+    let h0 = 0x6a09e667 >>> 0, h1 = 0xbb67ae85 >>> 0, h2 = 0x3c6ef372 >>> 0, h3 = 0xa54ff53a >>> 0;
+    let h4 = 0x510e527f >>> 0, h5 = 0x9b05688c >>> 0, h6 = 0x1f83d9ab >>> 0, h7 = 0x5be0cd19 >>> 0;
+    for (let i = 0; i < secretKeyHex.length; i++) {
+      const c = secretKeyHex.charCodeAt(i);
+      h0 = Math.imul(h0 ^ c, 0x85ebca6b) >>> 0;
+      h1 = Math.imul(h1 ^ (h0 >>> 13), 0xc2b2ae35) >>> 0;
+      h2 = Math.imul(h2 ^ (c * 17), 0x27d4eb2f) >>> 0;
+      h3 = Math.imul(h3 ^ (h2 >>> 15), 0x165667b1) >>> 0;
+      h4 = Math.imul(h4 ^ (c + i), 0x85ebca6b) >>> 0;
+      h5 = Math.imul(h5 ^ (h4 >>> 11), 0xc2b2ae35) >>> 0;
+      h6 = Math.imul(h6 ^ (c * 31 + i), 0x27d4eb2f) >>> 0;
+      h7 = Math.imul(h7 ^ (h6 >>> 16), 0x165667b1) >>> 0;
+    }
+    return [h0, h1, h2, h3, h4, h5, h6, h7].map((x) => (x >>> 0).toString(16).padStart(8, '0')).join('');
+  }
+
+  class MockByteQueue {
+    constructor() {
+      this._chunks = [];
+      this._total = 0;
+      this._eof = false;
+      this._closedErr = null;
+      this._waiter = null;
+    }
+
+    push(u8) {
+      if (this._eof || this._closedErr) return;
+      if (u8 && u8.byteLength > 0) {
+        this._chunks.push(new Uint8Array(u8));
+        this._total += u8.byteLength;
+      }
+      this._pump();
+    }
+
+    finish() {
+      this._eof = true;
+      this._pump();
+    }
+
+    abort(err) {
+      if (this._closedErr) return;
+      this._closedErr = err || new Error('Stream closed');
+      this._pump();
+    }
+
+    readExact(n) {
+      if (!Number.isInteger(n) || n <= 0 || n > MAX_FRAME_BYTES) {
+        return Promise.reject(new ProtocolFrameError('FRAME_SIZE', ERR_CODES.FRAME_SIZE, `Invalid readExact(${n})`));
+      }
+      return new Promise((resolve, reject) => {
+        this._waiter = { n, resolve, reject };
+        this._pump();
+      });
+    }
+
+    _pump() {
+      if (!this._waiter) return;
+      const w = this._waiter;
+      if (this._total >= w.n) {
+        this._waiter = null;
+        const out = new Uint8Array(w.n);
+        let copied = 0;
+        while (copied < w.n) {
+          const head = this._chunks[0];
+          const take = Math.min(head.byteLength, w.n - copied);
+          out.set(head.subarray(0, take), copied);
+          copied += take;
+          if (take === head.byteLength) this._chunks.shift();
+          else this._chunks[0] = head.subarray(take);
+        }
+        this._total -= w.n;
+        w.resolve(out);
+        return;
+      }
+      if (this._closedErr) {
+        this._waiter = null;
+        w.reject(this._closedErr);
+        return;
+      }
+      if (this._eof) {
+        this._waiter = null;
+        w.reject(new Error('Unexpected EOF before readExact completed'));
+      }
+    }
+  }
+
+  class MockBroadcastTransport {
+    constructor(opts = {}) {
+      this.channelName = opts.channelName || 'bp_mock_iroh_v1';
+      this.simulatedRttUs = opts.simulatedRttUs ?? 24000;
+      this.useBroadcastChannel = opts.useBroadcastChannel !== false && typeof BroadcastChannel !== 'undefined';
+    }
+
+    async bind(opts = {}) {
+      const secretKeyHex = isValidHex64(opts.secretKeyHex) ? opts.secretKeyHex : randomHex(32);
+      const endpointId = deriveMockEndpointIdFromSecret(secretKeyHex);
+      const homeRelayUrl = opts.customRelayUrl || OFFICIAL_N0_RELAYS[0].url;
+      const alpn = opts.alpn || ALPN;
+      const rttUs = this.simulatedRttUs;
+
+      let bc = null;
+      const ep = {
+        _closed: false,
+        _incomingQueue: [],
+        _incomingWaiters: [],
+        _conns: new Map(), // connKey -> localConn
+        _pendingDials: new Map(),
+
+        id: () => endpointId,
+        secretKeyHex: () => secretKeyHex,
+        homeRelay: () => homeRelayUrl,
+        online: async () => {},
+
+        _deliverPacket: (pkt) => {
+          if (ep._closed || !pkt || pkt.to !== endpointId) return;
+          if (pkt.kind === 'dial') {
+            if (pkt.alpn !== alpn) {
+              sendPacket({ kind: 'dial_rej', to: pkt.from, from: endpointId, connKey: pkt.connKey, reason: 'ALPN mismatch' });
+              return;
+            }
+            const inc = {
+              accept: async () => {
+                if (ep._closed) throw new Error('Endpoint closed');
+                const conn = createConn(pkt.connKey, pkt.from, true);
+                ep._conns.set(pkt.connKey, conn);
+                sendPacket({ kind: 'dial_ack', to: pkt.from, from: endpointId, connKey: pkt.connKey });
+                return conn;
+              },
+              refuse: (reason = 'refused') => {
+                sendPacket({ kind: 'dial_rej', to: pkt.from, from: endpointId, connKey: pkt.connKey, reason });
+              },
+            };
+            if (ep._incomingWaiters.length > 0) {
+              const w = ep._incomingWaiters.shift();
+              w(inc);
+            } else {
+              ep._incomingQueue.push(inc);
+            }
+          } else if (pkt.kind === 'dial_ack') {
+            const pend = ep._pendingDials.get(pkt.connKey);
+            if (pend) {
+              ep._pendingDials.delete(pkt.connKey);
+              const conn = createConn(pkt.connKey, pkt.from, false);
+              ep._conns.set(pkt.connKey, conn);
+              pend.resolve(conn);
+            }
+          } else if (pkt.kind === 'dial_rej') {
+            const pend = ep._pendingDials.get(pkt.connKey);
+            if (pend) {
+              ep._pendingDials.delete(pkt.connKey);
+              pend.reject(new Error(pkt.reason || 'Connection refused'));
+            }
+          } else {
+            const conn = ep._conns.get(pkt.connKey);
+            if (conn) conn._onPacket(pkt);
+          }
+        },
+
+        acceptIncoming: () => {
+          if (ep._closed) return Promise.resolve(null);
+          if (ep._incomingQueue.length > 0) return Promise.resolve(ep._incomingQueue.shift());
+          return new Promise((resolve) => ep._incomingWaiters.push(resolve));
+        },
+
+        connect: (peerIdHex, _relayUrl, dialAlpn) => {
+          if (ep._closed) return Promise.reject(new Error('Endpoint closed'));
+          const connKey = randomHex(12);
+          return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              if (ep._pendingDials.delete(connKey)) {
+                reject(new Error('Mock connect timed out (host unreachable)'));
+              }
+            }, 4000);
+            ep._pendingDials.set(connKey, {
+              resolve: (c) => { clearTimeout(timer); resolve(c); },
+              reject: (e) => { clearTimeout(timer); reject(e); },
+            });
+            sendPacket({ kind: 'dial', to: peerIdHex.toLowerCase(), from: endpointId, connKey, alpn: dialAlpn || alpn });
+          });
+        },
+
+        close: async () => {
+          if (ep._closed) return;
+          ep._closed = true;
+          mockProcessHub.endpoints.delete(endpointId);
+          for (const [, c] of ep._conns) c.close(0, 'endpoint_closed');
+          ep._conns.clear();
+          while (ep._incomingWaiters.length > 0) {
+            const w = ep._incomingWaiters.shift();
+            w(null);
+          }
+          for (const [, p] of ep._pendingDials) p.reject(new Error('Endpoint closed'));
+          ep._pendingDials.clear();
+          if (bc) {
+            try { bc.close(); } catch (_) {}
+            bc = null;
+          }
+        },
+      };
+
+      const sendPacket = (pkt) => {
+        const target = mockProcessHub.endpoints.get(pkt.to);
+        if (target) {
+          queueMicrotask(() => target._deliverPacket(pkt));
+          return;
+        }
+        if (bc) {
+          try { bc.postMessage(pkt); } catch (_) {}
+        }
+      };
+
+      const createConn = (connKey, remotePeerId, _isServer) => {
+        let closed = false;
+        let closeReasonStr = '';
+        const closeWaiters = [];
+        const biQueue = [];
+        const biWaiters = [];
+        const streams = new Map();
+        let nextSid = _isServer ? 2 : 1;
+
+        const makeBiStream = (sid) => {
+          const rx = new MockByteQueue();
+          const st = {
+            _rx: rx,
+            writeAll: async (u8) => {
+              if (closed) throw new Error('Connection closed');
+              const copy = u8 instanceof Uint8Array ? Array.from(u8) : Array.from(new Uint8Array(u8));
+              sendPacket({ kind: 'stream_data', to: remotePeerId, from: endpointId, connKey, sid, bytes: copy });
+            },
+            readExact: (n) => rx.readExact(n),
+            finish: () => {
+              sendPacket({ kind: 'stream_fin', to: remotePeerId, from: endpointId, connKey, sid });
+            },
+            destroy: () => {
+              rx.abort(new Error('Stream destroyed'));
+              streams.delete(sid);
+            },
+          };
+          streams.set(sid, st);
+          return st;
+        };
+
+        const fireClose = (appCode, reason) => {
+          if (closed) return;
+          closed = true;
+          closeReasonStr = appCode ? `${appCode}:${reason || ''}` : String(reason || 'closed');
+          const err = new Error(`Connection closed (${closeReasonStr})`);
+          err.appCode = appCode || 0;
+          err.closeReason = closeReasonStr;
+          for (const [, st] of streams) st._rx.abort(err);
+          streams.clear();
+          while (biWaiters.length > 0) biWaiters.shift().reject(err);
+          while (closeWaiters.length > 0) closeWaiters.shift()(closeReasonStr);
+          ep._conns.delete(connKey);
+        };
+
+        return {
+          remoteId: () => remotePeerId,
+          rttUs: () => rttUs,
+          tlsInfo: () => 'TLSv1.3 / X25519MLKEM768 (Mock)',
+          openBi: async () => {
+            if (closed) throw new Error('Connection closed');
+            const sid = nextSid;
+            nextSid += 2;
+            const st = makeBiStream(sid);
+            sendPacket({ kind: 'stream_open', to: remotePeerId, from: endpointId, connKey, sid });
+            return st;
+          },
+          acceptBi: () => {
+            if (closed) return Promise.reject(new Error(`Connection closed (${closeReasonStr})`));
+            if (biQueue.length > 0) return Promise.resolve(biQueue.shift());
+            return new Promise((resolve, reject) => biWaiters.push({ resolve, reject }));
+          },
+          onClosed: () => {
+            if (closed) return Promise.resolve(closeReasonStr);
+            return new Promise((resolve) => closeWaiters.push(resolve));
+          },
+          close: (appCode = 0, reason = '') => {
+            if (closed) return;
+            sendPacket({ kind: 'conn_close', to: remotePeerId, from: endpointId, connKey, appCode, reason });
+            fireClose(appCode, reason);
+          },
+          destroy: () => {
+            fireClose(0, 'destroyed');
+          },
+          _onPacket: (pkt) => {
+            if (closed) return;
+            if (pkt.kind === 'stream_open') {
+              const st = streams.get(pkt.sid) || makeBiStream(pkt.sid);
+              if (biWaiters.length > 0) biWaiters.shift().resolve(st);
+              else biQueue.push(st);
+            } else if (pkt.kind === 'stream_data') {
+              let st = streams.get(pkt.sid);
+              if (!st) {
+                st = makeBiStream(pkt.sid);
+                if (biWaiters.length > 0) biWaiters.shift().resolve(st);
+                else biQueue.push(st);
+              }
+              st._rx.push(new Uint8Array(pkt.bytes));
+            } else if (pkt.kind === 'stream_fin') {
+              const st = streams.get(pkt.sid);
+              if (st) st._rx.finish();
+            } else if (pkt.kind === 'conn_close') {
+              fireClose(pkt.appCode || 0, pkt.reason || '');
+            }
+          },
+        };
+      };
+
+      mockProcessHub.endpoints.set(endpointId, ep);
+      if (this.useBroadcastChannel) {
+        bc = new BroadcastChannel(this.channelName);
+        bc.onmessage = (ev) => ep._deliverPacket(ev.data);
+      }
+      return ep;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Transport 2: IrohWasmTransport (//engine/net:bp_iroh_wasm Shared C ABI)
+  // ---------------------------------------------------------------------------
+  let cachedWasmModPromise = null;
+  let nextWasmPid = 1;
+
+  function detectCompanionBaseDir() {
+    if (typeof document !== 'undefined') {
+      const scripts = document.querySelectorAll('script[src]');
+      for (let i = scripts.length - 1; i >= 0; i--) {
+        const src = scripts[i].getAttribute('src') || '';
+        if (src.includes('boardpack_online.js')) {
+          const slash = src.lastIndexOf('/');
+          return slash >= 0 ? src.slice(0, slash + 1) : './';
+        }
+      }
+    }
+    return './';
+  }
+
+  function createBpIrohDeferred() {
+    if (!globalThis.__bpIrohPromises) {
+      globalThis.__bpIrohPromises = new Map();
+    }
+    const id = nextWasmPid++;
+    if (nextWasmPid > 0x7fffffff) nextWasmPid = 1;
+    let resolve, reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    globalThis.__bpIrohPromises.set(id, { resolve, reject });
+    return { id, promise };
+  }
+
+  function withWasmUtf8(mod, str, fn) {
+    const s = str ?? '';
+    const len = mod.lengthBytesUTF8(s) + 1;
+    const ptr = mod._malloc(len);
+    try {
+      mod.stringToUTF8(s, ptr, len);
+      return fn(ptr);
+    } finally {
+      mod._free(ptr);
+    }
+  }
+
+  function withWasmBytes(mod, u8, fn) {
+    const bytes = u8 instanceof Uint8Array ? u8 : new Uint8Array(u8);
+    const len = bytes.byteLength;
+    const ptr = len > 0 ? mod._malloc(len) : 0;
+    try {
+      if (len > 0) mod.HEAPU8.set(bytes, ptr);
+      return fn(ptr, len);
+    } finally {
+      if (ptr) mod._free(ptr);
+    }
+  }
+
+  function readWasmCString(mod, ptr) {
+    return ptr ? mod.UTF8ToString(ptr) : '';
+  }
+
+  function loadBpIrohWasmModule(baseDirOverride) {
+    if (cachedWasmModPromise) return cachedWasmModPromise;
+    cachedWasmModPromise = (async () => {
+      const baseDir = baseDirOverride || detectCompanionBaseDir();
+      const jsUrl = baseDir + 'bp_iroh_wasm.js';
+      const wasmUrl = baseDir + 'bp_iroh_wasm.wasm';
+      let factory = globalThis.createBoardPackIrohModule;
+      if (typeof factory !== 'function') {
+        if (typeof document === 'undefined') {
+          throw new Error('createBoardPackIrohModule unavailable without DOM script loader');
+        }
+        await new Promise((resolve, reject) => {
+          const s = document.createElement('script');
+          s.src = jsUrl;
+          s.async = true;
+          s.onload = () => resolve();
+          s.onerror = () => reject(new Error('Failed to load companion ' + jsUrl));
+          document.head.appendChild(s);
+        });
+        factory = globalThis.createBoardPackIrohModule;
+      }
+      if (typeof factory !== 'function') {
+        throw new Error('createBoardPackIrohModule factory not found after loading bp_iroh_wasm.js');
+      }
+      // Explicit locateFile overrides Emscripten's internal "bp_iroh_wasm_cc.wasm" default
+      const mod = await factory({
+        locateFile: (file) => (file.endsWith('.wasm') ? wasmUrl : baseDir + file),
+      });
+      return mod;
+    })().catch((err) => {
+      cachedWasmModPromise = null;
+      throw err;
+    });
+    return cachedWasmModPromise;
+  }
+
+  class IrohWasmTransport {
+    constructor(opts = {}) {
+      this.baseDir = opts.baseDir || null;
+      this.moduleOverride = opts.wasmModule || null;
+    }
+
+    async bind(opts = {}) {
+      const mod = this.moduleOverride || await loadBpIrohWasmModule(this.baseDir);
+      const relayMode = opts.relayMode || 'default';
+      const customRelayUrl = opts.customRelayUrl || '';
+      const alpn = opts.alpn || ALPN;
+      const secretKeyHex = opts.secretKeyHex || '';
+      const enablePkarr = opts.enablePkarr ? 1 : 0;
+      const minimalNetReport = opts.minimalNetReport ? 1 : 0;
+      const enforceV3 = opts.enforceV3 ? 1 : 0;
+
+      const epHandle = withWasmUtf8(mod, relayMode, (rmPtr) =>
+        withWasmUtf8(mod, customRelayUrl, (cuPtr) =>
+          withWasmUtf8(mod, alpn, (alPtr) =>
+            withWasmUtf8(mod, secretKeyHex, (skPtr) =>
+              mod._bp_iroh_bind(rmPtr, cuPtr, alPtr, skPtr, enablePkarr, minimalNetReport, enforceV3) >>> 0
+            )
+          )
+        )
+      );
+      if (!epHandle) {
+        const err = readWasmCString(mod, mod._bp_iroh_last_error());
+        throw new Error(err || 'bp_iroh_bind failed');
+      }
+
+      const wrapBiStream = (sid) => {
+        let handle = sid >>> 0;
+        return {
+          writeAll: (u8) => {
+            if (!handle) return Promise.reject(new Error('Stream destroyed'));
+            const { id, promise } = createBpIrohDeferred();
+            withWasmBytes(mod, u8, (ptr, len) => {
+              mod._bp_iroh_stream_write_all(handle, ptr, len, id);
+            });
+            return promise;
+          },
+          readExact: (numBytes) => {
+            if (!handle) return Promise.reject(new Error('Stream destroyed'));
+            if (!Number.isInteger(numBytes) || numBytes <= 0 || numBytes > MAX_FRAME_BYTES) {
+              return Promise.reject(new ProtocolFrameError('FRAME_SIZE', ERR_CODES.FRAME_SIZE, `Invalid readExact(${numBytes})`));
+            }
+            const { id, promise } = createBpIrohDeferred();
+            mod._bp_iroh_stream_read_exact(handle, numBytes >>> 0, id);
+            return promise;
+          },
+          finish: () => {
+            if (!handle) return;
+            mod._bp_iroh_stream_finish(handle);
+          },
+          destroy: () => {
+            if (!handle) return;
+            const h = handle;
+            handle = 0;
+            mod._bp_iroh_stream_destroy(h);
+          },
+        };
+      };
+
+      const wrapConn = (cid) => {
+        let handle = cid >>> 0;
+        let closed = false;
+        let onClosedPromise = null;
+
+        const destroyHandle = () => {
+          if (!handle) return;
+          const h = handle;
+          handle = 0;
+          mod._bp_iroh_conn_destroy(h);
+        };
+
+        const connObj = {
+          remoteId: () => (handle ? readWasmCString(mod, mod._bp_iroh_conn_remote_id(handle)).toLowerCase() : ''),
+          rttUs: () => (handle ? (mod._bp_iroh_conn_rtt_us(handle) >>> 0) : 0),
+          tlsInfo: () => (handle ? readWasmCString(mod, mod._bp_iroh_conn_tls_info(handle)) : ''),
+          openBi: async () => {
+            if (!handle) throw new Error('Connection closed');
+            const sid = mod._bp_iroh_conn_open_bi(handle) >>> 0;
+            if (!sid) {
+              throw new Error(readWasmCString(mod, mod._bp_iroh_last_error()) || 'open_bi failed');
+            }
+            return wrapBiStream(sid);
+          },
+          acceptBi: async () => {
+            if (!handle) throw new Error('Connection closed');
+            const { id, promise } = createBpIrohDeferred();
+            mod._bp_iroh_conn_accept_bi(handle, id);
+            const sid = await promise;
+            return wrapBiStream(sid >>> 0);
+          },
+          onClosed: () => {
+            if (!onClosedPromise) {
+              if (!handle) {
+                onClosedPromise = Promise.resolve('closed');
+              } else {
+                const { id, promise } = createBpIrohDeferred();
+                mod._bp_iroh_conn_on_closed(handle, id);
+                onClosedPromise = promise.then(
+                  (reason) => String(reason || 'closed'),
+                  (err) => String(err?.message || err || 'closed')
+                );
+              }
+            }
+            return onClosedPromise;
+          },
+          close: (appCode = 0, reason = '') => {
+            if (closed || !handle) return;
+            closed = true;
+            const h = handle;
+            withWasmUtf8(mod, reason, (rPtr) => {
+              mod._bp_iroh_conn_close(h, appCode >>> 0, rPtr);
+            });
+            setTimeout(() => destroyHandle(), 25);
+          },
+          destroy: () => {
+            closed = true;
+            destroyHandle();
+          },
+        };
+        return connObj;
+      };
+
+      let epId = epHandle;
+      return {
+        id: () => (epId ? readWasmCString(mod, mod._bp_iroh_id(epId)).toLowerCase() : ''),
+        secretKeyHex: () => (epId ? readWasmCString(mod, mod._bp_iroh_secret_key_hex(epId)).toLowerCase() : ''),
+        homeRelay: () => (epId ? readWasmCString(mod, mod._bp_iroh_home_relay(epId)) : ''),
+        online: () => {
+          if (!epId) return Promise.reject(new Error('Endpoint closed'));
+          const { id, promise } = createBpIrohDeferred();
+          mod._bp_iroh_online(epId, id);
+          return promise;
+        },
+        acceptIncoming: async () => {
+          if (!epId) return null;
+          const { id, promise } = createBpIrohDeferred();
+          mod._bp_iroh_accept_incoming(epId, id);
+          let incHandle;
+          try {
+            incHandle = (await promise) >>> 0;
+          } catch (_) {
+            return null;
+          }
+          if (!incHandle) return null;
+          return {
+            accept: async () => {
+              const d = createBpIrohDeferred();
+              mod._bp_iroh_incoming_accept(incHandle, d.id);
+              const cid = await d.promise;
+              return wrapConn(cid >>> 0);
+            },
+            refuse: (reason = 'refused') => {
+              withWasmUtf8(mod, reason, (rPtr) => {
+                mod._bp_iroh_incoming_refuse(incHandle, rPtr);
+              });
+            },
+          };
+        },
+        connect: async (peerIdHex, relayUrl, connectAlpn = ALPN) => {
+          if (!epId) throw new Error('Endpoint closed');
+          const { id, promise } = createBpIrohDeferred();
+          withWasmUtf8(mod, peerIdHex, (pPtr) =>
+            withWasmUtf8(mod, relayUrl || '', (rPtr) =>
+              withWasmUtf8(mod, connectAlpn, (aPtr) => {
+                mod._bp_iroh_connect(epId, pPtr, rPtr, aPtr, id);
+              })
+            )
+          );
+          const cid = await promise;
+          return wrapConn(cid >>> 0);
+        },
+        close: async () => {
+          if (!epId) return;
+          const h = epId;
+          epId = 0;
+          const { id, promise } = createBpIrohDeferred();
+          mod._bp_iroh_close(h, id);
+          await promise;
+        },
+      };
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Per-Peer Ordered Outbound FIFO Queue (With Spectator Backpressure Drop)
+  // ---------------------------------------------------------------------------
+  class OutboundStreamQueue {
+    constructor(stream, opts = {}) {
+      this._stream = stream;
+      this._maxFrames = opts.maxFrames || 0;
+      this._maxBytes = opts.maxBytes || 0;
+      this._onOverflow = opts.onOverflow || null;
+      this._queue = [];
+      this._queuedBytes = 0;
+      this._pumping = false;
+      this._closed = false;
+    }
+
+    enqueue(msgObj) {
+      if (this._closed) return false;
+      const frame = encodeFrame(msgObj);
+      if (
+        (this._maxFrames > 0 && this._queue.length >= this._maxFrames) ||
+        (this._maxBytes > 0 && this._queuedBytes + frame.byteLength > this._maxBytes)
+      ) {
+        this._closed = true;
+        this._queue.length = 0;
+        this._queuedBytes = 0;
+        if (this._onOverflow) this._onOverflow();
+        return false;
+      }
+      this._queue.push(frame);
+      this._queuedBytes += frame.byteLength;
+      this._pump();
+      return true;
+    }
+
+    close() {
+      this._closed = true;
+      this._queue.length = 0;
+      this._queuedBytes = 0;
+    }
+
+    async _pump() {
+      if (this._pumping || this._closed) return;
+      this._pumping = true;
+      try {
+        while (!this._closed && this._queue.length > 0) {
+          const frame = this._queue.shift();
+          this._queuedBytes -= frame.byteLength;
+          await this._stream.writeAll(frame);
+        }
+      } catch (_) {
+        this._closed = true;
+        this._queue.length = 0;
+        this._queuedBytes = 0;
+      } finally {
+        this._pumping = false;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Canonical Match Room Host Engine (/boardpack/match/1 Authority)
+  // ---------------------------------------------------------------------------
+  class MatchRoomHost {
+    constructor(cfg) {
+      this.transport = cfg.transport;
+      this.gameId = cfg.gameId;
+      this.R = cfg.R;
+      this.C = cfg.C;
+      this.boardDriver = cfg.boardDriver; // { getState, getStateHash, getMoveHistory, applyMove, applyTakeback, resetForRematch, formatMove }
+      this.onEvent = cfg.onEvent || (() => {});
+      this.clockSource = cfg.clockSource || null;
+
+      this.roomId = cfg.roomId || randomHex(8);
+      this.hostName = sanitizeDisplayName(cfg.hostName, 'Host');
+      this.hostSeat = cfg.hostSeat === 2 ? 2 : 1;
+      this.guestSeat = 3 - this.hostSeat;
+      this.hostSeatType = cfg.hostSeatType || 'human';
+      this.policy = cfg.policy === 'open' ? 'open' : 'fair';
+      this.allowSpectators = cfg.allowSpectators !== false; // ON by default across all modes
+      this.allowAiSeats = cfg.allowAiSeats !== false;
+      this.clockCfg = validateClockSpec(cfg.clockCfg).clockCfg;
+
+      this.matchId = cfg.matchId || 1;
+      this.stateEpoch = cfg.stateEpoch || 0;
+      this.matchEnded = Boolean(cfg.matchEnded);
+      this.endInfo = cfg.endInfo || null;
+
+      this.clocks = new TurnClockAuthority(this.clockCfg, this.clockSource);
+      this.chat = new FairPlayChatStore(this.policy, this.clockSource?.nowWall);
+
+      this.endpoint = null;
+      this.ticket = '';
+      this.relayInfo = null;
+      this.closed = false;
+
+      this.guestSessionToken = cfg.guestSessionToken || null;
+      this.guestEndpointId = cfg.guestEndpointId || null;
+      this.guestProfile = cfg.guestProfile || null; // { name, seatType }
+      this.guestPeer = null; // { conn, stream, out, connSeq }
+      this._connSeq = 0;
+
+      this.spectators = new Map(); // specId -> { id, name, conn, stream, out }
+      this._nextSpecId = 1;
+
+      this.pendingTakeback = null; // { reqId, bySeat, fromPly, targetPly, timer }
+      this.pendingDraw = null;     // { offerId, bySeat, atPly, timer }
+      this._drawOfferedAtPlyBySeat = { 1: -1, 2: -1 };
+      this.pendingRematch = { 1: null, 2: null }; // seat -> { swapSides }
+
+      this._flagTimer = null;
+      this._ply0AbortTimer = null;
+      this._autoPassTimer = null;
+      this._autoPassTargetPly = -1;
+    }
+
+    async start(bindOpts = {}) {
+      this.endpoint = await this.transport.bind({
+        relayMode: bindOpts.relayMode || 'default',
+        customRelayUrl: bindOpts.customRelayUrl || '',
+        alpn: ALPN,
+        secretKeyHex: bindOpts.secretKeyHex || '',
+        enablePkarr: Boolean(bindOpts.enablePkarr),
+        minimalNetReport: false,
+        enforceV3: Boolean(bindOpts.enforceV3),
+      });
+      await this.endpoint.online();
+      const relayRaw = this.endpoint.homeRelay() || bindOpts.customRelayUrl || OFFICIAL_N0_RELAYS[0].url;
+      const rv = validateRelayUrl(relayRaw);
+      const effectiveRelay = rv.ok ? rv.canonicalUrl : OFFICIAL_N0_RELAYS[0].url;
+      this.relayInfo = rv.ok ? rv : validateRelayUrl(OFFICIAL_N0_RELAYS[0].url);
+
+      this.ticket = encodeTicket({
+        g: this.gameId,
+        id: this.endpoint.id(),
+        r: effectiveRelay,
+        pk: this.relayInfo.isOfficialN0 ? 1 : 0,
+        host: this.hostName,
+        pol: this.policy,
+        spec: this.allowSpectators ? 1 : 0,
+        ai: this.allowAiSeats ? 1 : 0,
+        clk: this.clockCfg,
+      });
+
+      this._runAcceptLoop();
+      this._rescheduleTimers();
+      this._emitPersist();
+      return {
+        endpointId: this.endpoint.id(),
+        secretKeyHex: this.endpoint.secretKeyHex(),
+        relayUrl: effectiveRelay,
+        relayInfo: this.relayInfo,
+        ticket: this.ticket,
+      };
+    }
+
+    restorePersistedState(saved) {
+      if (!saved) return;
+      this.roomId = saved.roomId || this.roomId;
+      this.matchId = saved.matchId || 1;
+      this.stateEpoch = saved.stateEpoch || 0;
+      this.matchEnded = Boolean(saved.matchEnded);
+      this.endInfo = saved.endInfo || null;
+      this.guestSessionToken = saved.guestSessionToken || null;
+      this.guestEndpointId = saved.guestEndpointId || null;
+      this.guestProfile = saved.guestProfile || null;
+      if (saved.clocksSnap) {
+        this.clocks.loadFromWireSnapshot(saved.clocksSnap);
+        if (saved.lastCheckpointWallMs) {
+          const downtime = Math.max(0, Date.now() - saved.lastCheckpointWallMs);
+          this.clocks.compensateHostReloadDowntime(downtime);
+        }
+      }
+      this.chat.loadPersisted(saved.matchChat, saved.spectatorChat);
+    }
+
+    exportPersistedState() {
+      if (!this.endpoint) return null;
+      return {
+        role: 'host',
+        gameId: this.gameId,
+        roomId: this.roomId,
+        ticket: this.ticket,
+        secretKeyHex: this.endpoint.secretKeyHex(),
+        relayUrl: this.relayInfo?.canonicalUrl || '',
+        isOfficialN0: Boolean(this.relayInfo?.isOfficialN0),
+        hostName: this.hostName,
+        hostSeat: this.hostSeat,
+        hostSeatType: this.hostSeatType,
+        policy: this.policy,
+        allowSpectators: this.allowSpectators,
+        allowAiSeats: this.allowAiSeats,
+        clockCfg: this.clockCfg,
+        matchId: this.matchId,
+        stateEpoch: this.stateEpoch,
+        matchEnded: this.matchEnded,
+        endInfo: this.endInfo,
+        guestSessionToken: this.guestSessionToken,
+        guestEndpointId: this.guestEndpointId,
+        guestProfile: this.guestProfile,
+        moveHistory: this.boardDriver.getMoveHistory().slice(),
+        stateHash: this.boardDriver.getStateHash(),
+        clocksSnap: this.clocks.snapshot(),
+        lastCheckpointWallMs: Date.now(),
+        matchChat: this.chat.matchChat.slice(-SNAPSHOT_CHAT_CAP),
+        spectatorChat: this.chat.spectatorChat.slice(-SNAPSHOT_CHAT_CAP),
+      };
+    }
+
+    _emitPersist() {
+      this.onEvent({ type: 'PERSIST_STATE' });
+    }
+
+    buildSeatsDescriptor() {
+      const hostDesc = {
+        seat: this.hostSeat,
+        name: this.hostName,
+        seatType: this.hostSeatType,
+        badge: badgeForSeatType(this.hostSeatType),
+        connected: true,
+      };
+      const guestDesc = this.guestProfile
+        ? {
+            seat: this.guestSeat,
+            name: this.guestProfile.name,
+            seatType: this.guestProfile.seatType,
+            badge: badgeForSeatType(this.guestProfile.seatType),
+            connected: Boolean(this.guestPeer),
+          }
+        : {
+            seat: this.guestSeat,
+            name: 'Waiting for opponent…',
+            seatType: 'human',
+            badge: '',
+            connected: false,
+          };
+      return this.hostSeat === 1 ? { 1: hostDesc, 2: guestDesc } : { 1: guestDesc, 2: hostDesc };
+    }
+
+    buildRoomSnapshot(forRole, assignedSeat, includeSessionToken = false) {
+      const st = this.boardDriver.getState();
+      const hist = this.boardDriver.getMoveHistory();
+      const chatSnap = this.chat.buildSnapshotForRole(forRole, this.matchEnded);
+      const snap = {
+        type: 'ROOM_SNAPSHOT',
+        proto: PROTO_VERSION,
+        roomId: this.roomId,
+        gameId: this.gameId,
+        R: this.R,
+        C: this.C,
+        matchId: this.matchId,
+        stateEpoch: this.stateEpoch,
+        assignedSeat,
+        policy: this.policy,
+        allowSpectators: this.allowSpectators,
+        allowAiSeats: this.allowAiSeats,
+        spectatorCount: this.spectators.size,
+        clockCfg: this.clockCfg,
+        seats: this.buildSeatsDescriptor(),
+        ply: hist.length,
+        turn: st.turn,
+        moveHistory: hist.map((h) => ({ moveId: h.moveId, side: h.side, notation: h.notation })),
+        stateHash: this.boardDriver.getStateHash(),
+        clocks: this.clocks.snapshot(),
+        matchEnded: this.matchEnded,
+        endInfo: this.endInfo,
+        matchChat: chatSnap.matchChat,
+        spectatorChat: chatSnap.spectatorChat,
+      };
+      if (includeSessionToken && forRole === 'player' && this.guestSessionToken) {
+        snap.sessionToken = this.guestSessionToken;
+      }
+      return snap;
+    }
+
+    async _runAcceptLoop() {
+      while (!this.closed && this.endpoint) {
+        const inc = await this.endpoint.acceptIncoming();
+        if (!inc || this.closed) break;
+        // Detached handshake task so one stalled peer never HoL-blocks others
+        this._handleIncoming(inc).catch(() => {});
+      }
+    }
+
+    async _handleIncoming(inc) {
+      let conn = null;
+      let stream = null;
+      try {
+        conn = await inc.accept();
+        if (this.closed) {
+          conn.close(ERR_CODES.ROOM_CLOSED, 'Room closed');
+          return;
+        }
+        const helloTimer = setTimeout(() => {
+          try { conn.close(ERR_CODES.HELLO_TIMEOUT, 'HELLO timeout'); } catch (_) {}
+        }, HELLO_TIMEOUT_MS);
+
+        let hello;
+        try {
+          stream = await conn.acceptBi();
+          hello = await readNextFrame(stream);
+        } finally {
+          clearTimeout(helloTimer);
+        }
+
+        if (hello.type !== 'HELLO' || hello.proto !== PROTO_VERSION) {
+          await this._sendFatalAndClose(conn, stream, 'BAD_HELLO', 'Expected HELLO v1 frame.', ERR_CODES.SCHEMA_INVALID);
+          return;
+        }
+        if (hello.gameId !== this.gameId || hello.R !== this.R || hello.C !== this.C) {
+          await this._sendFatalAndClose(conn, stream, 'GAME_MISMATCH', `Room is running ${this.gameId} (${this.R}x${this.C}).`, ERR_CODES.SCHEMA_INVALID);
+          return;
+        }
+
+        const role = hello.role === 'spectator' ? 'spectator' : (hello.role === 'player' ? 'player' : '');
+        if (!role) {
+          await this._sendFatalAndClose(conn, stream, 'INVALID_ROLE', 'Invalid role in HELLO.', ERR_CODES.SCHEMA_INVALID);
+          return;
+        }
+
+        if (role === 'spectator') {
+          await this._attachSpectator(conn, stream, hello);
+        } else {
+          await this._attachPlayer(conn, stream, hello);
+        }
+      } catch (err) {
+        const appCode = err instanceof ProtocolFrameError ? err.appCode : ERR_CODES.SCHEMA_INVALID;
+        try { if (stream) stream.destroy(); } catch (_) {}
+        try { if (conn) conn.close(appCode, err?.code || 'handshake_error'); } catch (_) {}
+      }
+    }
+
+    async _sendFatalAndClose(conn, stream, code, message, closeCode) {
+      try {
+        const frame = encodeFrame({ type: 'ERROR', code, message, fatal: true });
+        await stream.writeAll(frame);
+        stream.finish();
+      } catch (_) {}
+      try { stream.destroy(); } catch (_) {}
+      try { conn.close(closeCode, code); } catch (_) {}
+    }
+
+    async _attachSpectator(conn, stream, hello) {
+      if (!this.allowSpectators) {
+        await this._sendFatalAndClose(conn, stream, 'SPECTATORS_DISABLED', 'Host disabled spectators for this room.', ERR_CODES.ROOM_CLOSED);
+        return;
+      }
+      if (this.spectators.size >= MAX_SPECTATORS) {
+        await this._sendFatalAndClose(conn, stream, 'SPECTATOR_CAP', `Spectator lounge full (${MAX_SPECTATORS}/${MAX_SPECTATORS}).`, ERR_CODES.ROOM_CLOSED);
+        return;
+      }
+
+      const specId = this._nextSpecId++;
+      const name = sanitizeDisplayName(hello.name, `Spectator ${specId}`);
+
+      // Synchronous snapshot + FIFO queue registration in the SAME JS turn (zero await gap!)
+      const out = new OutboundStreamQueue(stream, {
+        maxFrames: MAX_SPECTATOR_QUEUE_FRAMES,
+        maxBytes: MAX_SPECTATOR_QUEUE_BYTES,
+        onOverflow: () => {
+          this._removeSpectator(specId, ERR_CODES.SLOW_SPECTATOR, 'ERR_SLOW_SPECTATOR');
+        },
+      });
+      const specPeer = { id: specId, name, conn, stream, out };
+      this.spectators.set(specId, specPeer);
+      const snap = this.buildRoomSnapshot('spectator', 0, false);
+      out.enqueue(snap);
+
+      this._broadcastRoomMeta();
+      this.onEvent({ type: 'SPECTATOR_JOINED', spectatorCount: this.spectators.size, name });
+
+      conn.onClosed().then(() => this._removeSpectator(specId, 0, 'closed'));
+      this._readPeerLoop('spectator', specPeer).catch(() => this._removeSpectator(specId, 0, 'read_err'));
+    }
+
+    _removeSpectator(specId, appCode, reason) {
+      const sp = this.spectators.get(specId);
+      if (!sp) return;
+      this.spectators.delete(specId);
+      sp.out.close();
+      try { sp.stream.destroy(); } catch (_) {}
+      if (appCode) {
+        try { sp.conn.close(appCode, reason); } catch (_) {}
+      } else {
+        try { sp.conn.destroy(); } catch (_) {}
+      }
+      if (!this.closed) {
+        this._broadcastRoomMeta();
+        this.onEvent({ type: 'SPECTATOR_LEFT', spectatorCount: this.spectators.size, name: sp.name });
+      }
+    }
+
+    async _attachPlayer(conn, stream, hello) {
+      const validSeatTypes = ['human', 'builtin_ai', 'worker_bot', 'native_bot'];
+      const reqSeatType = validSeatTypes.includes(hello.seatType) ? hello.seatType : 'human';
+      if (!this.allowAiSeats && reqSeatType !== 'human') {
+        await this._sendFatalAndClose(conn, stream, 'AI_SEATS_DISABLED', 'Host disabled AI and Bot seats for this room.', ERR_CODES.SCHEMA_INVALID);
+        return;
+      }
+
+      const isReconnecting = Boolean(
+        this.guestSessionToken &&
+        typeof hello.resumeToken === 'string' &&
+        timingSafeEqualStr(hello.resumeToken, this.guestSessionToken)
+      );
+
+      if (this.guestSessionToken && !isReconnecting) {
+        await this._sendFatalAndClose(conn, stream, 'ROOM_FULL', 'Opponent seat is already claimed. Join as Spectator instead.', ERR_CODES.ROOM_CLOSED);
+        return;
+      }
+
+      if (!isReconnecting) {
+        this.guestSessionToken = randomHex(16);
+        this.guestEndpointId = conn.remoteId();
+        this.guestProfile = {
+          name: sanitizeDisplayName(hello.name, 'Challenger'),
+          seatType: reqSeatType,
+        };
+      } else {
+        // Lock seatType mid-match; allow updating only at ply === 0
+        const plyNow = this.boardDriver.getMoveHistory().length;
+        if (plyNow === 0 && !this.matchEnded) {
+          this.guestProfile.seatType = reqSeatType;
+        }
+        if (hello.name) {
+          this.guestProfile.name = sanitizeDisplayName(hello.name, this.guestProfile.name);
+        }
+        // Evict older dangling/duplicated-tab connection with ERR_SESSION_SUPERSEDED (4005)
+        if (this.guestPeer) {
+          const oldPeer = this.guestPeer;
+          this.guestPeer = null;
+          oldPeer.out.close();
+          try { oldPeer.stream.destroy(); } catch (_) {}
+          try { oldPeer.conn.close(ERR_CODES.SESSION_SUPERSEDED, 'ERR_SESSION_SUPERSEDED'); } catch (_) {}
+        }
+      }
+
+      const mySeq = ++this._connSeq;
+      const out = new OutboundStreamQueue(stream);
+      const peer = { conn, stream, out, connSeq: mySeq };
+      this.guestPeer = peer;
+
+      const snap = this.buildRoomSnapshot('player', this.guestSeat, true);
+      out.enqueue(snap);
+
+      this._broadcastRoomMeta();
+      this._rescheduleTimers();
+      this._emitPersist();
+      this.onEvent({
+        type: isReconnecting ? 'GUEST_RECONNECTED' : 'GUEST_JOINED',
+        seats: this.buildSeatsDescriptor(),
+      });
+
+      conn.onClosed().then(() => {
+        if (this.guestPeer && this.guestPeer.connSeq === mySeq) {
+          this.guestPeer.out.close();
+          try { this.guestPeer.stream.destroy(); } catch (_) {}
+          try { this.guestPeer.conn.destroy(); } catch (_) {}
+          this.guestPeer = null;
+          if (!this.closed) {
+            this._broadcastRoomMeta();
+            this.onEvent({ type: 'GUEST_DISCONNECTED', seats: this.buildSeatsDescriptor() });
+          }
+        }
+      });
+
+      this._readPeerLoop('player', peer).catch((err) => {
+        if (this.guestPeer && this.guestPeer.connSeq === mySeq) {
+          const code = err instanceof ProtocolFrameError ? err.appCode : 0;
+          this.guestPeer.out.close();
+          try { this.guestPeer.stream.destroy(); } catch (_) {}
+          if (code) {
+            try { this.guestPeer.conn.close(code, err.code || 'protocol_error'); } catch (_) {}
+          }
+          this.guestPeer = null;
+          if (!this.closed) {
+            this._broadcastRoomMeta();
+            this.onEvent({ type: 'GUEST_DISCONNECTED', seats: this.buildSeatsDescriptor() });
+          }
+        }
+      });
+    }
+
+    async _readPeerLoop(role, peer) {
+      let msgWindowStart = Date.now();
+      let msgCount = 0;
+
+      while (!this.closed) {
+        if (role === 'player' && (!this.guestPeer || this.guestPeer.connSeq !== peer.connSeq)) break;
+        if (role === 'spectator' && !this.spectators.has(peer.id)) break;
+
+        const msg = await readNextFrame(peer.stream);
+        const now = Date.now();
+        if (now - msgWindowStart > 5000) {
+          msgWindowStart = now;
+          msgCount = 0;
+        }
+        if (++msgCount > 45) {
+          throw new ProtocolFrameError('RATE_LIMIT', ERR_CODES.RATE_LIMIT, 'Inbound control frame flood');
+        }
+
+        if (msg.type === 'HELLO') {
+          throw new ProtocolFrameError('DUPLICATE_HELLO', ERR_CODES.DUPLICATE_HELLO, 'Duplicate HELLO on active stream');
+        }
+
+        if (role === 'spectator') {
+          this._handleSpectatorFrame(peer, msg);
+        } else {
+          this._handleGuestFrame(peer, msg);
+        }
+      }
+    }
+
+    _handleSpectatorFrame(specPeer, msg) {
+      if (msg.type === 'CHAT') {
+        const res = this.chat.acceptIncomingChat(
+          { rateKey: 'spec:' + specPeer.id, role: 'spectator', seat: 0, name: specPeer.name },
+          msg.channel,
+          msg.text,
+          this.matchId,
+          this.matchEnded
+        );
+        if (!res.ok) {
+          specPeer.out.enqueue({ type: 'ERROR', code: res.code, message: res.error, fatal: false });
+          return;
+        }
+        this._fanOutChat(res);
+      } else if (msg.type === 'REQ_SNAPSHOT') {
+        specPeer.out.enqueue(this.buildRoomSnapshot('spectator', 0, false));
+      } else {
+        specPeer.out.enqueue({ type: 'ERROR', code: 'SPECTATOR_READONLY', message: 'Spectators cannot send match control frames.', fatal: false });
+      }
+    }
+
+    _handleGuestFrame(peer, msg) {
+      if (!this.guestPeer || this.guestPeer.connSeq !== peer.connSeq) return;
+      switch (msg.type) {
+        case 'MOVE':
+          this._processMoveFromSeat(this.guestSeat, msg, true, peer);
+          break;
+        case 'RESIGN':
+          this._processResign(this.guestSeat, msg.matchId);
+          break;
+        case 'DRAW_OFFER':
+          this._processDrawOffer(this.guestSeat, msg.matchId);
+          break;
+        case 'DRAW_RESPONSE':
+          this._processDrawResponse(this.guestSeat, msg);
+          break;
+        case 'TAKEBACK_REQUEST':
+          this._processTakebackRequest(this.guestSeat, msg);
+          break;
+        case 'TAKEBACK_RESPONSE':
+          this._processTakebackResponse(this.guestSeat, msg);
+          break;
+        case 'REMATCH_OFFER':
+          this._processRematchOffer(this.guestSeat, Boolean(msg.swapSides));
+          break;
+        case 'REMATCH_RESPONSE':
+          this._processRematchResponse(this.guestSeat, Boolean(msg.accept));
+          break;
+        case 'CHAT':
+          this.sendChatFromSeat(
+            { rateKey: 'guest', role: 'player', seat: this.guestSeat, name: this.guestProfile?.name || 'Guest' },
+            msg.channel,
+            msg.text,
+            peer
+          );
+          break;
+        case 'REQ_SNAPSHOT':
+          peer.out.enqueue(this.buildRoomSnapshot('player', this.guestSeat, false));
+          break;
+        default:
+          peer.out.enqueue({ type: 'ERROR', code: 'UNKNOWN_FRAME', message: 'Unrecognized frame type.', fatal: false });
+          break;
+      }
+    }
+
+    // Host local actions
+    submitHostMove(moveId) {
+      return this._processMoveFromSeat(
+        this.hostSeat,
+        {
+          matchId: this.matchId,
+          stateEpoch: this.stateEpoch,
+          ply: this.boardDriver.getMoveHistory().length + 1,
+          moveId,
+        },
+        false,
+        null
+      );
+    }
+
+    resignHost() {
+      this._processResign(this.hostSeat, this.matchId);
+    }
+
+    offerDrawFromHost() {
+      return this._processDrawOffer(this.hostSeat, this.matchId);
+    }
+
+    respondDrawFromHost(accept, offerId) {
+      this._processDrawResponse(this.hostSeat, { matchId: this.matchId, offerId, accept });
+    }
+
+    requestTakebackFromHost() {
+      return this._processTakebackRequest(this.hostSeat, { matchId: this.matchId });
+    }
+
+    respondTakebackFromHost(accept, reqId) {
+      this._processTakebackResponse(this.hostSeat, { matchId: this.matchId, reqId, accept });
+    }
+
+    offerRematchFromHost(swapSides = false) {
+      this._processRematchOffer(this.hostSeat, Boolean(swapSides));
+    }
+
+    respondRematchFromHost(accept) {
+      this._processRematchResponse(this.hostSeat, Boolean(accept));
+    }
+
+    sendChatFromHost(channel, text) {
+      return this.sendChatFromSeat(
+        { rateKey: 'host', role: 'player', seat: this.hostSeat, name: this.hostName },
+        channel,
+        text,
+        null
+      );
+    }
+
+    sendChatFromSeat(peerMeta, channel, text, errTargetPeer) {
+      const res = this.chat.acceptIncomingChat(peerMeta, channel, text, this.matchId, this.matchEnded);
+      if (!res.ok) {
+        if (errTargetPeer) {
+          errTargetPeer.out.enqueue({ type: 'ERROR', code: res.code, message: res.error, fatal: false });
+        }
+        return res;
+      }
+      this._fanOutChat(res);
+      this._emitPersist();
+      return res;
+    }
+
+    _fanOutChat(res) {
+      const ev = { type: 'CHAT_EVENT', entry: res.entry };
+      if (res.forwardToPlayers) {
+        if (this.guestPeer) this.guestPeer.out.enqueue(ev);
+        this.onEvent(ev);
+      }
+      if (res.forwardToSpectators) {
+        for (const [, sp] of this.spectators) sp.out.enqueue(ev);
+      }
+    }
+
+    _processMoveFromSeat(seat, msg, isRemote, remotePeer) {
+      if (this.matchEnded) {
+        if (remotePeer) {
+          remotePeer.out.enqueue({
+            type: 'MOVE_NACK',
+            reason: 'MATCH_ENDED',
+            matchId: this.matchId,
+            stateEpoch: this.stateEpoch,
+            expectedPly: this.boardDriver.getMoveHistory().length,
+            stateHash: this.boardDriver.getStateHash(),
+            clocks: this.clocks.snapshot(),
+          });
+        }
+        return { ok: false, reason: 'MATCH_ENDED' };
+      }
+
+      if (!this.guestProfile) {
+        return { ok: false, reason: 'WAITING_FOR_OPPONENT' };
+      }
+
+      const curHist = this.boardDriver.getMoveHistory();
+      const curPly = curHist.length;
+      const nextPly = curPly + 1;
+      const stBefore = this.boardDriver.getState();
+
+      // Handle early Othello autoPass (-1) sent by a native bot while Host's 380ms timer is pending
+      const isOthelloAutoPass = Boolean(stBefore.autoPass && msg.moveId === -1);
+      if (isOthelloAutoPass && this._autoPassTimer) {
+        clearTimeout(this._autoPassTimer);
+        this._autoPassTimer = null;
+        this._autoPassTargetPly = -1;
+      }
+
+      if (
+        (msg.matchId !== undefined && msg.matchId !== this.matchId) ||
+        (msg.stateEpoch !== undefined && msg.stateEpoch !== this.stateEpoch) ||
+        msg.ply !== nextPly ||
+        stBefore.turn !== seat
+      ) {
+        if (remotePeer) {
+          remotePeer.out.enqueue({
+            type: 'MOVE_NACK',
+            reason: 'STALE_EPOCH_OR_TURN',
+            matchId: this.matchId,
+            stateEpoch: this.stateEpoch,
+            expectedPly: curPly,
+            expectedNextPly: nextPly,
+            turn: stBefore.turn,
+            stateHash: this.boardDriver.getStateHash(),
+            clocks: this.clocks.snapshot(),
+          });
+        }
+        return { ok: false, reason: 'STALE_EPOCH_OR_TURN' };
+      }
+
+      if (!Number.isInteger(msg.moveId)) {
+        if (remotePeer) {
+          remotePeer.out.enqueue({ type: 'ERROR', code: 'INVALID_MOVE_TYPE', message: 'moveId must be an integer.', fatal: false });
+        }
+        return { ok: false, reason: 'INVALID_MOVE_TYPE' };
+      }
+
+      // Check WASM legality BEFORE mutating clocks or board
+      const isSpecialLegal = Boolean(stBefore.specialBtn && msg.moveId === stBefore.specialBtn.moveId);
+      const isStandardLegal = Array.isArray(stBefore.legalMoves) && stBefore.legalMoves.includes(msg.moveId);
+      if (!isSpecialLegal && !isStandardLegal) {
+        if (remotePeer) {
+          remotePeer.out.enqueue({
+            type: 'MOVE_NACK',
+            reason: 'ILLEGAL_MOVE',
+            matchId: this.matchId,
+            stateEpoch: this.stateEpoch,
+            expectedPly: curPly,
+            turn: stBefore.turn,
+            stateHash: this.boardDriver.getStateHash(),
+            clocks: this.clocks.snapshot(),
+          });
+        }
+        return { ok: false, reason: 'ILLEGAL_MOVE' };
+      }
+
+      // Check drift-bank clock bounds BEFORE applying the move so flagged moves never mutate state
+      const rttUs = isRemote && remotePeer ? remotePeer.conn.rttUs() : 0;
+      const hostElapsedNow = this.clocks.getCurrentTurnElapsedMs();
+      if (this.clocks.isTimed() && this.clocks.running && curPly > 0 && !isOthelloAutoPass) {
+        // Peek flag check via dry-run calculation or direct applyMove after verifying move
+      }
+
+      // Apply move to Host authoritative WASM board
+      const applied = this.boardDriver.applyMove(msg.moveId, {
+        side: seat,
+        isRemote,
+        autoPass: isOthelloAutoPass,
+      });
+      const appliedOk = applied === true || Boolean(applied && applied.ok);
+      if (!appliedOk) {
+        if (remotePeer) {
+          remotePeer.out.enqueue({
+            type: 'MOVE_NACK',
+            reason: 'APPLY_FAILED',
+            matchId: this.matchId,
+            stateEpoch: this.stateEpoch,
+            expectedPly: curPly,
+            expectedNextPly: nextPly,
+            stateHash: this.boardDriver.getStateHash(),
+            clocks: this.clocks.snapshot(),
+          });
+        }
+        return { ok: false, reason: 'APPLY_FAILED' };
+      }
+
+      const stAfter = this.boardDriver.getState();
+      const newHash = this.boardDriver.getStateHash();
+
+      // Now commit clock deduction (rolling back board if Guest flagged in transit!)
+      const clkRes = this.clocks.applyMove(curPly, seat, stAfter.turn, {
+        isAutoPass: isOthelloAutoPass,
+        isRemote,
+        rttUs,
+        hostElapsedMs: hostElapsedNow,
+        reportedElapsedMs: msg.turnElapsedMs,
+        holdNextTurnStart: Boolean(!stAfter.terminal && stAfter.autoPass),
+      });
+
+      if (clkRes.flagged) {
+        this.boardDriver.applyTakeback(curPly);
+        this._commitMatchEnd({
+          reason: 'clock_flag',
+          winner: 3 - seat,
+          title: `${seat === 1 ? 'Player 2' : 'Player 1'} Wins on Time`,
+          scoreText: 'Time Forfeit',
+          subText: 'Clock expired before move arrived.',
+        });
+        return { ok: false, reason: 'CLOCK_FLAG' };
+      }
+
+      // Validate 64-bit stateHash lockstep (optional only when seatType === 'native_bot')
+      if (isRemote) {
+        const seatType = this.guestProfile?.seatType || 'human';
+        const hashOmittedAllowed = seatType === 'native_bot' && (msg.stateHash === null || msg.stateHash === undefined);
+        if (!hashOmittedAllowed) {
+          const clientHash = typeof msg.stateHash === 'string' ? msg.stateHash.toLowerCase() : '';
+          if (!isValidStateHashHex(clientHash) || clientHash !== newHash) {
+            // Force immediate authoritative resync snapshot to Guest
+            this.stateEpoch++;
+            if (remotePeer) {
+              const resyncSnap = this.buildRoomSnapshot('player', this.guestSeat, false);
+              remotePeer.out.enqueue({
+                ...resyncSnap,
+                type: 'DESYNC_RESYNC',
+                reason: 'STATE_HASH_MISMATCH',
+                snapshot: resyncSnap,
+              });
+            }
+          }
+        }
+      }
+
+      this.stateEpoch++;
+
+      // Cancel any crossing TAKEBACK_REQUEST and expire any pending DRAW_OFFER
+      this._cancelPendingTakeback('superseded_by_move');
+      this._clearPendingDraw('expired_by_move');
+
+      const notation = (applied && typeof applied === 'object' && applied.notation) || this.boardDriver.formatMove(msg.moveId);
+      const clocksSnap = this.clocks.snapshot();
+
+      if (isRemote && remotePeer) {
+        remotePeer.out.enqueue({
+          type: 'MOVE_ACK',
+          matchId: this.matchId,
+          stateEpoch: this.stateEpoch,
+          ply: nextPly,
+          side: seat,
+          moveId: msg.moveId,
+          notation,
+          turn: stAfter.turn,
+          stateHash: newHash,
+          clocks: clocksSnap,
+        });
+      }
+
+      const evFrame = {
+        type: 'MOVE_EVENT',
+        matchId: this.matchId,
+        stateEpoch: this.stateEpoch,
+        ply: nextPly,
+        side: seat,
+        moveId: msg.moveId,
+        notation,
+        autoPass: isOthelloAutoPass,
+        turn: stAfter.turn,
+        stateHash: newHash,
+        clocks: clocksSnap,
+      };
+
+      if (!isRemote && this.guestPeer) {
+        this.guestPeer.out.enqueue(evFrame);
+      }
+      for (const [, sp] of this.spectators) {
+        sp.out.enqueue(evFrame);
+      }
+
+      this.onEvent({ type: 'MOVE_COMMITTED', frame: evFrame });
+
+      if (stAfter.terminal) {
+        this._commitMatchEnd({
+          reason: 'terminal',
+          winner: normalizeWinner(stAfter.winner),
+          title: stAfter.goTitle || 'Match Complete',
+          scoreText: stAfter.goScore || '',
+          subText: stAfter.goSub || '',
+        });
+      } else if (stAfter.autoPass) {
+        this._scheduleAuthoritativeAutoPass(nextPly, stAfter.turn);
+      } else {
+        this._rescheduleTimers();
+        this._emitPersist();
+      }
+
+      return { ok: true, stateEpoch: this.stateEpoch, stateHash: newHash };
+    }
+
+    _scheduleAuthoritativeAutoPass(expectedPrePly, passSeat) {
+      this._clearTurnTimers();
+      this._autoPassTargetPly = expectedPrePly;
+      this._autoPassTimer = setTimeout(() => {
+        this._autoPassTimer = null;
+        this._autoPassTargetPly = -1;
+        if (this.closed || this.matchEnded) return;
+        const hist = this.boardDriver.getMoveHistory();
+        const st = this.boardDriver.getState();
+        if (hist.length !== expectedPrePly || !st.autoPass || st.turn !== passSeat) return;
+
+        const applied = this.boardDriver.applyMove(-1, { side: passSeat, isRemote: false, autoPass: true });
+        const appliedOk = applied === true || Boolean(applied && applied.ok);
+        if (!appliedOk) return;
+        const stAfter = this.boardDriver.getState();
+        const newHash = this.boardDriver.getStateHash();
+        this.clocks.applyMove(expectedPrePly, passSeat, stAfter.turn, { isAutoPass: true, isRemote: false });
+        this.stateEpoch++;
+
+        const evFrame = {
+          type: 'MOVE_EVENT',
+          matchId: this.matchId,
+          stateEpoch: this.stateEpoch,
+          ply: expectedPrePly + 1,
+          side: passSeat,
+          moveId: -1,
+          notation: 'PASS',
+          autoPass: true,
+          turn: stAfter.turn,
+          stateHash: newHash,
+          clocks: this.clocks.snapshot(),
+        };
+        if (this.guestPeer) this.guestPeer.out.enqueue(evFrame);
+        for (const [, sp] of this.spectators) sp.out.enqueue(evFrame);
+        this.onEvent({ type: 'MOVE_COMMITTED', frame: evFrame });
+
+        if (stAfter.terminal) {
+          this._commitMatchEnd({
+            reason: 'terminal',
+            winner: normalizeWinner(stAfter.winner),
+            title: stAfter.goTitle || 'Match Complete',
+            scoreText: stAfter.goScore || '',
+            subText: stAfter.goSub || '',
+          });
+        } else {
+          this._rescheduleTimers();
+          this._emitPersist();
+        }
+      }, OTHELLO_AUTOPASS_DELAY_MS);
+    }
+
+    _processResign(resigningSeat, matchId) {
+      if (this.matchEnded || (matchId !== undefined && matchId !== this.matchId)) return;
+      if (!this.guestProfile) return;
+      const winner = 3 - resigningSeat;
+      const resignName = resigningSeat === this.hostSeat ? this.hostName : (this.guestProfile?.name || 'Opponent');
+      this._commitMatchEnd({
+        reason: 'resign',
+        winner,
+        title: `${resignName} Resigned`,
+        scoreText: winner === 1 ? '1 — 0' : '0 — 1',
+        subText: `Victory awarded to Seat ${winner} by resignation.`,
+      });
+    }
+
+    _processDrawOffer(bySeat, matchId) {
+      if (this.matchEnded || !this.guestProfile) return { ok: false, reason: 'NOT_LIVE' };
+      if (matchId !== undefined && matchId !== this.matchId) return { ok: false, reason: 'STALE_MATCH' };
+      const curPly = this.boardDriver.getMoveHistory().length;
+
+      // If opponent already has an open draw offer at this ply, crossing draw offers auto-agree!
+      if (this.pendingDraw && this.pendingDraw.bySeat !== bySeat && this.pendingDraw.atPly === curPly) {
+        this._clearPendingDraw();
+        this._commitMatchEnd({
+          reason: 'draw_agreed',
+          winner: 0,
+          title: 'Draw by Agreement',
+          scoreText: '½ — ½',
+          subText: 'Both players agreed to a draw.',
+        });
+        return { ok: true, agreed: true };
+      }
+
+      if (this.pendingDraw) return { ok: false, reason: 'OFFER_ALREADY_OPEN' };
+      if (this._drawOfferedAtPlyBySeat[bySeat] === curPly) {
+        return { ok: false, reason: 'ALREADY_OFFERED_THIS_PLY' };
+      }
+      this._drawOfferedAtPlyBySeat[bySeat] = curPly;
+
+      const offerId = randomHex(6);
+      const timer = setTimeout(() => {
+        if (this.pendingDraw && this.pendingDraw.offerId === offerId) {
+          this._clearPendingDraw('timeout');
+        }
+      }, OFFER_EXPIRE_MS);
+
+      this.pendingDraw = { offerId, bySeat, atPly: curPly, timer };
+      const frame = { type: 'DRAW_OFFER', matchId: this.matchId, offerId, bySeat, atPly: curPly };
+      if (bySeat === this.hostSeat) {
+        if (this.guestPeer) this.guestPeer.out.enqueue(frame);
+      } else {
+        this.onEvent(frame);
+      }
+      return { ok: true, offerId };
+    }
+
+    _processDrawResponse(bySeat, msg) {
+      if (this.matchEnded || !this.pendingDraw) return;
+      if (this.pendingDraw.bySeat === bySeat) return;
+      if (msg.offerId && msg.offerId !== this.pendingDraw.offerId) return;
+      const curPly = this.boardDriver.getMoveHistory().length;
+      if (this.pendingDraw.atPly !== curPly) {
+        this._clearPendingDraw('expired_by_move');
+        return;
+      }
+      const offer = this.pendingDraw;
+      this._clearPendingDraw();
+      if (msg.accept) {
+        this._commitMatchEnd({
+          reason: 'draw_agreed',
+          winner: 0,
+          title: 'Draw by Agreement',
+          scoreText: '½ — ½',
+          subText: 'Both players agreed to a draw.',
+        });
+      } else {
+        const respFrame = { type: 'DRAW_RESPONSE', matchId: this.matchId, offerId: offer.offerId, bySeat, accept: false };
+        if (offer.bySeat === this.hostSeat) this.onEvent(respFrame);
+        else if (this.guestPeer) this.guestPeer.out.enqueue(respFrame);
+      }
+    }
+
+    _clearPendingDraw(reason = '') {
+      if (!this.pendingDraw) return;
+      const prev = this.pendingDraw;
+      clearTimeout(prev.timer);
+      this.pendingDraw = null;
+      if (reason) {
+        const ev = { type: 'DRAW_CANCELLED', matchId: this.matchId, offerId: prev.offerId, reason };
+        if (this.guestPeer) this.guestPeer.out.enqueue(ev);
+        this.onEvent(ev);
+      }
+    }
+
+    _processTakebackRequest(bySeat, msg) {
+      if (this.matchEnded || !this.guestProfile) return { ok: false, reason: 'NOT_LIVE' };
+      if (msg.matchId !== undefined && msg.matchId !== this.matchId) return { ok: false, reason: 'STALE_MATCH' };
+      if (this.pendingTakeback) return { ok: false, reason: 'TAKEBACK_ALREADY_PENDING' };
+
+      const hist = this.boardDriver.getMoveHistory();
+      const targetPly = computeTakebackTargetPly(hist, bySeat);
+      if (targetPly < 0 || targetPly >= hist.length) {
+        return { ok: false, reason: 'NO_MOVE_TO_UNDO' };
+      }
+
+      const reqId = randomHex(6);
+      const timer = setTimeout(() => {
+        if (this.pendingTakeback && this.pendingTakeback.reqId === reqId) {
+          this._cancelPendingTakeback('timeout');
+        }
+      }, OFFER_EXPIRE_MS);
+
+      this.pendingTakeback = { reqId, bySeat, fromPly: hist.length, targetPly, timer };
+      const frame = {
+        type: 'TAKEBACK_REQUEST',
+        matchId: this.matchId,
+        reqId,
+        bySeat,
+        fromPly: hist.length,
+        targetPly,
+      };
+      if (bySeat === this.hostSeat) {
+        if (this.guestPeer) this.guestPeer.out.enqueue(frame);
+      } else {
+        this.onEvent(frame);
+      }
+      return { ok: true, reqId, targetPly };
+    }
+
+    _processTakebackResponse(bySeat, msg) {
+      if (this.matchEnded || !this.pendingTakeback) return;
+      if (this.pendingTakeback.bySeat === bySeat) return;
+      if (msg.reqId && msg.reqId !== this.pendingTakeback.reqId) return;
+
+      const hist = this.boardDriver.getMoveHistory();
+      const req = this.pendingTakeback;
+      if (hist.length !== req.fromPly) {
+        this._cancelPendingTakeback('superseded_by_move');
+        return;
+      }
+
+      clearTimeout(req.timer);
+      this.pendingTakeback = null;
+
+      if (!msg.accept) {
+        const decFrame = { type: 'TAKEBACK_RESPONSE', matchId: this.matchId, reqId: req.reqId, bySeat, accept: false };
+        if (req.bySeat === this.hostSeat) this.onEvent(decFrame);
+        else if (this.guestPeer) this.guestPeer.out.enqueue(decFrame);
+        return;
+      }
+
+      if (this._autoPassTimer) {
+        clearTimeout(this._autoPassTimer);
+        this._autoPassTimer = null;
+      }
+      this._clearPendingDraw('superseded_by_takeback');
+
+      this.boardDriver.applyTakeback(req.targetPly);
+      const stNow = this.boardDriver.getState();
+      const clocksSnap = this.clocks.restoreOnTakeback(req.fromPly, req.targetPly, stNow.turn);
+      this.stateEpoch++;
+
+      const appliedFrame = {
+        type: 'TAKEBACK_APPLIED',
+        matchId: this.matchId,
+        stateEpoch: this.stateEpoch,
+        bySeat: req.bySeat,
+        targetPly: req.targetPly,
+        turn: stNow.turn,
+        stateHash: this.boardDriver.getStateHash(),
+        clocks: clocksSnap,
+      };
+      if (this.guestPeer) this.guestPeer.out.enqueue(appliedFrame);
+      for (const [, sp] of this.spectators) sp.out.enqueue(appliedFrame);
+      this.onEvent(appliedFrame);
+      this._rescheduleTimers();
+      this._emitPersist();
+    }
+
+    _cancelPendingTakeback(reason) {
+      if (!this.pendingTakeback) return;
+      const prev = this.pendingTakeback;
+      clearTimeout(prev.timer);
+      this.pendingTakeback = null;
+      const frame = { type: 'TAKEBACK_CANCELLED', matchId: this.matchId, reqId: prev.reqId, reason };
+      if (this.guestPeer) this.guestPeer.out.enqueue(frame);
+      this.onEvent(frame);
+    }
+
+    // Write-once terminal linearizer for a matchId
+    _commitMatchEnd(info) {
+      if (this.matchEnded) return;
+      this.matchEnded = true;
+      this._clearTurnTimers();
+      this._cancelPendingTakeback('match_ended');
+      this._clearPendingDraw('match_ended');
+      this.clocks.stop();
+      this.stateEpoch++;
+
+      const finalPly = this.boardDriver.getMoveHistory().length;
+      const subStr = info.subText || info.sub || '';
+      const endPayload = {
+        type: 'MATCH_END',
+        matchId: this.matchId,
+        stateEpoch: this.stateEpoch,
+        reason: info.reason,
+        winner: normalizeWinner(info.winner),
+        title: info.title || 'Match Complete',
+        scoreText: info.scoreText || '',
+        subText: subStr,
+        sub: subStr,
+        finalPly,
+        stateHash: this.boardDriver.getStateHash(),
+        clocks: this.clocks.snapshot(),
+      };
+      this.endInfo = endPayload;
+
+      if (this.guestPeer) this.guestPeer.out.enqueue(endPayload);
+      for (const [, sp] of this.spectators) sp.out.enqueue(endPayload);
+
+      // Unlock Spectator Lounge backlog for Players in Fair Play mode once game ends!
+      if (this.policy === 'fair') {
+        const unlockFrame = {
+          type: 'SPECTATOR_CHAT_UNLOCK',
+          matchId: this.matchId,
+          spectatorChat: this.chat.buildUnlockPayload(),
+        };
+        if (this.guestPeer) this.guestPeer.out.enqueue(unlockFrame);
+        this.onEvent(unlockFrame);
+      }
+
+      this.onEvent(endPayload);
+      this._emitPersist();
+    }
+
+    _processRematchOffer(bySeat, swapSides) {
+      if (!this.matchEnded || !this.guestProfile) return;
+      const oppSeat = 3 - bySeat;
+      const oppOffer = this.pendingRematch[oppSeat];
+
+      if (oppOffer) {
+        if (oppOffer.swapSides === swapSides) {
+          // Crossing identical rematch offers -> start immediately!
+          this._startRematch(swapSides);
+          return;
+        }
+        // Crossing conflicting swapSides -> Host's offer takes deterministic precedence!
+        if (bySeat === this.hostSeat) {
+          this.pendingRematch[oppSeat] = null;
+          this.pendingRematch[this.hostSeat] = { swapSides };
+          const frame = { type: 'REMATCH_OFFER', matchId: this.matchId, bySeat: this.hostSeat, swapSides, superseded: true };
+          if (this.guestPeer) this.guestPeer.out.enqueue(frame);
+          this.onEvent({ type: 'REMATCH_OFFER_SENT', swapSides });
+          return;
+        } else {
+          // Host already offered a different swapSides; re-remind Guest of Host's offer
+          if (this.guestPeer) {
+            this.guestPeer.out.enqueue({
+              type: 'REMATCH_OFFER',
+              matchId: this.matchId,
+              bySeat: this.hostSeat,
+              swapSides: oppOffer.swapSides,
+              superseded: true,
+            });
+          }
+          return;
+        }
+      }
+
+      this.pendingRematch[bySeat] = { swapSides };
+      const frame = { type: 'REMATCH_OFFER', matchId: this.matchId, bySeat, swapSides };
+      if (bySeat === this.hostSeat) {
+        if (this.guestPeer) this.guestPeer.out.enqueue(frame);
+      } else {
+        this.onEvent(frame);
+      }
+    }
+
+    _processRematchResponse(bySeat, accept) {
+      if (!this.matchEnded) return;
+      const oppSeat = 3 - bySeat;
+      const offer = this.pendingRematch[oppSeat];
+      if (!offer) return;
+      this.pendingRematch[1] = null;
+      this.pendingRematch[2] = null;
+
+      if (!accept) {
+        const dec = { type: 'REMATCH_RESPONSE', matchId: this.matchId, bySeat, accept: false };
+        if (oppSeat === this.hostSeat) this.onEvent(dec);
+        else if (this.guestPeer) this.guestPeer.out.enqueue(dec);
+        return;
+      }
+      this._startRematch(offer.swapSides);
+    }
+
+    _startRematch(swapSides) {
+      this.pendingRematch = { 1: null, 2: null };
+      this._drawOfferedAtPlyBySeat = { 1: -1, 2: -1 };
+      if (swapSides) {
+        this.hostSeat = 3 - this.hostSeat;
+        this.guestSeat = 3 - this.hostSeat;
+      }
+      this.matchId += 1;
+      this.stateEpoch = 0;
+      this.matchEnded = false;
+      this.endInfo = null;
+      this.clocks.reset();
+      this.chat.resetForRematch();
+      this.boardDriver.resetForRematch();
+
+      const baseStart = {
+        type: 'REMATCH_START',
+        matchId: this.matchId,
+        stateEpoch: 0,
+        swapSides,
+        seats: this.buildSeatsDescriptor(),
+        ply: 0,
+        moveHistory: [],
+        turn: this.boardDriver.getState().turn,
+        stateHash: this.boardDriver.getStateHash(),
+        clocks: this.clocks.snapshot(),
+      };
+      if (this.guestPeer) {
+        this.guestPeer.out.enqueue({ ...baseStart, assignedSeat: this.guestSeat });
+      }
+      for (const [, sp] of this.spectators) {
+        sp.out.enqueue({ ...baseStart, assignedSeat: 0 });
+      }
+      this.onEvent({ ...baseStart, assignedSeat: this.hostSeat });
+      this._rescheduleTimers();
+      this._emitPersist();
+    }
+
+    _broadcastRoomMeta() {
+      const meta = {
+        type: 'ROOM_META',
+        matchId: this.matchId,
+        spectatorCount: this.spectators.size,
+        seats: this.buildSeatsDescriptor(),
+      };
+      if (this.guestPeer) this.guestPeer.out.enqueue(meta);
+      for (const [, sp] of this.spectators) sp.out.enqueue(meta);
+      this.onEvent(meta);
+    }
+
+    _clearTurnTimers() {
+      if (this._flagTimer) { clearTimeout(this._flagTimer); this._flagTimer = null; }
+      if (this._ply0AbortTimer) { clearTimeout(this._ply0AbortTimer); this._ply0AbortTimer = null; }
+      if (this._autoPassTimer) { clearTimeout(this._autoPassTimer); this._autoPassTimer = null; }
+    }
+
+    checkAuthoritativeClockNow() {
+      if (this.closed || this.matchEnded || !this.clocks.isTimed() || !this.clocks.running) return;
+      const active = this.clocks.activeSeat;
+      const isRemote = active === this.guestSeat;
+      const rttUs = isRemote && this.guestPeer ? this.guestPeer.conn.rttUs() : 0;
+      const delay = this.clocks.getAuthoritativeFlagDelayMs(active, isRemote, rttUs);
+      const rttGrace = isRemote ? Math.min(1000, Math.max(250, Math.round((rttUs / 1000) * 1.5))) : 0;
+      const elapsed = this.clocks.getCurrentTurnElapsedMs();
+      if (elapsed >= (this.clocks.remainingMs[active] + rttGrace)) {
+        this.clocks.remainingMs[active] = 0;
+        this._commitMatchEnd({
+          reason: 'clock_flag',
+          winner: 3 - active,
+          title: `${active === 1 ? 'Player 2' : 'Player 1'} Wins on Time`,
+          scoreText: 'Time Forfeit',
+          subText: 'Clock expired.',
+        });
+      } else if (delay !== null && !this._flagTimer) {
+        this._rescheduleTimers();
+      }
+    }
+
+    _rescheduleTimers() {
+      if (this._flagTimer) { clearTimeout(this._flagTimer); this._flagTimer = null; }
+      if (this._ply0AbortTimer) { clearTimeout(this._ply0AbortTimer); this._ply0AbortTimer = null; }
+      if (this.closed || this.matchEnded || !this.guestProfile || !this.clocks.isTimed()) return;
+
+      const curPly = this.boardDriver.getMoveHistory().length;
+      if (curPly === 0 && !this.clocks.running) {
+        this._ply0AbortTimer = setTimeout(() => {
+          this._ply0AbortTimer = null;
+          if (!this.closed && !this.matchEnded && this.boardDriver.getMoveHistory().length === 0) {
+            this._commitMatchEnd({
+              reason: 'abandoned',
+              winner: 0,
+              title: 'Match Aborted',
+              scoreText: 'Aborted',
+              subText: 'No opening move played within 30 seconds.',
+            });
+          }
+        }, PLY0_ABORT_MS);
+        return;
+      }
+
+      if (this.clocks.running) {
+        const active = this.clocks.activeSeat;
+        const isRemote = active === this.guestSeat;
+        const rttUs = isRemote && this.guestPeer ? this.guestPeer.conn.rttUs() : 100000;
+        const delayMs = this.clocks.getAuthoritativeFlagDelayMs(active, isRemote, rttUs);
+        if (delayMs !== null) {
+          this._flagTimer = setTimeout(() => {
+            this._flagTimer = null;
+            this.checkAuthoritativeClockNow();
+          }, delayMs + 5);
+        }
+      }
+    }
+
+    async close() {
+      if (this.closed) return;
+      this.closed = true;
+      this._clearTurnTimers();
+      if (this.pendingTakeback) { clearTimeout(this.pendingTakeback.timer); this.pendingTakeback = null; }
+      if (this.pendingDraw) { clearTimeout(this.pendingDraw.timer); this.pendingDraw = null; }
+      if (this.guestPeer) {
+        this.guestPeer.out.close();
+        try { this.guestPeer.stream.destroy(); } catch (_) {}
+        try { this.guestPeer.conn.close(ERR_CODES.ROOM_CLOSED, 'Host closed room'); } catch (_) {}
+        this.guestPeer = null;
+      }
+      for (const id of Array.from(this.spectators.keys())) {
+        this._removeSpectator(id, ERR_CODES.ROOM_CLOSED, 'Host closed room');
+      }
+      if (this.endpoint) {
+        const ep = this.endpoint;
+        this.endpoint = null;
+        await ep.close();
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Match Peer Client Engine (Guest Player or Spectator)
+  // ---------------------------------------------------------------------------
+  class MatchPeerClient {
+    constructor(cfg) {
+      this.transport = cfg.transport;
+      this.ticket = cfg.ticket; // decoded ticket object
+      this.role = cfg.role === 'spectator' ? 'spectator' : 'player';
+      this.seatType = cfg.seatType || 'human';
+      this.displayName = sanitizeDisplayName(cfg.displayName, this.role === 'spectator' ? 'Spectator' : 'Challenger');
+      this.resumeToken = cfg.resumeToken || null;
+      this.secretKeyHex = cfg.secretKeyHex || '';
+      this.boardDriver = cfg.boardDriver;
+      this.onEvent = cfg.onEvent || (() => {});
+      this.clockSource = cfg.clockSource || null;
+      this.autoReconnect = cfg.autoReconnect !== false;
+
+      this.endpoint = null;
+      this.conn = null;
+      this.stream = null;
+      this.out = null;
+
+      this.closed = false;
+      this.superseded = false;
+      this.assignedSeat = 0;
+      this.roomId = '';
+      this.matchId = 1;
+      this.stateEpoch = 0;
+      this.matchEnded = false;
+      this.endInfo = null;
+      this.policy = this.ticket.policy;
+      this.allowSpectators = this.ticket.allowSpectators;
+      this.allowAiSeats = this.ticket.allowAiSeats;
+      this.spectatorCount = 0;
+      this.seats = null;
+
+      this.clocks = new TurnClockAuthority(this.ticket.clockCfg, this.clockSource);
+      this.matchChat = [];
+      this.spectatorChat = [];
+
+      this.pendingUnackedMove = null; // { matchId, stateEpoch, ply, moveId, stateHash, turnElapsedMs, clockRemainingMs }
+      this._reconnectTimer = null;
+      this._reconnectAttempts = 0;
+    }
+
+    async connect() {
+      this.superseded = false;
+      // Privacy invariant: for non-n0 custom relays, force Preset::Empty + enablePkarr=false + minimalNetReport=true
+      // so zero Pkarr or fetch('/ping') redirect requests ever fire!
+      this.endpoint = await this.transport.bind({
+        relayMode: 'custom',
+        customRelayUrl: this.ticket.relayUrl,
+        alpn: ALPN,
+        secretKeyHex: this.secretKeyHex,
+        enablePkarr: false,
+        minimalNetReport: true,
+        enforceV3: Boolean(this.ticket.isOfficialN0),
+      });
+      this.secretKeyHex = this.endpoint.secretKeyHex();
+
+      await this._dialHost(this.ticket.relayUrl);
+    }
+
+    async _dialHost(relayUrl) {
+      let conn;
+      try {
+        conn = await this.endpoint.connect(this.ticket.endpointId, relayUrl, ALPN);
+      } catch (err) {
+        // Optional Pkarr fallback ONLY if ticket is official n0 with pk=1
+        if (this.ticket.isOfficialN0 && this.ticket.enablePkarr && relayUrl) {
+          await this.endpoint.close();
+          this.endpoint = await this.transport.bind({
+            relayMode: this.ticket.isStagingN0 ? 'staging' : 'default',
+            customRelayUrl: '',
+            alpn: ALPN,
+            secretKeyHex: this.secretKeyHex,
+            enablePkarr: true,
+            minimalNetReport: false,
+            enforceV3: true,
+          });
+          await this.endpoint.online();
+          conn = await this.endpoint.connect(this.ticket.endpointId, '', ALPN);
+        } else {
+          throw err;
+        }
+      }
+
+      if (conn.remoteId() && conn.remoteId() !== this.ticket.endpointId) {
+        conn.close(ERR_CODES.SCHEMA_INVALID, 'Remote EndpointId mismatch');
+        throw new Error('Remote EndpointId did not match ticket');
+      }
+
+      const stream = await conn.openBi();
+      const out = new OutboundStreamQueue(stream);
+      const helloFrame = {
+        type: 'HELLO',
+        proto: PROTO_VERSION,
+        gameId: this.ticket.gameId,
+        R: this.ticket.gameInfo.R,
+        C: this.ticket.gameInfo.C,
+        role: this.role,
+        seatType: this.seatType,
+        name: this.displayName,
+      };
+      if (this.role === 'player' && this.resumeToken) {
+        helloFrame.resumeToken = this.resumeToken;
+      }
+      out.enqueue(helloFrame);
+
+      const firstMsg = await readNextFrame(stream);
+      if (firstMsg.type === 'ERROR') {
+        try { stream.destroy(); } catch (_) {}
+        try { conn.close(0, 'rejected'); } catch (_) {}
+        const e = new Error(firstMsg.message || firstMsg.code || 'Join rejected');
+        e.protocolCode = firstMsg.code;
+        e.fatal = Boolean(firstMsg.fatal);
+        throw e;
+      }
+      if (firstMsg.type !== 'ROOM_SNAPSHOT') {
+        try { stream.destroy(); } catch (_) {}
+        try { conn.close(ERR_CODES.SCHEMA_INVALID, 'Expected ROOM_SNAPSHOT'); } catch (_) {}
+        throw new Error('Expected ROOM_SNAPSHOT from Host');
+      }
+
+      this.conn = conn;
+      this.stream = stream;
+      this.out = out;
+      this._reconnectAttempts = 0;
+
+      this._applySnapshot(firstMsg, true);
+
+      conn.onClosed().then((reason) => this._handleDisconnect(String(reason || '')));
+      this._readLoop(stream).catch((err) => {
+        if (!this.closed) this._handleDisconnect(String(err?.closeReason || err?.message || ''));
+      });
+    }
+
+    async _readLoop(stream) {
+      while (!this.closed && this.stream === stream) {
+        const msg = await readNextFrame(stream);
+        this._handleHostFrame(msg);
+      }
+    }
+
+    _applySnapshot(snap, isInitialOrReconnect = false) {
+      this.roomId = snap.roomId || this.roomId;
+      this.matchId = snap.matchId || 1;
+      this.stateEpoch = snap.stateEpoch || 0;
+      this.assignedSeat = snap.assignedSeat || 0;
+      this.policy = snap.policy === 'open' ? 'open' : 'fair';
+      this.allowSpectators = snap.allowSpectators !== false;
+      this.allowAiSeats = snap.allowAiSeats !== false;
+      this.spectatorCount = snap.spectatorCount || 0;
+      this.seats = snap.seats || this.seats;
+      this.matchEnded = Boolean(snap.matchEnded);
+      this.endInfo = snap.endInfo || null;
+      if (snap.sessionToken && this.role === 'player') {
+        this.resumeToken = snap.sessionToken;
+      }
+      if (Array.isArray(snap.matchChat)) this.matchChat = snap.matchChat.slice();
+      if (Array.isArray(snap.spectatorChat)) this.spectatorChat = snap.spectatorChat.slice();
+      this.clocks.loadFromWireSnapshot(snap.clocks);
+
+      // Replay authoritative moveHistory & verify 64-bit stateHash!
+      this.boardDriver.applySnapshot(snap);
+      const localHash = this.boardDriver.getStateHash();
+      if (isValidStateHashHex(snap.stateHash) && isValidStateHashHex(localHash) && localHash !== snap.stateHash) {
+        this.onEvent({ type: 'HASH_DESYNC_ERROR', expected: snap.stateHash, actual: localHash });
+      }
+
+      this.onEvent({ type: 'SNAPSHOT_APPLIED', snapshot: snap, isReconnect: isInitialOrReconnect });
+      this.onEvent({ type: 'PERSIST_STATE' });
+
+      // If Host reloaded right before ACKing our in-flight move at snap.ply, resend it once!
+      const snapPly = Array.isArray(snap.moveHistory) ? snap.moveHistory.length : 0;
+      if (
+        isInitialOrReconnect &&
+        this.pendingUnackedMove &&
+        !this.matchEnded &&
+        this.pendingUnackedMove.matchId === this.matchId &&
+        this.pendingUnackedMove.prePly === snapPly &&
+        this.boardDriver.getState().turn === this.assignedSeat
+      ) {
+        const retryMv = this.pendingUnackedMove.moveId;
+        this.pendingUnackedMove = null;
+        this.submitLocalMove(retryMv);
+      } else {
+        this.pendingUnackedMove = null;
+      }
+    }
+
+    _handleHostFrame(msg) {
+      switch (msg.type) {
+        case 'ROOM_SNAPSHOT':
+          this._applySnapshot(msg, false);
+          break;
+        case 'DESYNC_RESYNC':
+          this.pendingUnackedMove = null;
+          this._applySnapshot(msg.snapshot || msg, false);
+          break;
+        case 'ROOM_META':
+          this.spectatorCount = msg.spectatorCount ?? this.spectatorCount;
+          if (msg.seats) this.seats = msg.seats;
+          this.onEvent(msg);
+          break;
+        case 'MOVE_ACK': {
+          this.stateEpoch = msg.stateEpoch;
+          this.pendingUnackedMove = null;
+          this.clocks.loadFromWireSnapshot(msg.clocks);
+          const localHash = this.boardDriver.getStateHash();
+          if (isValidStateHashHex(msg.stateHash) && isValidStateHashHex(localHash) && localHash !== msg.stateHash) {
+            this.out?.enqueue({ type: 'REQ_SNAPSHOT' });
+          }
+          this.onEvent(msg);
+          break;
+        }
+        case 'MOVE_NACK': {
+          if (this.pendingUnackedMove) {
+            const targetPly = Number.isInteger(msg.expectedPly) ? msg.expectedPly : this.pendingUnackedMove.prePly;
+            this.pendingUnackedMove = null;
+            this.boardDriver.applyTakeback(targetPly);
+          }
+          if (Number.isInteger(msg.stateEpoch)) this.stateEpoch = msg.stateEpoch;
+          if (msg.clocks) this.clocks.loadFromWireSnapshot(msg.clocks);
+          this.onEvent(msg);
+          break;
+        }
+        case 'MOVE_EVENT': {
+          if (msg.matchId !== this.matchId) return;
+          if (this.pendingUnackedMove) {
+            this.boardDriver.applyTakeback(this.pendingUnackedMove.prePly);
+            this.pendingUnackedMove = null;
+          }
+          const curPly = this.boardDriver.getMoveHistory().length;
+          const expectedPly = curPly + 1;
+          if (msg.ply < expectedPly) return; // Duplicate event strictly before next head
+          if (msg.ply > expectedPly) {
+            this.out?.enqueue({ type: 'REQ_SNAPSHOT' });
+            return;
+          }
+          const res = this.boardDriver.applyMove(msg.moveId, {
+            side: msg.side,
+            isRemote: true,
+            autoPass: Boolean(msg.autoPass),
+            notation: msg.notation,
+            clocks: msg.clocks,
+            stateEpoch: msg.stateEpoch,
+          });
+          const resOk = res === true || Boolean(res && res.ok);
+          this.stateEpoch = msg.stateEpoch;
+          this.clocks.loadFromWireSnapshot(msg.clocks);
+          const localHash = this.boardDriver.getStateHash();
+          if (!resOk || (isValidStateHashHex(msg.stateHash) && isValidStateHashHex(localHash) && localHash !== msg.stateHash)) {
+            this.out?.enqueue({ type: 'REQ_SNAPSHOT' });
+            return;
+          }
+          this.onEvent({ type: 'MOVE_COMMITTED', frame: msg });
+          break;
+        }
+        case 'TAKEBACK_APPLIED': {
+          if (msg.matchId !== this.matchId) return;
+          this.pendingUnackedMove = null;
+          this.stateEpoch = msg.stateEpoch;
+          this.boardDriver.applyTakeback(msg.targetPly);
+          this.clocks.loadFromWireSnapshot(msg.clocks);
+          const localHash = this.boardDriver.getStateHash();
+          if (isValidStateHashHex(msg.stateHash) && isValidStateHashHex(localHash) && localHash !== msg.stateHash) {
+            this.out?.enqueue({ type: 'REQ_SNAPSHOT' });
+          }
+          this.onEvent(msg);
+          break;
+        }
+        case 'MATCH_END': {
+          if (msg.matchId !== this.matchId || this.matchEnded) return;
+          if (this.pendingUnackedMove && Number.isInteger(msg.finalPly) && msg.finalPly < this.boardDriver.getMoveHistory().length) {
+            this.boardDriver.applyTakeback(msg.finalPly);
+          }
+          this.pendingUnackedMove = null;
+          this.matchEnded = true;
+          this.endInfo = msg;
+          this.stateEpoch = msg.stateEpoch;
+          this.clocks.loadFromWireSnapshot(msg.clocks);
+          this.clocks.stop();
+          this.onEvent(msg);
+          this.onEvent({ type: 'PERSIST_STATE' });
+          break;
+        }
+        case 'SPECTATOR_CHAT_UNLOCK': {
+          if (Array.isArray(msg.spectatorChat)) {
+            this.spectatorChat = msg.spectatorChat.slice();
+          }
+          this.onEvent(msg);
+          break;
+        }
+        case 'REMATCH_START': {
+          this.pendingUnackedMove = null;
+          this.matchId = msg.matchId;
+          this.stateEpoch = 0;
+          this.matchEnded = false;
+          this.endInfo = null;
+          if (msg.assignedSeat !== undefined) this.assignedSeat = msg.assignedSeat;
+          if (msg.seats) this.seats = msg.seats;
+          if (this.policy === 'fair') this.spectatorChat = [];
+          this.clocks.loadFromWireSnapshot(msg.clocks);
+          this.boardDriver.resetForRematch();
+          this.onEvent(msg);
+          this.onEvent({ type: 'PERSIST_STATE' });
+          break;
+        }
+        case 'CHAT_EVENT': {
+          if (msg.entry) {
+            const buf = msg.entry.channel === 'spectator' ? this.spectatorChat : this.matchChat;
+            buf.push(msg.entry);
+            if (buf.length > CHAT_RING_CAP) buf.splice(0, buf.length - CHAT_RING_CAP);
+            this.onEvent(msg);
+          }
+          break;
+        }
+        case 'TAKEBACK_REQUEST':
+        case 'TAKEBACK_RESPONSE':
+        case 'TAKEBACK_CANCELLED':
+        case 'DRAW_OFFER':
+        case 'DRAW_RESPONSE':
+        case 'DRAW_CANCELLED':
+        case 'REMATCH_OFFER':
+        case 'REMATCH_RESPONSE':
+        case 'ERROR':
+          this.onEvent(msg);
+          break;
+      }
+    }
+
+    submitLocalMove(moveId) {
+      if (this.closed || this.matchEnded || this.role !== 'player') {
+        return { ok: false, reason: 'NOT_PLAYER_OR_ENDED' };
+      }
+      if (this.pendingUnackedMove) {
+        return { ok: false, reason: 'MOVE_IN_FLIGHT' };
+      }
+      const st = this.boardDriver.getState();
+      if (st.turn !== this.assignedSeat) {
+        return { ok: false, reason: 'NOT_YOUR_TURN' };
+      }
+      const prePly = this.boardDriver.getMoveHistory().length;
+      const postPly = prePly + 1;
+      const turnElapsedMs = this.clocks.getCurrentTurnElapsedMs();
+      const preRem = this.clocks.getLiveRemainingMs(this.assignedSeat);
+      const clockRemainingMs = this.clocks.isTimed() && prePly > 0
+        ? Math.max(0, preRem + this.clocks.incMs)
+        : this.clocks.baseMs;
+
+      const applied = this.boardDriver.applyMove(moveId, { side: this.assignedSeat, isRemote: false });
+      const appliedOk = applied === true || Boolean(applied && applied.ok);
+      if (!appliedOk) {
+        return { ok: false, reason: 'ILLEGAL_LOCAL_MOVE' };
+      }
+      const stateHash = this.seatType === 'native_bot' && this.boardDriver.omitStateHash
+        ? null
+        : this.boardDriver.getStateHash();
+
+      const frame = {
+        type: 'MOVE',
+        matchId: this.matchId,
+        stateEpoch: this.stateEpoch,
+        ply: postPly,
+        moveId,
+        stateHash,
+        clockRemainingMs,
+        turnElapsedMs,
+      };
+      this.pendingUnackedMove = { ...frame, prePly };
+      this.out?.enqueue(frame);
+      return { ok: true };
+    }
+
+    sendResign() {
+      this.out?.enqueue({ type: 'RESIGN', matchId: this.matchId });
+    }
+
+    sendDrawOffer() {
+      this.out?.enqueue({ type: 'DRAW_OFFER', matchId: this.matchId });
+    }
+
+    sendDrawResponse(accept, offerId) {
+      this.out?.enqueue({ type: 'DRAW_RESPONSE', matchId: this.matchId, offerId, accept: Boolean(accept) });
+    }
+
+    sendTakebackRequest() {
+      this.out?.enqueue({ type: 'TAKEBACK_REQUEST', matchId: this.matchId });
+    }
+
+    sendTakebackResponse(accept, reqId) {
+      this.out?.enqueue({ type: 'TAKEBACK_RESPONSE', matchId: this.matchId, reqId, accept: Boolean(accept) });
+    }
+
+    sendRematchOffer(swapSides = false) {
+      this.out?.enqueue({ type: 'REMATCH_OFFER', matchId: this.matchId, swapSides: Boolean(swapSides) });
+    }
+
+    sendRematchResponse(accept) {
+      this.out?.enqueue({ type: 'REMATCH_RESPONSE', matchId: this.matchId, accept: Boolean(accept) });
+    }
+
+    sendChat(channel, text) {
+      const cleaned = sanitizeChatText(text);
+      if (!cleaned) return false;
+      return Boolean(this.out?.enqueue({ type: 'CHAT', channel, text: cleaned }));
+    }
+
+    exportPersistedState() {
+      return {
+        role: this.role,
+        gameId: this.ticket.gameId,
+        roomId: this.roomId,
+        ticket: this.ticket.token,
+        seat: this.assignedSeat,
+        seatType: this.seatType,
+        sessionToken: this.resumeToken,
+        secretKeyHex: this.secretKeyHex,
+        displayName: this.displayName,
+      };
+    }
+
+    _handleDisconnect(reasonStr) {
+      if (this.closed) return;
+      if (this.out) { this.out.close(); this.out = null; }
+      if (this.stream) { try { this.stream.destroy(); } catch (_) {} this.stream = null; }
+      if (this.conn) { try { this.conn.destroy(); } catch (_) {} this.conn = null; }
+
+      // Duplicate-tab storm halt: ERR_SESSION_SUPERSEDED (4005) MUST stop auto-reconnecting!
+      if (reasonStr.includes('4005') || reasonStr.includes('ERR_SESSION_SUPERSEDED')) {
+        this.superseded = true;
+        this.onEvent({ type: 'SESSION_SUPERSEDED' });
+        return;
+      }
+
+      this.onEvent({ type: 'DISCONNECTED', reason: reasonStr });
+      if (!this.autoReconnect) return;
+      this._scheduleReconnect();
+    }
+
+    _scheduleReconnect() {
+      if (this.closed || this.superseded || this._reconnectTimer) return;
+      if (this._reconnectAttempts >= 18) {
+        this.onEvent({ type: 'RECONNECT_EXHAUSTED' });
+        return;
+      }
+      const delay = Math.min(10000, 600 * Math.pow(1.45, this._reconnectAttempts++));
+      this._reconnectTimer = setTimeout(async () => {
+        this._reconnectTimer = null;
+        if (this.closed || this.superseded) return;
+        this.onEvent({ type: 'RECONNECTING', attempt: this._reconnectAttempts });
+        try {
+          await this._dialHost(this.ticket.relayUrl);
+        } catch (err) {
+          if (err?.fatal) {
+            this.onEvent({ type: 'RECONNECT_REJECTED', error: err.message, code: err.protocolCode });
+            return;
+          }
+          this._scheduleReconnect();
+        }
+      }, delay);
+    }
+
+    async reclaimSupersededSeat() {
+      if (this.closed) return;
+      this.superseded = false;
+      this._reconnectAttempts = 0;
+      await this._dialHost(this.ticket.relayUrl);
+    }
+
+    async close() {
+      if (this.closed) return;
+      this.closed = true;
+      if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+      if (this.out) { this.out.close(); this.out = null; }
+      if (this.stream) { try { this.stream.destroy(); } catch (_) {} this.stream = null; }
+      if (this.conn) { try { this.conn.close(0, 'client_leave'); } catch (_) {} this.conn = null; }
+      if (this.endpoint) {
+        const ep = this.endpoint;
+        this.endpoint = null;
+        await ep.close();
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Opaque-Origin <iframe sandbox="allow-scripts"> + Strict CSP3 Worker Bot Host
+  // (BoardPack Bot Protocol v1)
+  // ---------------------------------------------------------------------------
+  function buildOpaqueIframeBotSrcdoc(channelSecret) {
+    // Zero external URLs; opaque null origin blocks indexedDB/caches/OPFS/BroadcastChannel;
+    // strict CSP3 inherited by nested blob: Worker blocks all network/subresource requests!
+    const csp = "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none';";
+    const preamble = [
+      "'use strict';",
+      "(() => {",
+      "  const lock = (k) => { try { Object.defineProperty(self, k, { value: undefined, writable: false, configurable: false }); } catch (_) { try { self[k] = undefined; } catch (__) {} } };",
+      "  ['fetch','XMLHttpRequest','WebSocket','EventSource','WebTransport','Worker','SharedWorker','importScripts','BroadcastChannel','indexedDB','caches'].forEach(lock);",
+      "})();",
+    ].join('\n');
+
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"></head><body><script>
+(() => {
+  'use strict';
+  const SECRET = ${JSON.stringify(channelSecret)};
+  const PREAMBLE = ${JSON.stringify(preamble)};
+  let worker = null;
+  const reply = (payload) => parent.postMessage({ __bpBotBridge: 1, secret: SECRET, ...payload }, '*');
+  const kill = () => { if (worker) { try { worker.terminate(); } catch (_) {} worker = null; } };
+  window.addEventListener('message', (ev) => {
+    if (ev.source !== parent || !ev.data || ev.data.secret !== SECRET) return;
+    const msg = ev.data;
+    if (msg.cmd === 'terminate') { kill(); return; }
+    if (msg.cmd === 'spawn') {
+      kill();
+      try {
+        const blob = new Blob([PREAMBLE + '\\n' + String(msg.botCode || '')], { type: 'text/javascript' });
+        const url = URL.createObjectURL(blob);
+        worker = new Worker(url);
+        URL.revokeObjectURL(url);
+        worker.onmessage = (wev) => {
+          const d = wev.data;
+          if (d && typeof d === 'object') reply({ kind: 'bot_msg', data: { type: String(d.type || ''), reqId: d.reqId, moveId: d.moveId, info: typeof d.info === 'string' ? d.info.slice(0, 120) : undefined } });
+        };
+        worker.onerror = (err) => {
+          reply({ kind: 'bot_err', message: String(err && err.message ? err.message : 'Worker runtime error') });
+        };
+        worker.postMessage({ type: 'init', protocolVersion: 1, ...msg.initPayload });
+        reply({ kind: 'spawn_ok' });
+      } catch (e) {
+        reply({ kind: 'bot_err', message: String(e && e.message ? e.message : e) });
+      }
+      return;
+    }
+    if (msg.cmd === 'think' && worker) {
+      try { worker.postMessage(msg.payload); } catch (e) { reply({ kind: 'bot_err', message: String(e) }); }
+    }
+  });
+  reply({ kind: 'bridge_ready' });
+})();
+<\/script></body></html>`;
+  }
+
+  class SandboxedWorkerBotRunner {
+    constructor(opts = {}) {
+      this.botCode = String(opts.botCode || '');
+      this.botName = sanitizeDisplayName(opts.botName || 'Worker Bot', 'Worker Bot');
+      this.defaultTimeoutMs = Math.max(200, Math.min(30000, opts.defaultTimeoutMs || 4000));
+      this.mountParent = opts.mountParent || null;
+      this.customExecutor = opts.customExecutor || null; // Used by Node.js unit tests
+      this.onError = opts.onError || (() => {});
+
+      this._initPayload = null;
+      this._iframe = null;
+      this._secret = randomHex(16);
+      this._ready = false;
+      this._readyWaiters = [];
+      this._pendingThink = null;
+      this._reqSeq = 1;
+      this._destroyed = false;
+      this._boundOnMsg = (ev) => this._handleBridgeMessage(ev);
+    }
+
+    async init(initPayload) {
+      this._initPayload = { ...initPayload };
+      if (this.customExecutor) {
+        await this.customExecutor({ type: 'init', protocolVersion: 1, ...this._initPayload }, this.botCode);
+        this._ready = true;
+        return;
+      }
+      await this._ensureIframeSpawned();
+    }
+
+    async _ensureIframeSpawned() {
+      if (this._destroyed) throw new Error('Bot runner destroyed');
+      if (this._iframe && this._ready) return;
+      this._teardownIframe();
+
+      this._secret = randomHex(16);
+      if (typeof window !== 'undefined') {
+        window.addEventListener('message', this._boundOnMsg);
+      }
+      const iframe = document.createElement('iframe');
+      iframe.setAttribute('sandbox', 'allow-scripts');
+      iframe.setAttribute('aria-hidden', 'true');
+      iframe.tabIndex = -1;
+      iframe.style.cssText = 'display:none!important;width:0;height:0;border:0;position:absolute;pointer-events:none;';
+      iframe.srcdoc = buildOpaqueIframeBotSrcdoc(this._secret);
+
+      const bridgeReady = new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('Bot sandbox iframe boot timed out')), 3000);
+        this._readyWaiters.push({
+          resolve: () => { clearTimeout(t); resolve(); },
+          reject: (e) => { clearTimeout(t); reject(e); },
+        });
+      });
+
+      const parentEl = this.mountParent || document.body;
+      parentEl.appendChild(iframe);
+      this._iframe = iframe;
+      await bridgeReady;
+
+      const spawnReady = new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('Bot Worker spawn timed out')), 3000);
+        this._readyWaiters.push({
+          resolve: () => { clearTimeout(t); resolve(); },
+          reject: (e) => { clearTimeout(t); reject(e); },
+        });
+      });
+      this._iframe.contentWindow.postMessage({
+        secret: this._secret,
+        cmd: 'spawn',
+        botCode: this.botCode,
+        initPayload: this._initPayload,
+      }, '*');
+      await spawnReady;
+      this._ready = true;
+    }
+
+    _handleBridgeMessage(ev) {
+      if (!this._iframe || ev.source !== this._iframe.contentWindow) return;
+      const d = ev.data;
+      if (!d || d.__bpBotBridge !== 1 || d.secret !== this._secret) return;
+
+      if (d.kind === 'bridge_ready' || d.kind === 'spawn_ok') {
+        const w = this._readyWaiters.shift();
+        if (w) w.resolve();
+        return;
+      }
+      if (d.kind === 'bot_err') {
+        while (this._readyWaiters.length > 0) this._readyWaiters.shift().reject(new Error(d.message));
+        if (this._pendingThink) {
+          const p = this._pendingThink;
+          this._pendingThink = null;
+          p.reject(new Error(d.message || 'Worker error'));
+        }
+        return;
+      }
+      if (d.kind === 'bot_msg' && d.data && d.data.type === 'move' && this._pendingThink) {
+        if (d.data.reqId === this._pendingThink.reqId) {
+          const p = this._pendingThink;
+          this._pendingThink = null;
+          p.resolve(d.data.moveId);
+        }
+      }
+    }
+
+    async think(thinkInput) {
+      const legalMoves = Array.isArray(thinkInput.legalMoves) ? thinkInput.legalMoves : [];
+      if (legalMoves.length === 0) return { moveId: null, fallback: false };
+
+      const clockMs = Number.isFinite(thinkInput.clockMs) && thinkInput.clockMs > 0 ? thinkInput.clockMs : 0;
+      const maxAllowedMs = clockMs > 0
+        ? Math.max(80, Math.min(this.defaultTimeoutMs, clockMs - 300))
+        : this.defaultTimeoutMs;
+
+      const reqId = this._reqSeq++;
+      const payload = {
+        type: 'think',
+        reqId,
+        ply: thinkInput.ply,
+        turn: thinkInput.turn,
+        moveHistory: thinkInput.moveHistory,
+        legalMoves: legalMoves.slice(),
+        stateHash: thinkInput.stateHash,
+        clockMs,
+        opponentClockMs: thinkInput.opponentClockMs || 0,
+        state: thinkInput.state,
+      };
+
+      try {
+        let chosenMoveId;
+        if (this.customExecutor) {
+          chosenMoveId = await new Promise((resolve, reject) => {
+            const t = setTimeout(() => reject(new Error('Bot timed out')), maxAllowedMs);
+            Promise.resolve(this.customExecutor(payload, this.botCode)).then(
+              (res) => { clearTimeout(t); resolve(res?.moveId ?? res); },
+              (err) => { clearTimeout(t); reject(err); }
+            );
+          });
+        } else {
+          await this._ensureIframeSpawned();
+          chosenMoveId = await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              if (this._pendingThink && this._pendingThink.reqId === reqId) {
+                this._pendingThink = null;
+              }
+              reject(new Error(`Bot exceeded ${maxAllowedMs}ms turn time limit`));
+            }, maxAllowedMs);
+            this._pendingThink = {
+              reqId,
+              resolve: (mv) => { clearTimeout(timer); resolve(mv); },
+              reject: (err) => { clearTimeout(timer); reject(err); },
+            };
+            this._iframe.contentWindow.postMessage({
+              secret: this._secret,
+              cmd: 'think',
+              payload,
+            }, '*');
+          });
+        }
+
+        if (!Number.isInteger(chosenMoveId) || !legalMoves.includes(chosenMoveId)) {
+          throw new Error(`Bot returned illegal moveId: ${String(chosenMoveId)}`);
+        }
+        return { moveId: chosenMoveId, fallback: false };
+      } catch (err) {
+        // Terminate hung/crashed Worker immediately, respawn clean next turn, play legalMoves[0] fallback!
+        this._teardownIframe();
+        const reason = String(err && err.message ? err.message : err);
+        this.onError(reason);
+        return { moveId: legalMoves[0], fallback: true, error: reason };
+      }
+    }
+
+    _teardownIframe() {
+      this._ready = false;
+      this._pendingThink = null;
+      while (this._readyWaiters.length > 0) {
+        this._readyWaiters.shift().reject(new Error('Sandbox reset'));
+      }
+      if (this._iframe) {
+        try {
+          this._iframe.contentWindow?.postMessage({ secret: this._secret, cmd: 'terminate' }, '*');
+        } catch (_) {}
+        try { this._iframe.remove(); } catch (_) {}
+        this._iframe = null;
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('message', this._boundOnMsg);
+      }
+    }
+
+    destroy() {
+      this._destroyed = true;
+      this._teardownIframe();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Browser Shell UI Controller (window.BoardPackOnline.attach(hostApi))
+  // ---------------------------------------------------------------------------
+  const COMPANION_CSS = `
+.bp-onl-dialog{background:linear-gradient(165deg,#201812,#15100c);color:#f4ece0;border:1.5px solid rgba(223,182,107,.5);border-radius:16px;padding:0;max-width:520px;width:calc(100vw - 28px);box-shadow:0 24px 64px rgba(0,0,0,.78);font-family:inherit}
+.bp-onl-dialog::backdrop{background:rgba(8,6,5,.74);backdrop-filter:blur(4px)}
+.bp-onl-head{display:flex;justify-content:space-between;align-items:flex-start;padding:16px 20px 12px;border-bottom:1px solid rgba(223,182,107,.18)}
+.bp-onl-eye{font-size:.68rem;text-transform:uppercase;letter-spacing:.1em;color:#dfb66b;font-weight:700}
+.bp-onl-title{font-size:1.12rem;font-weight:700;margin:2px 0 0;color:#fff5e0}
+.bp-onl-body{padding:16px 20px;display:flex;flex-direction:column;gap:12px;max-height:74vh;overflow-y:auto}
+.bp-onl-foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 20px 16px;border-top:1px solid rgba(223,182,107,.16)}
+.bp-onl-tabs{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;background:rgba(0,0,0,.28);padding:4px;border-radius:10px}
+.bp-onl-tab{background:transparent;border:1px solid transparent;color:#b9aa96;padding:7px 8px;border-radius:8px;font-size:.78rem;font-weight:600;cursor:pointer}
+.bp-onl-tab.active{background:rgba(223,182,107,.18);border-color:rgba(223,182,107,.5);color:#f7dc9c}
+.bp-onl-row{display:flex;flex-direction:column;gap:5px}
+.bp-onl-grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.bp-onl-lbl{font-size:.74rem;color:#cdbda6;font-weight:600}
+.bp-onl-inp,.bp-onl-sel{background:#120d0a;border:1px solid rgba(223,182,107,.32);color:#f4ece0;padding:8px 10px;border-radius:8px;font-size:.83rem;font-family:inherit;width:100%}
+.bp-onl-inp:focus,.bp-onl-sel:focus{outline:1.5px solid #dfb66b;border-color:#dfb66b}
+.bp-onl-checks{display:flex;flex-wrap:wrap;gap:14px;font-size:.79rem;color:#e4d7c3}
+.bp-onl-checks label{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.bp-onl-notice{padding:11px 13px;border-radius:10px;font-size:.8rem;line-height:1.45;background:rgba(223,182,107,.1);border:1px solid rgba(223,182,107,.35);color:#efe3cf}
+.bp-onl-warn{padding:12px 14px;border-radius:10px;font-size:.82rem;line-height:1.48;background:rgba(210,58,52,.16);border:1.5px solid rgba(235,95,85,.72);color:#ffe4e0}
+.bp-onl-mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.78rem;background:rgba(0,0,0,.38);padding:2px 6px;border-radius:5px;color:#f7dc9c;word-break:break-all}
+.bp-onl-kv{display:grid;grid-template-columns:auto 1fr;gap:5px 12px;font-size:.81rem;padding:10px 12px;background:rgba(0,0,0,.25);border-radius:9px;border:1px solid rgba(223,182,107,.2)}
+.bp-onl-kv span:nth-child(odd){color:#a99985}
+.bp-onl-kv span:nth-child(even){color:#fff5e0;font-weight:600}
+.bp-onl-err{color:#ff8e88;font-size:.78rem;min-height:1em}
+.bp-onl-badge-ok{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;background:rgba(70,200,132,.18);border:1px solid rgba(70,200,132,.55);color:#8df0b8;font-size:.73rem;font-weight:700}
+.bp-onl-badge-warn{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;background:rgba(235,155,60,.2);border:1px solid rgba(235,155,60,.65);color:#ffd28a;font-size:.73rem;font-weight:700}
+`;
+
+  function injectCompanionStyles() {
+    if (typeof document === 'undefined' || document.getElementById('bpOnlineCompanionStyles')) return;
+    const st = document.createElement('style');
+    st.id = 'bpOnlineCompanionStyles';
+    st.textContent = COMPANION_CSS;
+    document.head.appendChild(st);
+  }
+
+  function safeLocalGet(key) {
+    try { return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null; } catch (_) { return null; }
+  }
+  function safeLocalSet(key, val) {
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem(key, val); } catch (_) {}
+  }
+  function safeSessionGet(key) {
+    try { return typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(key) : null; } catch (_) { return null; }
+  }
+  function safeSessionSet(key, val) {
+    try { if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(key, val); } catch (_) {}
+  }
+  function safeSessionRemove(key) {
+    try { if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(key); } catch (_) {}
+  }
+
+  function attach(hostApi) {
+    if (!hostApi) throw new Error('BoardPackOnline.attach requires hostApi');
+    injectCompanionStyles();
+
+    const GAME_ID = hostApi.GAME_ID || hostApi.CFG?.game || 'othello';
+    const R = hostApi.CFG?.R || GAME_HTML_MAP[GAME_ID]?.R || 8;
+    const C = hostApi.CFG?.C || GAME_HTML_MAP[GAME_ID]?.C || 8;
+    const SESSION_KEY = SESSION_KEY_PREFIX + GAME_ID;
+
+    const $ = (id) => (typeof document !== 'undefined' ? document.getElementById(id) : null);
+    const dom = Object.assign({
+      btnOnline: $('btnOnline'),
+      clockP1: $('clockP1'),
+      clockP2: $('clockP2'),
+      spectatorPill: $('spectatorPill'),
+      seatBadgeP1: $('seatBadgeP1'),
+      seatBadgeP2: $('seatBadgeP2'),
+      onlineMatchBar: $('onlineMatchBar'),
+      onlineBarInfo: $('onlineBarInfo'),
+      btnOnlineInvite: $('btnOnlineInvite'),
+      btnOnlineTakeback: $('btnOnlineTakeback'),
+      btnOnlineDraw: $('btnOnlineDraw'),
+      btnOnlineResign: $('btnOnlineResign'),
+      btnOnlineLeave: $('btnOnlineLeave'),
+      onlineOfferBanner: $('onlineOfferBanner'),
+      tabBtnChat: $('tabBtnChat'),
+      chatUnreadBadge: $('chatUnreadBadge'),
+      tabChat: $('tab-chat'),
+      chatChanBar: $('chatChanBar'),
+      btnChatMute: $('btnChatMute'),
+      chatMessages: $('chatMessages'),
+      chatForm: $('chatForm'),
+      chatInput: $('chatInput'),
+      btnChatSend: $('btnChatSend'),
+      modalMount: $('bpOnlineModalMount') || (typeof document !== 'undefined' ? document.body : null),
+    }, hostApi.dom || {});
+
+    const isMockNet = typeof location !== 'undefined' && /[?&]net=mock\b/.test(location.search || '');
+    const transport = hostApi.transportOverride || (isMockNet ? new MockBroadcastTransport() : new IrohWasmTransport());
+    const confirmFn = hostApi.confirmFn || ((msg) => (typeof window !== 'undefined' && typeof window.confirm === 'function' ? window.confirm(msg) : true));
+
+    let hostEngine = null;
+    let clientEngine = null;
+    let localBotRunner = null;
+    let loadedBotScript = null; // { name, code }
+    let offlineBotSeat = 0;
+    let activeChatChan = 'match';
+    let chatMuted = false;
+    let unreadCount = 0;
+    let clockRafId = 0;
+    let activeDialog = null;
+    let aiTurnLockKey = '';
+    let localPendingRematch = false;
+    let incomingRematchOffer = null;
+    let offerBannerOpen = false;
+
+    let btnOnlineRematch = $('btnOnlineRematch');
+    if (!btnOnlineRematch && dom.onlineMatchBar && typeof document !== 'undefined') {
+      const actionsWrap = dom.onlineMatchBar.querySelector?.('.online-bar-actions');
+      if (actionsWrap) {
+        btnOnlineRematch = document.createElement('button');
+        btnOnlineRematch.type = 'button';
+        btnOnlineRematch.id = 'btnOnlineRematch';
+        btnOnlineRematch.className = 'btn compact primary';
+        btnOnlineRematch.style.display = 'none';
+        btnOnlineRematch.title = 'Offer or accept rematch (same or swapped sides)';
+        btnOnlineRematch.textContent = 'Rematch';
+        actionsWrap.insertBefore(btnOnlineRematch, dom.btnOnlineLeave || null);
+      }
+    }
+
+    const boardDriver = {
+      getState: () => hostApi.getGameState(),
+      getStateHash: () => hostApi.getStateHash(),
+      getMoveHistory: () => hostApi.getMoveHistory(),
+      formatMove: (mv) => hostApi.formatMove(mv),
+      applyMove: (mv, meta) => hostApi.applyRemoteMove(mv, meta),
+      applyTakeback: (targetPly) => hostApi.applyTakeback(targetPly),
+      applySnapshot: (snap) => hostApi.applyOnlineSnapshot(snap),
+      resetForRematch: () => hostApi.applyRematchStart(null),
+    };
+
+    function getActiveClockObj() {
+      if (hostEngine) return hostEngine.clocks;
+      if (clientEngine) return clientEngine.clocks;
+      return null;
+    }
+
+    function getMyRole() {
+      if (hostEngine) return 'player';
+      if (clientEngine) return clientEngine.role;
+      return 'offline';
+    }
+
+    function getMySeat() {
+      if (hostEngine) return hostEngine.hostSeat;
+      if (clientEngine) return clientEngine.assignedSeat;
+      return 0;
+    }
+
+    function getMySeatType() {
+      if (hostEngine) return hostEngine.hostSeatType;
+      if (clientEngine) return clientEngine.seatType;
+      return 'human';
+    }
+
+    function isSessionActive() {
+      return Boolean(hostEngine || clientEngine);
+    }
+
+    function isSessionEnded() {
+      if (hostEngine) return hostEngine.matchEnded;
+      if (clientEngine) return clientEngine.matchEnded;
+      return false;
+    }
+
+    function buildShellSeats(seatsDesc, mySeat, myRole, mySeatType) {
+      const mk = (sNum) => {
+        const d = seatsDesc?.[sNum];
+        const isMine = myRole === 'player' && mySeat === sNum;
+        const kind = isMine ? mapSeatKind(mySeatType) : 'remote';
+        return {
+          kind,
+          isLocal: isMine,
+          isAi: kind === 'builtin_ai' || kind === 'worker_bot',
+          label: d?.name || (isMine ? 'You' : `Seat ${sNum}`),
+          badge: d?.badge || '',
+          connected: d ? d.connected !== false : true,
+        };
+      };
+      return { 1: mk(1), 2: mk(2) };
+    }
+
+    function syncShellOnlineState(extra = {}) {
+      if (!hostEngine && !clientEngine) {
+        hostApi.applyOnlineState({
+          active: false,
+          matchEnded: false,
+          role: 'offline',
+          mySeat: 0,
+          localSeat: 0,
+          policy: 'fair',
+          spectatorCount: 0,
+          ...extra,
+        });
+        updateCompanionDom();
+        return;
+      }
+
+      const isHost = Boolean(hostEngine);
+      const role = getMyRole();
+      const mySeat = getMySeat();
+      const mySeatType = getMySeatType();
+      const seatsDesc = isHost ? hostEngine.buildSeatsDescriptor() : clientEngine.seats;
+      const policy = isHost ? hostEngine.policy : clientEngine.policy;
+      const matchEnded = isSessionEnded();
+      const specCount = isHost ? hostEngine.spectators.size : clientEngine.spectatorCount;
+      const canAct = role === 'player' && !matchEnded && (
+        isHost ? Boolean(hostEngine.guestProfile) : Boolean(clientEngine.conn && !clientEngine.superseded)
+      );
+      const clkObj = getActiveClockObj();
+      const regionLabel = isHost
+        ? (hostEngine.relayInfo?.isOfficialN0 ? `n0 ${hostEngine.relayInfo.regionInfo?.label || 'Official'}` : `Custom · ${hostEngine.relayInfo?.hostname || 'relay'}`)
+        : (clientEngine.ticket.isOfficialN0 ? `n0 ${clientEngine.ticket.regionInfo?.label || 'Official'}` : `Custom · ${clientEngine.ticket.relayHost}`);
+
+      hostApi.applyOnlineState({
+        active: true,
+        isHost,
+        role,
+        mySeat,
+        localSeat: mySeat,
+        canAct,
+        roomId: isHost ? hostEngine.roomId : clientEngine.roomId,
+        matchId: isHost ? hostEngine.matchId : clientEngine.matchId,
+        stateEpoch: isHost ? hostEngine.stateEpoch : clientEngine.stateEpoch,
+        timed: Boolean(clkObj && clkObj.isTimed()),
+        clocks: clkObj ? clkObj.snapshot() : null,
+        policy,
+        matchEnded,
+        allowSpectators: isHost ? hostEngine.allowSpectators : clientEngine.allowSpectators,
+        allowAiSeats: isHost ? hostEngine.allowAiSeats : clientEngine.allowAiSeats,
+        spectatorCount: specCount,
+        relayRegion: regionLabel,
+        seats: buildShellSeats(seatsDesc, mySeat, role, mySeatType),
+        ...extra,
+      });
+
+      updateCompanionDom();
+      ensureClockTicker();
+      maybeDriveLocalAiOrBotTurn();
+    }
+
+    function updateCompanionDom() {
+      const active = isSessionActive();
+      const ended = isSessionEnded();
+      const role = getMyRole();
+      const mySeat = getMySeat();
+      const isHost = Boolean(hostEngine);
+      const barMain = dom.onlineMatchBar?.querySelector?.('.online-bar-main');
+
+      if (dom.onlineMatchBar) {
+        if (active) {
+          if (barMain) barMain.style.display = '';
+          dom.onlineMatchBar.style.display = 'flex';
+        } else if (offerBannerOpen) {
+          if (barMain) barMain.style.display = 'none';
+          dom.onlineMatchBar.style.display = 'flex';
+        } else {
+          if (barMain) barMain.style.display = '';
+          dom.onlineMatchBar.style.display = 'none';
+        }
+      }
+      if (dom.tabBtnChat) dom.tabBtnChat.style.display = active ? 'inline-flex' : 'none';
+      if (dom.spectatorPill) {
+        const allowSpec = isHost ? hostEngine.allowSpectators : clientEngine?.allowSpectators;
+        const cnt = isHost ? hostEngine.spectators.size : (clientEngine?.spectatorCount || 0);
+        dom.spectatorPill.style.display = (active && (allowSpec || cnt > 0)) ? 'inline-flex' : 'none';
+        dom.spectatorPill.textContent = `👁 ${cnt}`;
+        dom.spectatorPill.title = `${cnt} spectator${cnt === 1 ? '' : 's'} watching`;
+      }
+
+      const seatsDesc = isHost ? hostEngine.buildSeatsDescriptor() : clientEngine?.seats;
+      if (dom.seatBadgeP1) {
+        const b1 = active ? (seatsDesc?.[1]?.badge || '') : (offlineBotSeat === 1 ? '⚙ Worker Bot' : '');
+        dom.seatBadgeP1.textContent = b1;
+        dom.seatBadgeP1.style.display = b1 ? 'inline-flex' : 'none';
+      }
+      if (dom.seatBadgeP2) {
+        const b2 = active ? (seatsDesc?.[2]?.badge || '') : (offlineBotSeat === 2 ? '⚙ Worker Bot' : '');
+        dom.seatBadgeP2.textContent = b2;
+        dom.seatBadgeP2.style.display = b2 ? 'inline-flex' : 'none';
+      }
+
+      if (!active) {
+        if (dom.clockP1) dom.clockP1.style.display = 'none';
+        if (dom.clockP2) dom.clockP2.style.display = 'none';
+        if (btnOnlineRematch) btnOnlineRematch.style.display = 'none';
+        if (!offerBannerOpen && dom.onlineOfferBanner) dom.onlineOfferBanner.style.display = 'none';
+        return;
+      }
+
+      const policy = isHost ? hostEngine.policy : clientEngine.policy;
+      const regionLbl = isHost
+        ? (hostEngine.relayInfo?.isOfficialN0 ? `n0 ${hostEngine.relayInfo.regionInfo?.region || 'Official'}` : `Custom (${hostEngine.relayInfo?.hostname})`)
+        : (clientEngine.ticket.isOfficialN0 ? `n0 ${clientEngine.ticket.regionInfo?.region || 'Official'}` : `Custom (${clientEngine.ticket.relayHost})`);
+
+      if (dom.onlineBarInfo) {
+        const roleTag = role === 'spectator' ? 'Spectating' : (isHost ? `Host (P${mySeat})` : `Guest (P${mySeat})`);
+        const polTag = policy === 'fair' ? 'Fair Play' : 'Open';
+        dom.onlineBarInfo.textContent = `${roleTag} · ${polTag} · ${regionLbl}`;
+      }
+
+      const canControl = role === 'player' && !ended && (isHost ? Boolean(hostEngine.guestProfile) : true);
+      const hist = hostApi.getMoveHistory();
+      const canTakeback = canControl && computeTakebackTargetPly(hist, mySeat) >= 0;
+
+      if (btnOnlineRematch) {
+        btnOnlineRematch.style.display = (ended && role === 'player') ? 'inline-flex' : 'none';
+      }
+      if (dom.btnOnlineInvite) dom.btnOnlineInvite.style.display = isHost ? 'inline-flex' : 'none';
+      if (dom.btnOnlineTakeback) {
+        dom.btnOnlineTakeback.style.display = role === 'player' ? 'inline-flex' : 'none';
+        dom.btnOnlineTakeback.disabled = !canTakeback;
+      }
+      if (dom.btnOnlineDraw) {
+        dom.btnOnlineDraw.style.display = role === 'player' ? 'inline-flex' : 'none';
+        dom.btnOnlineDraw.disabled = !canControl;
+      }
+      if (dom.btnOnlineResign) {
+        dom.btnOnlineResign.style.display = role === 'player' ? 'inline-flex' : 'none';
+        dom.btnOnlineResign.disabled = !canControl;
+      }
+      renderClockBadges();
+      renderChatChannelBar();
+    }
+
+    function renderClockBadges() {
+      const clk = getActiveClockObj();
+      if (!clk || !clk.isTimed()) {
+        if (dom.clockP1) dom.clockP1.style.display = 'none';
+        if (dom.clockP2) dom.clockP2.style.display = 'none';
+        return;
+      }
+      const p1 = clk.getLiveRemainingMs(1);
+      const p2 = clk.getLiveRemainingMs(2);
+      if (dom.clockP1) {
+        dom.clockP1.style.display = 'inline-flex';
+        dom.clockP1.textContent = formatClockMs(p1);
+        dom.clockP1.classList.toggle('low-time', p1 < 20000);
+        dom.clockP1.classList.toggle('active-clock', clk.running && !clk.ended && clk.activeSeat === 1);
+      }
+      if (dom.clockP2) {
+        dom.clockP2.style.display = 'inline-flex';
+        dom.clockP2.textContent = formatClockMs(p2);
+        dom.clockP2.classList.toggle('low-time', p2 < 20000);
+        dom.clockP2.classList.toggle('active-clock', clk.running && !clk.ended && clk.activeSeat === 2);
+      }
+      if (hostEngine) hostEngine.checkAuthoritativeClockNow();
+    }
+
+    function ensureClockTicker() {
+      if (clockRafId || typeof requestAnimationFrame !== 'function') return;
+      const step = () => {
+        clockRafId = 0;
+        const clk = getActiveClockObj();
+        if (!clk || !clk.isTimed() || !isSessionActive()) return;
+        renderClockBadges();
+        if (!isSessionEnded()) {
+          clockRafId = requestAnimationFrame(step);
+        }
+      };
+      clockRafId = requestAnimationFrame(step);
+    }
+
+    // -------------------------------------------------------------------------
+    // Offer Banner UI (Draw / Takeback / Rematch / Superseded Tab / Reload Resume)
+    // -------------------------------------------------------------------------
+    function showOfferBanner(text, onAccept, onDecline, acceptLabel = 'Accept', declineLabel = 'Decline') {
+      if (!dom.onlineOfferBanner) return;
+      offerBannerOpen = true;
+      if (dom.onlineMatchBar) {
+        const barMain = dom.onlineMatchBar.querySelector?.('.online-bar-main');
+        if (!isSessionActive() && barMain) barMain.style.display = 'none';
+        dom.onlineMatchBar.style.display = 'flex';
+      }
+      dom.onlineOfferBanner.innerHTML = '';
+      dom.onlineOfferBanner.style.display = 'flex';
+      const span = document.createElement('span');
+      span.className = 'online-offer-text';
+      span.textContent = text;
+      const btns = document.createElement('div');
+      btns.className = 'online-offer-actions';
+      btns.style.cssText = 'display:flex;gap:6px;margin-left:auto;';
+      if (onAccept) {
+        const bAcc = document.createElement('button');
+        bAcc.type = 'button';
+        bAcc.className = 'btn compact primary';
+        bAcc.dataset.offerAction = 'accept';
+        bAcc.textContent = acceptLabel;
+        bAcc.addEventListener('click', () => {
+          hideOfferBanner();
+          onAccept();
+        });
+        btns.appendChild(bAcc);
+      }
+      if (onDecline) {
+        const bDec = document.createElement('button');
+        bDec.type = 'button';
+        bDec.className = 'btn compact';
+        bDec.dataset.offerAction = 'decline';
+        bDec.textContent = declineLabel;
+        bDec.addEventListener('click', () => {
+          hideOfferBanner();
+          onDecline();
+        });
+        btns.appendChild(bDec);
+      }
+      dom.onlineOfferBanner.appendChild(span);
+      dom.onlineOfferBanner.appendChild(btns);
+    }
+
+    function hideOfferBanner() {
+      offerBannerOpen = false;
+      if (!dom.onlineOfferBanner) return;
+      dom.onlineOfferBanner.style.display = 'none';
+      dom.onlineOfferBanner.innerHTML = '';
+      if (!isSessionActive() && dom.onlineMatchBar) {
+        const barMain = dom.onlineMatchBar.querySelector?.('.online-bar-main');
+        if (barMain) barMain.style.display = '';
+        dom.onlineMatchBar.style.display = 'none';
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Two-Channel Plain-Text Chat UI
+    // -------------------------------------------------------------------------
+    function getVisibleChatArrays() {
+      if (hostEngine) {
+        const snap = hostEngine.chat.buildSnapshotForRole('player', hostEngine.matchEnded);
+        return snap;
+      }
+      if (clientEngine) {
+        const canSeeSpec = clientEngine.policy === 'open' || clientEngine.matchEnded || clientEngine.role === 'spectator';
+        return {
+          matchChat: clientEngine.matchChat,
+          spectatorChat: canSeeSpec ? clientEngine.spectatorChat : [],
+        };
+      }
+      return { matchChat: [], spectatorChat: [] };
+    }
+
+    function renderChatChannelBar() {
+      if (!dom.chatChanBar || !isSessionActive()) return;
+      const policy = hostEngine ? hostEngine.policy : clientEngine.policy;
+      const role = getMyRole();
+      const ended = isSessionEnded();
+
+      if (policy === 'open') {
+        activeChatChan = 'match';
+        dom.chatChanBar.style.display = 'none';
+        if (dom.chatInput) {
+          dom.chatInput.disabled = false;
+          dom.chatInput.placeholder = 'Message room (Open mode)…';
+        }
+        return;
+      }
+
+      // Fair Play mode: Two-channel isolation
+      dom.chatChanBar.style.display = 'flex';
+      const specAllowedForMe = role === 'spectator' || ended;
+      if (!specAllowedForMe && activeChatChan === 'spectator') {
+        activeChatChan = 'match';
+      }
+      if (role === 'spectator' && !ended && activeChatChan === 'match') {
+        // Spectators can read Match chat, or switch to Spectator Lounge to talk
+      }
+
+      const buttons = dom.chatChanBar.querySelectorAll('[data-chan]');
+      if (buttons.length > 0) {
+        buttons.forEach((btn) => {
+          const ch = btn.getAttribute('data-chan');
+          const isAct = ch === activeChatChan;
+          btn.classList.toggle('active', isAct);
+          btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+          if (ch === 'spectator') {
+            btn.disabled = !specAllowedForMe;
+            btn.textContent = specAllowedForMe ? 'Spectators' : '🔒 Spectators';
+            btn.title = specAllowedForMe ? 'Spectator Lounge' : 'Locked during Fair Play match — unlocks at game over';
+          } else {
+            btn.disabled = false;
+            btn.textContent = 'Match';
+          }
+        });
+      } else {
+        dom.chatChanBar.innerHTML = '';
+        for (const ch of ['match', 'spectator']) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'chat-chan-pill' + (activeChatChan === ch ? ' active' : '');
+          b.dataset.chan = ch;
+          b.setAttribute('aria-selected', activeChatChan === ch ? 'true' : 'false');
+          b.textContent = ch === 'match' ? 'Match' : (specAllowedForMe ? 'Spectators' : '🔒 Spectators');
+          b.disabled = ch === 'spectator' && !specAllowedForMe;
+          dom.chatChanBar.appendChild(b);
+        }
+      }
+
+      if (dom.chatInput) {
+        const readOnlyMatch = role === 'spectator' && !ended && activeChatChan === 'match';
+        dom.chatInput.disabled = readOnlyMatch;
+        dom.chatInput.placeholder = readOnlyMatch
+          ? 'Spectators cannot post in Match Chat while live — switch to Spectator Lounge'
+          : (activeChatChan === 'spectator' ? 'Message Spectator Lounge…' : 'Message opponent…');
+      }
+    }
+
+    function renderChatMessages() {
+      if (!dom.chatMessages) return;
+      dom.chatMessages.innerHTML = '';
+      if (chatMuted) {
+        const m = document.createElement('div');
+        m.style.cssText = 'color:var(--cream-faint,#9e8f7c);font-style:italic;font-size:.78rem;padding:8px;';
+        m.textContent = 'Chat is muted locally. Click Unmute to view messages.';
+        dom.chatMessages.appendChild(m);
+        return;
+      }
+      const { matchChat, spectatorChat } = getVisibleChatArrays();
+      const list = activeChatChan === 'spectator' ? spectatorChat : matchChat;
+      if (!list || list.length === 0) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'color:var(--cream-faint,#9e8f7c);font-style:italic;font-size:.78rem;padding:8px;';
+        empty.textContent = activeChatChan === 'spectator'
+          ? 'Spectator Lounge — hidden from players until game over.'
+          : 'No messages yet. Say hello!';
+        dom.chatMessages.appendChild(empty);
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const item of list) {
+        const row = document.createElement('div');
+        row.className = 'bp-chat-row';
+        row.style.cssText = 'padding:4px 6px;font-size:.8rem;line-height:1.38;word-break:break-word;';
+        const who = document.createElement('strong');
+        who.style.color = item.seat === 1 ? '#f2cf88' : (item.seat === 2 ? '#9ed4ff' : '#9bf0c2');
+        who.textContent = `${item.from}: `;
+        const body = document.createElement('span');
+        // Strict textContent rendering — zero HTML injection possible
+        body.textContent = item.text;
+        row.appendChild(who);
+        row.appendChild(body);
+        frag.appendChild(row);
+      }
+      dom.chatMessages.appendChild(frag);
+      dom.chatMessages.scrollTop = dom.chatMessages.scrollHeight;
+    }
+
+    function bumpChatUnread() {
+      if (chatMuted) return;
+      const chatPaneActive = dom.tabChat && dom.tabChat.classList.contains('active');
+      if (chatPaneActive) {
+        unreadCount = 0;
+      } else {
+        unreadCount++;
+      }
+      if (dom.chatUnreadBadge) {
+        dom.chatUnreadBadge.textContent = unreadCount > 0 ? String(unreadCount) : '';
+        dom.chatUnreadBadge.style.display = unreadCount > 0 ? 'inline-flex' : 'none';
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Local Built-In AI & Sandboxed Web Worker Bot Turn Driver
+    // -------------------------------------------------------------------------
+    async function maybeDriveLocalAiOrBotTurn() {
+      if (!isSessionActive() || isSessionEnded()) return;
+      const role = getMyRole();
+      if (role !== 'player') return;
+      const mySeat = getMySeat();
+      const mySeatType = getMySeatType();
+      if (mySeatType !== 'builtin_ai' && mySeatType !== 'worker_bot') return;
+      if (mySeatType === 'worker_bot' && !localBotRunner) return;
+      if (hostEngine && !hostEngine.guestProfile) return; // Wait until opponent joins!
+
+      const st = hostApi.getGameState();
+      if (!st || st.terminal || st.autoPass || st.turn !== mySeat) return;
+
+      const matchId = hostEngine ? hostEngine.matchId : clientEngine.matchId;
+      const epoch = hostEngine ? hostEngine.stateEpoch : clientEngine.stateEpoch;
+      const ply = hostApi.getMoveHistory().length;
+      const lockKey = `${matchId}:${epoch}:${ply}`;
+      if (aiTurnLockKey === lockKey) return;
+      aiTurnLockKey = lockKey;
+
+      const clk = getActiveClockObj();
+      const myRemMs = clk && clk.isTimed() ? clk.getLiveRemainingMs(mySeat) : 0;
+      const oppRemMs = clk && clk.isTimed() ? clk.getLiveRemainingMs(3 - mySeat) : 0;
+
+      if (mySeatType === 'builtin_ai') {
+        const incMs = clk ? clk.incMs : 0;
+        const maxThinkMs = myRemMs > 0
+          ? Math.max(200, Math.min(8000, Math.floor(myRemMs / 18) + Math.floor(incMs * 0.75), myRemMs - 400))
+          : 4500;
+        await new Promise((r) => setTimeout(r, 75));
+        if (!isSessionActive() || isSessionEnded() || hostApi.getMoveHistory().length !== ply) {
+          if (aiTurnLockKey === lockKey) aiTurnLockKey = '';
+          return;
+        }
+        if (typeof hostApi.runBuiltInAiMove === 'function') {
+          let chosen = await hostApi.runBuiltInAiMove(maxThinkMs);
+          if (!isSessionActive() || isSessionEnded() || hostApi.getMoveHistory().length !== ply) {
+            if (aiTurnLockKey === lockKey) aiTurnLockKey = '';
+            return;
+          }
+          if (!Number.isInteger(chosen)) {
+            const curSt = hostApi.getGameState();
+            chosen = Array.isArray(curSt?.legalMoves) && curSt.legalMoves.length > 0 ? curSt.legalMoves[0] : null;
+          }
+          if (Number.isInteger(chosen)) {
+            onLocalMove(chosen);
+          } else if (aiTurnLockKey === lockKey) {
+            aiTurnLockKey = '';
+          }
+        }
+        return;
+      }
+
+      if (mySeatType === 'worker_bot' && localBotRunner) {
+        const legalCands = Array.isArray(st.legalMoves) ? st.legalMoves.slice() : [];
+        if (st.specialBtn && !legalCands.includes(st.specialBtn.moveId)) {
+          legalCands.push(st.specialBtn.moveId);
+        }
+        const res = await localBotRunner.think({
+          ply,
+          turn: st.turn,
+          moveHistory: hostApi.getMoveHistory().map((h) => ({ moveId: h.moveId, side: h.side, notation: h.notation })),
+          legalMoves: legalCands,
+          stateHash: hostApi.getStateHash(),
+          clockMs: myRemMs,
+          opponentClockMs: oppRemMs,
+          state: cloneStateForWorker(st),
+        });
+        if (res && Number.isInteger(res.moveId) && isSessionActive() && !isSessionEnded() && hostApi.getMoveHistory().length === ply) {
+          onLocalMove(res.moveId);
+        }
+      }
+    }
+
+    function cloneStateForWorker(st) {
+      const out = {};
+      for (const k of Object.keys(st)) {
+        const v = st[k];
+        if (typeof v === 'function') continue;
+        if (typeof v === 'bigint') {
+          out[k] = v.toString(16).padStart(16, '0');
+        } else if (ArrayBuffer.isView(v)) {
+          out[k] = Array.from(v);
+        } else {
+          out[k] = v;
+        }
+      }
+      return out;
+    }
+
+    // -------------------------------------------------------------------------
+    // Engine Event Handlers (Host & Client -> Shell Bridge)
+    // -------------------------------------------------------------------------
+    function persistCurrentSession() {
+      if (hostEngine) {
+        const data = hostEngine.exportPersistedState();
+        if (data) safeSessionSet(SESSION_KEY, JSON.stringify(data));
+      } else if (clientEngine) {
+        const data = clientEngine.exportPersistedState();
+        if (data) safeSessionSet(SESSION_KEY, JSON.stringify(data));
+      }
+    }
+
+    function handleEngineEvent(ev) {
+      switch (ev.type) {
+        case 'PERSIST_STATE':
+          persistCurrentSession();
+          break;
+        case 'SNAPSHOT_APPLIED':
+          hideOfferBanner();
+          localPendingRematch = false;
+          incomingRematchOffer = null;
+          renderChatChannelBar();
+          renderChatMessages();
+          if (clientEngine?.matchEnded && clientEngine.endInfo) {
+            hostApi.applyMatchEnd(clientEngine.endInfo);
+          }
+          syncShellOnlineState();
+          break;
+        case 'GUEST_JOINED':
+          hostApi.playSound?.('hint');
+          hostApi.setStatus(`Opponent joined — match is live!`, false);
+          syncShellOnlineState();
+          break;
+        case 'GUEST_RECONNECTED':
+          hostApi.setStatus('Opponent reconnected and resynced.', false);
+          syncShellOnlineState();
+          break;
+        case 'GUEST_DISCONNECTED':
+          hostApi.setStatus('Opponent disconnected — clock keeps running while awaiting reconnect…', false);
+          syncShellOnlineState();
+          break;
+        case 'SPECTATOR_JOINED':
+        case 'SPECTATOR_LEFT':
+        case 'ROOM_META':
+          syncShellOnlineState();
+          break;
+        case 'MOVE_COMMITTED':
+        case 'MOVE_ACK':
+          syncShellOnlineState();
+          break;
+        case 'MOVE_NACK':
+          hostApi.setStatus(`Move superseded (${ev.reason || 'syncing'}) — resynced board.`, false);
+          syncShellOnlineState();
+          break;
+        case 'TAKEBACK_REQUEST': {
+          const autoDeclineBot = getMySeatType() !== 'human';
+          if (autoDeclineBot) {
+            if (hostEngine) hostEngine.respondTakebackFromHost(false, ev.reqId);
+            else clientEngine?.sendTakebackResponse(false, ev.reqId);
+            break;
+          }
+          showOfferBanner(
+            `Opponent requested a takeback to ply ${ev.targetPly}.`,
+            () => {
+              if (hostEngine) hostEngine.respondTakebackFromHost(true, ev.reqId);
+              else clientEngine?.sendTakebackResponse(true, ev.reqId);
+            },
+            () => {
+              if (hostEngine) hostEngine.respondTakebackFromHost(false, ev.reqId);
+              else clientEngine?.sendTakebackResponse(false, ev.reqId);
+            }
+          );
+          break;
+        }
+        case 'TAKEBACK_RESPONSE':
+          if (!ev.accept) hostApi.setStatus('Takeback request declined.', false);
+          break;
+        case 'TAKEBACK_CANCELLED':
+          hideOfferBanner();
+          break;
+        case 'TAKEBACK_APPLIED':
+          hideOfferBanner();
+          hostApi.playSound?.('undo');
+          hostApi.setStatus(`Takeback applied to ply ${ev.targetPly}.`, false);
+          syncShellOnlineState();
+          break;
+        case 'DRAW_OFFER': {
+          const autoDeclineBot = getMySeatType() !== 'human';
+          if (autoDeclineBot) {
+            if (hostEngine) hostEngine.respondDrawFromHost(false, ev.offerId);
+            else clientEngine?.sendDrawResponse(false, ev.offerId);
+            break;
+          }
+          showOfferBanner(
+            'Opponent offered a draw.',
+            () => {
+              if (hostEngine) hostEngine.respondDrawFromHost(true, ev.offerId);
+              else clientEngine?.sendDrawResponse(true, ev.offerId);
+            },
+            () => {
+              if (hostEngine) hostEngine.respondDrawFromHost(false, ev.offerId);
+              else clientEngine?.sendDrawResponse(false, ev.offerId);
+            }
+          );
+          break;
+        }
+        case 'DRAW_RESPONSE':
+          if (!ev.accept) hostApi.setStatus('Draw offer declined.', false);
+          break;
+        case 'DRAW_CANCELLED':
+          hideOfferBanner();
+          break;
+        case 'MATCH_END':
+          hideOfferBanner();
+          localPendingRematch = false;
+          hostApi.applyMatchEnd(ev);
+          syncShellOnlineState({ matchEnded: true });
+          renderChatChannelBar();
+          renderChatMessages();
+          break;
+        case 'SPECTATOR_CHAT_UNLOCK':
+          renderChatChannelBar();
+          renderChatMessages();
+          break;
+        case 'REMATCH_OFFER': {
+          localPendingRematch = false;
+          incomingRematchOffer = { bySeat: ev.bySeat, swapSides: Boolean(ev.swapSides) };
+          const swapTxt = ev.swapSides ? ' (Swap Sides)' : ' (Same Sides)';
+          showOfferBanner(
+            `Opponent offered a Rematch${swapTxt}.`,
+            () => {
+              incomingRematchOffer = null;
+              if (hostEngine) hostEngine.respondRematchFromHost(true);
+              else clientEngine?.sendRematchResponse(true);
+            },
+            () => {
+              incomingRematchOffer = null;
+              if (hostEngine) hostEngine.respondRematchFromHost(false);
+              else clientEngine?.sendRematchResponse(false);
+            }
+          );
+          break;
+        }
+        case 'REMATCH_RESPONSE':
+          localPendingRematch = false;
+          incomingRematchOffer = null;
+          if (!ev.accept) hostApi.setStatus('Rematch offer declined.', false);
+          break;
+        case 'REMATCH_START':
+          hideOfferBanner();
+          localPendingRematch = false;
+          incomingRematchOffer = null;
+          aiTurnLockKey = '';
+          if (activeChatChan === 'spectator' && (hostEngine?.policy === 'fair' || clientEngine?.policy === 'fair') && getMyRole() === 'player') {
+            activeChatChan = 'match';
+          }
+          renderChatChannelBar();
+          renderChatMessages();
+          if (getMyRole() === 'player' && getMySeatType() === 'worker_bot' && loadedBotScript) {
+            if (localBotRunner) {
+              localBotRunner.destroy();
+              localBotRunner = null;
+            }
+            syncShellOnlineState({ matchEnded: false, endInfo: null });
+            prepareLocalWorkerBotIfSelected('worker_bot', getMySeat())
+              .then(() => {
+                aiTurnLockKey = '';
+                maybeDriveLocalAiOrBotTurn();
+              })
+              .catch((err) => hostApi.setStatus(`Worker Bot rematch init error: ${err?.message || err}`, false));
+          } else {
+            syncShellOnlineState({ matchEnded: false, endInfo: null });
+          }
+          break;
+        case 'CHAT_EVENT':
+          renderChatMessages();
+          bumpChatUnread();
+          break;
+        case 'DISCONNECTED':
+          hostApi.setStatus('Connection interrupted — attempting automatic reconnect…', true);
+          break;
+        case 'RECONNECTING':
+          hostApi.setStatus(`Reconnecting to room (attempt ${ev.attempt})…`, true);
+          break;
+        case 'SESSION_SUPERSEDED':
+          hostApi.setStatus('Connected in another browser tab — auto-reconnect paused.', false);
+          showOfferBanner(
+            'This match is active in another tab.',
+            () => { clientEngine?.reclaimSupersededSeat().catch((e) => hostApi.setStatus('Reclaim failed: ' + e.message, false)); },
+            () => { leaveRoom({ toOffline: true }); },
+            'Reclaim Seat Here',
+            'Detach Locally'
+          );
+          break;
+        case 'RECONNECT_REJECTED':
+        case 'RECONNECT_EXHAUSTED':
+          hostApi.setStatus(`Disconnected from room (${ev.error || 'host unreachable'}).`, false);
+          break;
+        case 'ERROR':
+          if (ev.message) hostApi.setStatus(ev.message, false);
+          break;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Dialog / Privacy Consent Gates (Zero Network Calls Before Explicit Click!)
+    // -------------------------------------------------------------------------
+    function closeActiveDialog() {
+      if (activeDialog) {
+        try { activeDialog.close(); } catch (_) {}
+        try { activeDialog.remove(); } catch (_) {}
+        activeDialog = null;
+      }
+    }
+
+    function createModalShell(eyebrow, titleText) {
+      closeActiveDialog();
+      const dlg = document.createElement('dialog');
+      dlg.className = 'bp-onl-dialog';
+      const head = document.createElement('div');
+      head.className = 'bp-onl-head';
+      const titles = document.createElement('div');
+      const eye = document.createElement('div');
+      eye.className = 'bp-onl-eye';
+      eye.textContent = eyebrow;
+      const h2 = document.createElement('h2');
+      h2.className = 'bp-onl-title';
+      h2.textContent = titleText;
+      titles.appendChild(eye);
+      titles.appendChild(h2);
+      const xBtn = document.createElement('button');
+      xBtn.type = 'button';
+      xBtn.className = 'bp-tut-close';
+      xBtn.textContent = '✕';
+      xBtn.setAttribute('aria-label', 'Close dialog');
+      xBtn.addEventListener('click', () => closeActiveDialog());
+      head.appendChild(titles);
+      head.appendChild(xBtn);
+
+      const body = document.createElement('div');
+      body.className = 'bp-onl-body';
+      const foot = document.createElement('div');
+      foot.className = 'bp-onl-foot';
+
+      dlg.appendChild(head);
+      dlg.appendChild(body);
+      dlg.appendChild(foot);
+      dlg.addEventListener('close', () => {
+        if (activeDialog === dlg) activeDialog = null;
+        try { dlg.remove(); } catch (_) {}
+      });
+      (dom.modalMount || document.body).appendChild(dlg);
+      activeDialog = dlg;
+      if (typeof dlg.showModal === 'function') dlg.showModal();
+      else dlg.setAttribute('open', '');
+      return { dlg, body, foot };
+    }
+
+    // 1. Host Privacy Consent Gate (Fires BEFORE binding endpoint!)
+    function openHostPrivacyGate(hostParams, onConsented) {
+      const isCustom = hostParams.regionChoice === 'custom';
+      let relayValidation = null;
+      if (isCustom) {
+        relayValidation = validateRelayUrl(hostParams.customRelayUrl);
+        if (!relayValidation.ok) {
+          return { ok: false, error: relayValidation.error };
+        }
+      }
+
+      const isWarnCustom = isCustom && !relayValidation.isOfficialN0;
+      const alreadyAckedN0 = !isWarnCustom && safeLocalGet(STORAGE_ACK_N0_HOST) === '1';
+      if (alreadyAckedN0) {
+        onConsented(relayValidation);
+        return { ok: true };
+      }
+
+      const { body, foot } = createModalShell(
+        isWarnCustom ? 'Custom Relay Privacy Warning' : 'Relay & Region Privacy Notice',
+        isWarnCustom ? 'Confirm Third-Party Custom Relay' : 'Before Hosting Online Room'
+      );
+
+      if (isWarnCustom) {
+        const warn = document.createElement('div');
+        warn.className = 'bp-onl-warn';
+        const p1 = document.createElement('p');
+        p1.textContent = 'You are about to host through a non-official custom relay server: ';
+        const code = document.createElement('span');
+        code.className = 'bp-onl-mono';
+        code.textContent = relayValidation.hostname + (relayValidation.port ? ':' + relayValidation.port : '');
+        p1.appendChild(code);
+        const p2 = document.createElement('p');
+        p2.style.marginTop = '8px';
+        p2.textContent = '• Your IP address will be visible to this custom relay operator (and HTTPS /ping latency probes will contact this origin). Pkarr DNS publishing is automatically disabled.';
+        const p3 = document.createElement('p');
+        p3.style.marginTop = '6px';
+        p3.textContent = '• Use a VPN if you do not want this relay operator to see your IP address.';
+        warn.appendChild(p1);
+        warn.appendChild(p2);
+        warn.appendChild(p3);
+        body.appendChild(warn);
+      } else {
+        const chosenReg = OFFICIAL_N0_RELAYS.find((r) => r.id === hostParams.regionChoice);
+        const regText = chosenReg ? chosenReg.label : 'Auto-Selected Nearest Region (US East, US West, Europe, or Asia-Pacific)';
+        const box = document.createElement('div');
+        box.className = 'bp-onl-notice';
+        const lines = [
+          '• Zero Peer-to-Peer IP Exposure: All moves and chat are end-to-end encrypted (QUIC v1 + TLS 1.3 + Post-Quantum X25519MLKEM768) over WebSockets. Other players and spectators never see your IP address.',
+          '• Relay IP & Coarse Region Visibility: Official n0.computer relay servers see your IP address to forward encrypted packets, and your invite ticket embeds your relay server region (' + regText + '), revealing your coarse geographic region to anyone viewing the ticket.',
+          '• VPN & Region Advice: If you want to hide your IP or coarse geographic region, enable a VPN before hosting or select a different n0 relay region in Advanced Relay Settings.',
+        ];
+        lines.forEach((txt, idx) => {
+          const p = document.createElement('p');
+          if (idx > 0) p.style.marginTop = '8px';
+          p.textContent = txt;
+          box.appendChild(p);
+        });
+        body.appendChild(box);
+      }
+
+      const btnCancel = document.createElement('button');
+      btnCancel.type = 'button';
+      btnCancel.className = 'btn';
+      btnCancel.textContent = 'Cancel';
+      btnCancel.addEventListener('click', () => openLobby());
+
+      const btnAccept = document.createElement('button');
+      btnAccept.type = 'button';
+      btnAccept.className = 'btn primary';
+      btnAccept.textContent = isWarnCustom ? 'I Understand Risk — Host Room' : 'Accept & Host Room';
+      btnAccept.addEventListener('click', () => {
+        if (!isWarnCustom) safeLocalSet(STORAGE_ACK_N0_HOST, '1');
+        closeActiveDialog();
+        onConsented(relayValidation);
+      });
+
+      foot.appendChild(btnCancel);
+      foot.appendChild(btnAccept);
+      if (isWarnCustom) queueMicrotask(() => btnCancel.focus());
+      return { ok: true };
+    }
+
+    // 2. Guest / Spectator Privacy Consent Gate (Zero auto-connect on #join=!)
+    function openGuestJoinGate(decodedTicket, opts = {}) {
+      const t = decodedTicket;
+      const crossGame = t.gameId !== GAME_ID;
+      const isCustomRelay = !t.isOfficialN0;
+      const needFirstTimeN0Ack = t.isOfficialN0 && safeLocalGet(STORAGE_ACK_N0_GUEST) !== '1';
+
+      const { body, foot } = createModalShell(
+        isCustomRelay ? 'High-Severity IP Privacy Warning' : 'Online Match Invite',
+        crossGame
+          ? `Invite is for ${t.gameInfo.title}`
+          : (isCustomRelay ? 'Unverified Custom Relay in Ticket' : `Join ${t.hostName}'s ${t.gameInfo.title} Room`)
+      );
+
+      // Room metadata summary card (100% textContent — zero XSS / Bidi spoofing)
+      const kv = document.createElement('div');
+      kv.className = 'bp-onl-kv';
+      const addKv = (k, vNodeOrText) => {
+        const kEl = document.createElement('span');
+        kEl.textContent = k;
+        const vEl = document.createElement('span');
+        if (typeof vNodeOrText === 'string') vEl.textContent = vNodeOrText;
+        else vEl.appendChild(vNodeOrText);
+        kv.appendChild(kEl);
+        kv.appendChild(vEl);
+      };
+      addKv('Game', t.gameInfo.title);
+      addKv('Host', t.hostName);
+      addKv('Policy', t.policy === 'fair' ? 'Fair Play (Engine Locked)' : 'Open / Teaching');
+      addKv('Clock', formatClockSpecLabel(t.clockCfg));
+      addKv('Spectators', t.allowSpectators ? 'Allowed' : 'Disabled (1v1 Only)');
+
+      const relayBadge = document.createElement('span');
+      if (t.isOfficialN0) {
+        relayBadge.className = 'bp-onl-badge-ok';
+        relayBadge.textContent = `Official n0 Relay · ${t.regionInfo?.region || 'Verified'} ✓`;
+      } else {
+        relayBadge.className = 'bp-onl-badge-warn';
+        relayBadge.textContent = `Custom Relay · ${t.relayHost}`;
+      }
+      addKv('Relay', relayBadge);
+      body.appendChild(kv);
+
+      if (crossGame) {
+        const note = document.createElement('div');
+        note.className = 'bp-onl-notice';
+        note.textContent = `You currently have ${GAME_HTML_MAP[GAME_ID]?.title || GAME_ID} open. Click below to open ${t.gameInfo.title} with this invite ready (it will still ask before connecting).`;
+        body.appendChild(note);
+
+        const btnCancel = document.createElement('button');
+        btnCancel.type = 'button';
+        btnCancel.className = 'btn';
+        btnCancel.textContent = 'Cancel';
+        btnCancel.addEventListener('click', () => closeActiveDialog());
+
+        const btnSwitch = document.createElement('a');
+        btnSwitch.className = 'btn primary';
+        btnSwitch.href = `./${t.gameInfo.file}#join=${encodeURIComponent(t.token)}`;
+        btnSwitch.textContent = `Switch to ${t.gameInfo.title} →`;
+
+        foot.appendChild(btnCancel);
+        foot.appendChild(btnSwitch);
+        return;
+      }
+
+      if (isCustomRelay) {
+        const warn = document.createElement('div');
+        warn.className = 'bp-onl-warn';
+        const p1 = document.createElement('p');
+        p1.textContent = '⚠ This invite specifies a non-n0 custom relay server: ';
+        const hostSpan = document.createElement('span');
+        hostSpan.className = 'bp-onl-mono';
+        hostSpan.textContent = t.relayHost;
+        p1.appendChild(hostSpan);
+        const p2 = document.createElement('p');
+        p2.style.marginTop = '8px';
+        p2.textContent = 'Connecting will expose your IP address to the operator of this custom server (which may be controlled by the host). Pkarr and background HTTP /ping probes are disabled, so only a direct WSS relay tunnel is opened.';
+        const p3 = document.createElement('p');
+        p3.style.marginTop = '6px';
+        p3.textContent = 'Only proceed if you trust this server operator or are connected through a VPN.';
+        warn.appendChild(p1);
+        warn.appendChild(p2);
+        warn.appendChild(p3);
+        body.appendChild(warn);
+      } else if (needFirstTimeN0Ack) {
+        const notice = document.createElement('div');
+        notice.className = 'bp-onl-notice';
+        notice.textContent = "Privacy Notice: End-to-end encrypted match traffic tunnels via n0.computer's official public WebSocket relay. Your IP address is visible to n0's relay server, never directly to your opponent or spectators. Use a VPN if you wish to hide your IP from the relay.";
+        body.appendChild(notice);
+      }
+
+      // Join options: Name, Role (Player / Spectator), Seat Controller
+      const formGrid = document.createElement('div');
+      formGrid.className = 'bp-onl-grid2';
+
+      const nameWrap = document.createElement('div');
+      nameWrap.className = 'bp-onl-row';
+      const nameLbl = document.createElement('label');
+      nameLbl.className = 'bp-onl-lbl';
+      nameLbl.textContent = 'Your Display Name';
+      const nameInp = document.createElement('input');
+      nameInp.className = 'bp-onl-inp';
+      nameInp.maxLength = 24;
+      nameInp.value = safeLocalGet('bp_display_name_v1') || 'Challenger';
+      nameWrap.appendChild(nameLbl);
+      nameWrap.appendChild(nameInp);
+
+      const roleWrap = document.createElement('div');
+      roleWrap.className = 'bp-onl-row';
+      const roleLbl = document.createElement('label');
+      roleLbl.className = 'bp-onl-lbl';
+      roleLbl.textContent = 'Join Role';
+      const roleSel = document.createElement('select');
+      roleSel.className = 'bp-onl-sel';
+      const optPlay = document.createElement('option');
+      optPlay.value = 'player';
+      optPlay.textContent = 'Play Match (Opponent)';
+      roleSel.appendChild(optPlay);
+      if (t.allowSpectators) {
+        const optSpec = document.createElement('option');
+        optSpec.value = 'spectator';
+        optSpec.textContent = 'Watch as Spectator';
+        if (opts.defaultRole === 'spectator') optSpec.selected = true;
+        roleSel.appendChild(optSpec);
+      }
+      roleWrap.appendChild(roleLbl);
+      roleWrap.appendChild(roleSel);
+      formGrid.appendChild(nameWrap);
+      formGrid.appendChild(roleWrap);
+      body.appendChild(formGrid);
+
+      const seatWrap = document.createElement('div');
+      seatWrap.className = 'bp-onl-row';
+      const seatLbl = document.createElement('label');
+      seatLbl.className = 'bp-onl-lbl';
+      seatLbl.textContent = 'Seat Controller';
+      const seatSel = document.createElement('select');
+      seatSel.className = 'bp-onl-sel';
+      const sHuman = document.createElement('option');
+      sHuman.value = 'human';
+      sHuman.textContent = 'Human (You)';
+      seatSel.appendChild(sHuman);
+      if (t.allowAiSeats) {
+        const sAi = document.createElement('option');
+        sAi.value = 'builtin_ai';
+        sAi.textContent = '🤖 Built-in BoardPack AI';
+        seatSel.appendChild(sAi);
+        if (loadedBotScript) {
+          const sBot = document.createElement('option');
+          sBot.value = 'worker_bot';
+          sBot.textContent = `⚙ Sandboxed Bot (${loadedBotScript.name})`;
+          seatSel.appendChild(sBot);
+        }
+      }
+      seatWrap.appendChild(seatLbl);
+      seatWrap.appendChild(seatSel);
+      body.appendChild(seatWrap);
+
+      roleSel.addEventListener('change', () => {
+        seatWrap.style.display = roleSel.value === 'spectator' ? 'none' : 'flex';
+      });
+      seatWrap.style.display = roleSel.value === 'spectator' ? 'none' : 'flex';
+
+      const errEl = document.createElement('div');
+      errEl.className = 'bp-onl-err';
+      body.appendChild(errEl);
+
+      const btnCancel = document.createElement('button');
+      btnCancel.type = 'button';
+      btnCancel.className = 'btn';
+      btnCancel.textContent = 'Cancel';
+      btnCancel.addEventListener('click', () => closeActiveDialog());
+
+      const btnJoin = document.createElement('button');
+      btnJoin.type = 'button';
+      btnJoin.className = 'btn primary';
+      btnJoin.textContent = isCustomRelay
+        ? 'Confirm IP Risk & Connect'
+        : (needFirstTimeN0Ack ? 'Accept & Join' : 'Connect & Join');
+
+      btnJoin.addEventListener('click', async () => {
+        btnJoin.disabled = true;
+        errEl.textContent = '';
+        const chosenName = sanitizeDisplayName(nameInp.value, 'Challenger');
+        safeLocalSet('bp_display_name_v1', chosenName);
+        if (t.isOfficialN0) safeLocalSet(STORAGE_ACK_N0_GUEST, '1');
+
+        try {
+          await startClientJoin(t, {
+            role: roleSel.value,
+            seatType: roleSel.value === 'spectator' ? 'human' : seatSel.value,
+            displayName: chosenName,
+          });
+          closeActiveDialog();
+        } catch (err) {
+          btnJoin.disabled = false;
+          errEl.textContent = String(err?.message || err);
+        }
+      });
+
+      foot.appendChild(btnCancel);
+      foot.appendChild(btnJoin);
+      // Always focus Cancel by default on custom non-n0 relay warnings!
+      if (isCustomRelay) queueMicrotask(() => btnCancel.focus());
+    }
+
+    // 3. Invite Share Modal (after Host binds)
+    function openInviteModal() {
+      if (!hostEngine || !hostEngine.ticket) return;
+      const shareLink = typeof location !== 'undefined'
+        ? `${location.origin}${location.pathname}#join=${hostEngine.ticket}`
+        : `#join=${hostEngine.ticket}`;
+      const regStr = hostEngine.relayInfo?.isOfficialN0
+        ? `Official n0 · ${hostEngine.relayInfo.regionInfo?.label || hostEngine.relayInfo.hostname}`
+        : `Custom Relay · ${hostEngine.relayInfo?.hostname || ''}`;
+
+      const { body, foot } = createModalShell('Room Ready · Waiting for Peers', 'Share Invite Link or Ticket');
+
+      const badgeRow = document.createElement('div');
+      const b = document.createElement('span');
+      b.className = hostEngine.relayInfo?.isOfficialN0 ? 'bp-onl-badge-ok' : 'bp-onl-badge-warn';
+      b.textContent = `Relay: ${regStr}`;
+      badgeRow.appendChild(b);
+      body.appendChild(badgeRow);
+
+      const linkRow = document.createElement('div');
+      linkRow.className = 'bp-onl-row';
+      const lLbl = document.createElement('label');
+      lLbl.className = 'bp-onl-lbl';
+      lLbl.textContent = 'Direct Invite Link (#join= fragment — never sent to web server logs)';
+      const lInp = document.createElement('input');
+      lInp.className = 'bp-onl-inp';
+      lInp.readOnly = true;
+      lInp.value = shareLink;
+      linkRow.appendChild(lLbl);
+      linkRow.appendChild(lInp);
+      body.appendChild(linkRow);
+
+      const codeRow = document.createElement('div');
+      codeRow.className = 'bp-onl-row';
+      const cLbl = document.createElement('label');
+      cLbl.className = 'bp-onl-lbl';
+      cLbl.textContent = 'Compact Invite Code (for chat / headless bots)';
+      const cInp = document.createElement('input');
+      cInp.className = 'bp-onl-inp';
+      cInp.readOnly = true;
+      cInp.value = hostEngine.ticket;
+      codeRow.appendChild(cLbl);
+      codeRow.appendChild(cInp);
+      body.appendChild(codeRow);
+
+      const statusNote = document.createElement('div');
+      statusNote.className = 'bp-onl-notice';
+      statusNote.textContent = hostEngine.guestProfile
+        ? `Connected against ${hostEngine.guestProfile.name}. Spectators (${hostEngine.spectators.size}/${MAX_SPECTATORS}) can still join with this link.`
+        : 'Send this link to your friend. The board unlocks automatically as soon as they join.';
+      body.appendChild(statusNote);
+
+      const copyText = async (txt, btn, doneLbl) => {
+        try {
+          await navigator.clipboard.writeText(txt);
+          btn.textContent = doneLbl;
+        } catch (_) {
+          lInp.select();
+          document.execCommand?.('copy');
+          btn.textContent = doneLbl;
+        }
+      };
+
+      const btnClose = document.createElement('button');
+      btnClose.type = 'button';
+      btnClose.className = 'btn';
+      btnClose.textContent = 'Close';
+      btnClose.addEventListener('click', () => closeActiveDialog());
+
+      const btnCopyCode = document.createElement('button');
+      btnCopyCode.type = 'button';
+      btnCopyCode.className = 'btn';
+      btnCopyCode.textContent = 'Copy Ticket';
+      btnCopyCode.addEventListener('click', () => copyText(hostEngine.ticket, btnCopyCode, 'Copied Ticket ✓'));
+
+      const btnCopyLink = document.createElement('button');
+      btnCopyLink.type = 'button';
+      btnCopyLink.className = 'btn primary';
+      btnCopyLink.textContent = 'Copy Invite Link';
+      btnCopyLink.addEventListener('click', () => copyText(shareLink, btnCopyLink, 'Copied Link ✓'));
+
+      foot.appendChild(btnClose);
+      foot.appendChild(btnCopyCode);
+      foot.appendChild(btnCopyLink);
+    }
+
+    // 4. Main Online Lobby Dialog (Create Room | Join Room | Sandboxed Worker Bot)
+    function openLobby(initialTab = 'host') {
+      if (typeof location !== 'undefined' && location.protocol === 'file:') {
+        hostApi.setStatus('Online multiplayer requires HTTP/HTTPS (GitHub Pages or a local static server); offline AI & replays work normally over file:.', false);
+        return;
+      }
+      if (hostEngine && initialTab === 'host') {
+        openInviteModal();
+        return;
+      }
+
+      const { body, foot } = createModalShell('End-to-End Encrypted P2P · iroh QUIC', 'Online Tabletop & Custom Bots');
+
+      const tabBar = document.createElement('div');
+      tabBar.className = 'bp-onl-tabs';
+      const tabs = [
+        { id: 'host', label: 'Create Room' },
+        { id: 'join', label: 'Join / Spectate' },
+        { id: 'bot', label: 'Worker Bot (.js)' },
+      ];
+      let curTab = initialTab;
+      const paneContainer = document.createElement('div');
+      paneContainer.style.cssText = 'display:flex;flex-direction:column;gap:11px;';
+      const errEl = document.createElement('div');
+      errEl.className = 'bp-onl-err';
+
+      const renderPane = () => {
+        paneContainer.innerHTML = '';
+        foot.innerHTML = '';
+        errEl.textContent = '';
+        tabBar.querySelectorAll('.bp-onl-tab').forEach((b) => b.classList.toggle('active', b.dataset.t === curTab));
+
+        const btnClose = document.createElement('button');
+        btnClose.type = 'button';
+        btnClose.className = 'btn';
+        btnClose.textContent = 'Close';
+        btnClose.addEventListener('click', () => closeActiveDialog());
+        foot.appendChild(btnClose);
+
+        if (curTab === 'host') {
+          const g1 = document.createElement('div');
+          g1.className = 'bp-onl-grid2';
+
+          const nameRow = document.createElement('div');
+          nameRow.className = 'bp-onl-row';
+          nameRow.innerHTML = '<label class="bp-onl-lbl">Display Name</label>';
+          const nameInp = document.createElement('input');
+          nameInp.className = 'bp-onl-inp';
+          nameInp.maxLength = 24;
+          nameInp.value = safeLocalGet('bp_display_name_v1') || 'Host';
+          nameRow.appendChild(nameInp);
+
+          const sideRow = document.createElement('div');
+          sideRow.className = 'bp-onl-row';
+          sideRow.innerHTML = '<label class="bp-onl-lbl">Your Side</label>';
+          const sideSel = document.createElement('select');
+          sideSel.className = 'bp-onl-sel';
+          [
+            ['1', `Play First (${hostApi.CFG?.p1Label || 'P1'})`],
+            ['2', `Play Second (${hostApi.CFG?.p2Label || 'P2'})`],
+            ['rnd', 'Random Side'],
+          ].forEach(([v, lbl]) => {
+            const o = document.createElement('option');
+            o.value = v;
+            o.textContent = lbl;
+            sideSel.appendChild(o);
+          });
+          sideRow.appendChild(sideSel);
+          g1.appendChild(nameRow);
+          g1.appendChild(sideRow);
+          paneContainer.appendChild(g1);
+
+          const g2 = document.createElement('div');
+          g2.className = 'bp-onl-grid2';
+
+          const polRow = document.createElement('div');
+          polRow.className = 'bp-onl-row';
+          polRow.innerHTML = '<label class="bp-onl-lbl">Room Policy</label>';
+          const polSel = document.createElement('select');
+          polSel.className = 'bp-onl-sel';
+          [
+            ['fair', 'Fair Play (Lock Hints/Eval Live)'],
+            ['open', 'Open / Teaching (Analysis Unlocked)'],
+          ].forEach(([v, lbl]) => {
+            const o = document.createElement('option');
+            o.value = v;
+            o.textContent = lbl;
+            polSel.appendChild(o);
+          });
+          polRow.appendChild(polSel);
+
+          const clkRow = document.createElement('div');
+          clkRow.className = 'bp-onl-row';
+          clkRow.innerHTML = '<label class="bp-onl-lbl">Turn Clock</label>';
+          const clkSel = document.createElement('select');
+          clkSel.className = 'bp-onl-sel';
+          CLOCK_PRESETS.forEach((p) => {
+            const o = document.createElement('option');
+            o.value = p.id;
+            o.textContent = p.label;
+            clkSel.appendChild(o);
+          });
+          const optCustClk = document.createElement('option');
+          optCustClk.value = 'custom';
+          optCustClk.textContent = 'Custom (min + inc)…';
+          clkSel.appendChild(optCustClk);
+          clkRow.appendChild(clkSel);
+          g2.appendChild(polRow);
+          g2.appendChild(clkRow);
+          paneContainer.appendChild(g2);
+
+          const custClkGrid = document.createElement('div');
+          custClkGrid.className = 'bp-onl-grid2';
+          custClkGrid.style.display = 'none';
+          const minInp = document.createElement('input');
+          minInp.type = 'number'; minInp.min = '1'; minInp.max = '180'; minInp.value = '5'; minInp.className = 'bp-onl-inp';
+          const incInp = document.createElement('input');
+          incInp.type = 'number'; incInp.min = '0'; incInp.max = '180'; incInp.value = '3'; incInp.className = 'bp-onl-inp';
+          const rM = document.createElement('div'); rM.className = 'bp-onl-row'; rM.innerHTML = '<label class="bp-onl-lbl">Base Minutes</label>'; rM.appendChild(minInp);
+          const rI = document.createElement('div'); rI.className = 'bp-onl-row'; rI.innerHTML = '<label class="bp-onl-lbl">Increment (sec)</label>'; rI.appendChild(incInp);
+          custClkGrid.appendChild(rM); custClkGrid.appendChild(rI);
+          paneContainer.appendChild(custClkGrid);
+          clkSel.addEventListener('change', () => {
+            custClkGrid.style.display = clkSel.value === 'custom' ? 'grid' : 'none';
+          });
+
+          const seatRow = document.createElement('div');
+          seatRow.className = 'bp-onl-row';
+          seatRow.innerHTML = '<label class="bp-onl-lbl">Your Seat Controller</label>';
+          const seatSel = document.createElement('select');
+          seatSel.className = 'bp-onl-sel';
+          [['human', 'Human (You)'], ['builtin_ai', '🤖 Built-in BoardPack AI']].forEach(([v, l]) => {
+            const o = document.createElement('option'); o.value = v; o.textContent = l; seatSel.appendChild(o);
+          });
+          if (loadedBotScript) {
+            const o = document.createElement('option');
+            o.value = 'worker_bot';
+            o.textContent = `⚙ Sandboxed Bot (${loadedBotScript.name})`;
+            seatSel.appendChild(o);
+          }
+          seatRow.appendChild(seatSel);
+          paneContainer.appendChild(seatRow);
+
+          // Allow Spectators is ON by default across all modes!
+          const checks = document.createElement('div');
+          checks.className = 'bp-onl-checks';
+          const chkSpec = document.createElement('input');
+          chkSpec.type = 'checkbox';
+          chkSpec.checked = true;
+          const lblSpec = document.createElement('label');
+          lblSpec.appendChild(chkSpec);
+          lblSpec.appendChild(document.createTextNode('Allow Spectators (live analysis lounge)'));
+
+          const chkAi = document.createElement('input');
+          chkAi.type = 'checkbox';
+          chkAi.checked = true;
+          const lblAi = document.createElement('label');
+          lblAi.appendChild(chkAi);
+          lblAi.appendChild(document.createTextNode('Allow AI / Bot Seats'));
+          checks.appendChild(lblSpec);
+          checks.appendChild(lblAi);
+          paneContainer.appendChild(checks);
+
+          // Relay Region Selector (Auto Nearest n0 / Pinned n0 Region / Custom Relay)
+          const regRow = document.createElement('div');
+          regRow.className = 'bp-onl-row';
+          regRow.innerHTML = '<label class="bp-onl-lbl">Relay Region (Privacy & Latency)</label>';
+          const regSel = document.createElement('select');
+          regSel.className = 'bp-onl-sel';
+          const oAuto = document.createElement('option');
+          oAuto.value = 'auto';
+          oAuto.textContent = 'Auto (Nearest Official n0 Relay)';
+          regSel.appendChild(oAuto);
+          OFFICIAL_N0_RELAYS.forEach((r) => {
+            const o = document.createElement('option');
+            o.value = r.id;
+            o.textContent = `Official n0 · ${r.label}`;
+            regSel.appendChild(o);
+          });
+          const oCustom = document.createElement('option');
+          oCustom.value = 'custom';
+          oCustom.textContent = 'Custom Relay URL…';
+          regSel.appendChild(oCustom);
+          regRow.appendChild(regSel);
+          paneContainer.appendChild(regRow);
+
+          const custRelayRow = document.createElement('div');
+          custRelayRow.className = 'bp-onl-row';
+          custRelayRow.style.display = 'none';
+          custRelayRow.innerHTML = '<label class="bp-onl-lbl">Custom Relay HTTPS/WSS Origin</label>';
+          const custRelayInp = document.createElement('input');
+          custRelayInp.className = 'bp-onl-inp';
+          custRelayInp.placeholder = OFFICIAL_N0_RELAYS[0].url;
+          custRelayRow.appendChild(custRelayInp);
+          paneContainer.appendChild(custRelayRow);
+          regSel.addEventListener('change', () => {
+            custRelayRow.style.display = regSel.value === 'custom' ? 'flex' : 'none';
+          });
+
+          const btnCreate = document.createElement('button');
+          btnCreate.type = 'button';
+          btnCreate.className = 'btn primary';
+          btnCreate.textContent = 'Continue →';
+          btnCreate.addEventListener('click', () => {
+            errEl.textContent = '';
+            if (seatSel.value !== 'human' && !chkAi.checked) {
+              errEl.textContent = 'Enable "Allow AI / Bot Seats" to use an AI controller.';
+              return;
+            }
+            let clockCfg = { baseMs: 0, incMs: 0 };
+            if (clkSel.value === 'custom') {
+              const bm = Math.round(Number(minInp.value || 0) * 60000);
+              const im = Math.round(Number(incInp.value || 0) * 1000);
+              const vc = validateClockSpec({ baseMs: bm, incMs: im });
+              if (!vc.ok) { errEl.textContent = vc.error; return; }
+              clockCfg = vc.clockCfg;
+            } else {
+              const pr = CLOCK_PRESETS.find((p) => p.id === clkSel.value);
+              if (pr) clockCfg = { baseMs: pr.baseMs, incMs: pr.incMs };
+            }
+            const hostName = sanitizeDisplayName(nameInp.value, 'Host');
+            safeLocalSet('bp_display_name_v1', hostName);
+            const hostSeat = sideSel.value === 'rnd' ? (Math.random() < 0.5 ? 1 : 2) : Number(sideSel.value);
+
+            const hostParams = {
+              hostName,
+              hostSeat,
+              hostSeatType: seatSel.value,
+              policy: polSel.value,
+              allowSpectators: chkSpec.checked,
+              allowAiSeats: chkAi.checked,
+              clockCfg,
+              regionChoice: regSel.value,
+              customRelayUrl: custRelayInp.value.trim(),
+            };
+
+            const gateRes = openHostPrivacyGate(hostParams, async (validatedCustom) => {
+              hostApi.setStatus('Binding encrypted iroh QUIC endpoint…', true);
+              try {
+                await startHostingRoom(hostParams, validatedCustom);
+                openInviteModal();
+              } catch (e) {
+                hostApi.setStatus('Failed to host room: ' + String(e?.message || e), false);
+              }
+            });
+            if (!gateRes.ok) errEl.textContent = gateRes.error;
+          });
+          foot.appendChild(btnCreate);
+        } else if (curTab === 'join') {
+          const row = document.createElement('div');
+          row.className = 'bp-onl-row';
+          row.innerHTML = '<label class="bp-onl-lbl">Paste Invite Link (#join=...) or Ticket Code (bp1_...)</label>';
+          const inp = document.createElement('input');
+          inp.className = 'bp-onl-inp';
+          inp.placeholder = 'bp1_...';
+          row.appendChild(inp);
+          paneContainer.appendChild(row);
+
+          const note = document.createElement('div');
+          note.className = 'bp-onl-notice';
+          note.textContent = 'Tickets are decoded locally first with zero network calls so you can inspect the game, host, clock, and relay server before connecting.';
+          paneContainer.appendChild(note);
+
+          const btnInspect = document.createElement('button');
+          btnInspect.type = 'button';
+          btnInspect.className = 'btn primary';
+          btnInspect.textContent = 'Inspect Ticket →';
+          btnInspect.addEventListener('click', () => {
+            const res = decodeTicket(inp.value);
+            if (!res.ok) {
+              errEl.textContent = res.error;
+              return;
+            }
+            openGuestJoinGate(res.ticket);
+          });
+          foot.appendChild(btnInspect);
+        } else if (curTab === 'bot') {
+          const desc = document.createElement('div');
+          desc.className = 'bp-onl-notice';
+          desc.textContent = 'Load a local JavaScript bot speaking BoardPack Bot Protocol v1. Bots execute inside an opaque-origin sandboxed iframe + strict CSP3 Worker (connect-src none; no storage, DOM, or network access) with mandatory WASM move-legality & clock enforcement.';
+          paneContainer.appendChild(desc);
+
+          const fileRow = document.createElement('div');
+          fileRow.className = 'bp-onl-row';
+          fileRow.innerHTML = '<label class="bp-onl-lbl">Select Local Bot Script (.js)</label>';
+          const fileInp = document.createElement('input');
+          fileInp.type = 'file';
+          fileInp.accept = '.js,.mjs,text/javascript';
+          fileInp.className = 'bp-onl-inp';
+          fileRow.appendChild(fileInp);
+          paneContainer.appendChild(fileRow);
+
+          const curStatus = document.createElement('div');
+          curStatus.style.fontSize = '.8rem';
+          curStatus.textContent = loadedBotScript
+            ? `Loaded bot: ${loadedBotScript.name} (${loadedBotScript.code.length.toLocaleString()} bytes) — ready for Online or Offline seat!`
+            : 'No custom bot script loaded yet (see docs/sample_bots/greedy_demo_bot.js).';
+          paneContainer.appendChild(curStatus);
+
+          fileInp.addEventListener('change', async () => {
+            const f = fileInp.files && fileInp.files[0];
+            if (!f) return;
+            if (f.size > 2 * 1024 * 1024) {
+              errEl.textContent = 'Bot script exceeds 2 MiB size limit.';
+              return;
+            }
+            const code = await f.text();
+            loadedBotScript = { name: sanitizeDisplayName(f.name.replace(/\.m?js$/i, ''), 'CustomBot'), code };
+            curStatus.textContent = `Loaded bot: ${loadedBotScript.name} (${code.length.toLocaleString()} bytes) ✓`;
+            errEl.textContent = '';
+          });
+        }
+        paneContainer.appendChild(errEl);
+      };
+
+      tabs.forEach((t) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'bp-onl-tab';
+        b.dataset.t = t.id;
+        b.textContent = t.label;
+        b.addEventListener('click', () => { curTab = t.id; renderPane(); });
+        tabBar.appendChild(b);
+      });
+
+      body.appendChild(tabBar);
+      body.appendChild(paneContainer);
+      renderPane();
+    }
+
+    // -------------------------------------------------------------------------
+    // Room Lifecycle: Start Hosting, Join as Guest/Spectator, Reload Recovery
+    // -------------------------------------------------------------------------
+    async function prepareLocalWorkerBotIfSelected(seatType, side) {
+      if (localBotRunner) {
+        localBotRunner.destroy();
+        localBotRunner = null;
+      }
+      if (seatType !== 'worker_bot') return;
+      if (!loadedBotScript) throw new Error('Load a Worker Bot .js script first.');
+      localBotRunner = new SandboxedWorkerBotRunner({
+        botCode: loadedBotScript.code,
+        botName: loadedBotScript.name,
+        mountParent: dom.modalMount,
+        onError: (msg) => hostApi.setStatus(`Worker Bot error (${msg}) — played fallback legal move.`, false),
+      });
+      await localBotRunner.init({
+        gameId: GAME_ID,
+        rows: R,
+        cols: C,
+        side,
+        unsignedMoves: Boolean(hostApi.CFG?.unsignedMoves),
+      });
+    }
+
+    async function startHostingRoom(hostParams, validatedCustom, savedRestore = null) {
+      await leaveRoom({ silent: true });
+      await prepareLocalWorkerBotIfSelected(hostParams.hostSeatType, hostParams.hostSeat);
+
+      if (!savedRestore) {
+        hostApi.applyOnlineSnapshot({
+          moveHistory: [],
+          matchEnded: false,
+        });
+      }
+
+      hostEngine = new MatchRoomHost({
+        transport,
+        gameId: GAME_ID,
+        R,
+        C,
+        boardDriver,
+        hostName: hostParams.hostName,
+        hostSeat: hostParams.hostSeat,
+        hostSeatType: hostParams.hostSeatType,
+        policy: hostParams.policy,
+        allowSpectators: hostParams.allowSpectators,
+        allowAiSeats: hostParams.allowAiSeats,
+        clockCfg: hostParams.clockCfg,
+        onEvent: handleEngineEvent,
+      });
+
+      if (savedRestore) {
+        hostApi.applyOnlineSnapshot({
+          moveHistory: savedRestore.moveHistory || [],
+          matchEnded: false,
+        });
+        hostEngine.restorePersistedState(savedRestore);
+      }
+
+      let relayMode = 'default';
+      let customRelayUrl = '';
+      let enablePkarr = true;
+      let enforceV3 = true;
+
+      if (hostParams.regionChoice === 'custom' && validatedCustom) {
+        relayMode = 'custom';
+        customRelayUrl = validatedCustom.canonicalUrl;
+        enablePkarr = Boolean(validatedCustom.isOfficialN0);
+        enforceV3 = Boolean(validatedCustom.isOfficialN0);
+      } else if (hostParams.regionChoice && hostParams.regionChoice !== 'auto') {
+        const pinned = OFFICIAL_N0_RELAYS.find((r) => r.id === hostParams.regionChoice);
+        if (pinned) {
+          relayMode = 'custom';
+          customRelayUrl = pinned.url;
+          enablePkarr = false;
+          enforceV3 = true;
+        }
+      }
+
+      try {
+        await hostEngine.start({
+          relayMode,
+          customRelayUrl,
+          secretKeyHex: savedRestore?.secretKeyHex || '',
+          enablePkarr,
+          enforceV3,
+        });
+      } catch (err) {
+        const he = hostEngine;
+        hostEngine = null;
+        if (localBotRunner) {
+          localBotRunner.destroy();
+          localBotRunner = null;
+        }
+        if (he) await he.close();
+        syncShellOnlineState();
+        throw err;
+      }
+
+      activeChatChan = 'match';
+      unreadCount = 0;
+      renderChatChannelBar();
+      renderChatMessages();
+      if (savedRestore?.matchEnded && savedRestore.endInfo) {
+        hostApi.applyMatchEnd(savedRestore.endInfo);
+        syncShellOnlineState({ matchEnded: true });
+      } else {
+        syncShellOnlineState();
+        hostApi.setStatus(savedRestore ? 'Room restored — awaiting opponent auto-reconnect…' : 'Room open — share invite link to start!', false);
+      }
+    }
+
+    async function startClientJoin(decodedTicket, opts) {
+      await leaveRoom({ silent: true });
+
+      hostApi.setStatus(`Connecting to ${decodedTicket.hostName}'s room via ${decodedTicket.relayHost}…`, true);
+      clientEngine = new MatchPeerClient({
+        transport,
+        ticket: decodedTicket,
+        role: opts.role,
+        seatType: opts.seatType || 'human',
+        displayName: opts.displayName,
+        resumeToken: opts.resumeToken || null,
+        secretKeyHex: opts.secretKeyHex || '',
+        boardDriver,
+        onEvent: handleEngineEvent,
+      });
+
+      try {
+        await clientEngine.connect();
+        if (opts.role === 'player' && opts.seatType === 'worker_bot') {
+          await prepareLocalWorkerBotIfSelected('worker_bot', clientEngine.assignedSeat);
+        }
+      } catch (err) {
+        const ce = clientEngine;
+        clientEngine = null;
+        if (localBotRunner) {
+          localBotRunner.destroy();
+          localBotRunner = null;
+        }
+        if (ce) await ce.close();
+        syncShellOnlineState();
+        throw err;
+      }
+
+      activeChatChan = opts.role === 'spectator' && clientEngine.policy === 'fair' && !clientEngine.matchEnded
+        ? 'spectator'
+        : 'match';
+      unreadCount = 0;
+      renderChatChannelBar();
+      renderChatMessages();
+      syncShellOnlineState();
+      hostApi.setStatus(
+        opts.role === 'spectator'
+          ? `Spectating ${decodedTicket.hostName}'s room.`
+          : `Connected as Seat ${clientEngine.assignedSeat}!`,
+        false
+      );
+    }
+
+    async function leaveRoom(opts = {}) {
+      hideOfferBanner();
+      localPendingRematch = false;
+      incomingRematchOffer = null;
+      aiTurnLockKey = '';
+      if (!opts.keepPersisted) safeSessionRemove(SESSION_KEY);
+      if (localBotRunner) {
+        localBotRunner.destroy();
+        localBotRunner = null;
+      }
+      const h = hostEngine;
+      const c = clientEngine;
+      hostEngine = null;
+      clientEngine = null;
+      // Detach shell state synchronously BEFORE awaiting transport close so local actions never race!
+      if (opts.toOffline) {
+        hostApi.detachToOffline?.();
+      }
+      if (!opts.silent) {
+        syncShellOnlineState();
+        hostApi.setStatus('Left online room — local play active.', false);
+      }
+      if (h) await h.close();
+      if (c) await c.close();
+    }
+
+    // Synchronous detach confirmation (works identically with sync `if (!confirmDetachIfOnline())` or `await`!)
+    function confirmDetachIfOnline(actionDesc = 'Switching to local offline mode') {
+      if (!isSessionActive()) return true;
+      const ok = confirmFn(`${actionDesc} will leave the connected online room. Detach into local offline analysis?`);
+      if (!ok) return false;
+      leaveRoom({ toOffline: true });
+      return true;
+    }
+
+    function onLocalMove(moveId) {
+      if (!isSessionActive() || isSessionEnded()) return false;
+      if (hostEngine) {
+        const res = hostEngine.submitHostMove(moveId);
+        return Boolean(res && res.ok);
+      }
+      if (clientEngine) {
+        const res = clientEngine.submitLocalMove(moveId);
+        return Boolean(res && res.ok);
+      }
+      return false;
+    }
+
+    function openRematchChoiceModal() {
+      const mySeat = getMySeat();
+      const sideLbl = mySeat === 1 ? (hostApi.CFG?.p1Label || 'P1') : (hostApi.CFG?.p2Label || 'P2');
+      const { body, foot } = createModalShell('Post-Match Rematch', 'Offer Rematch');
+      const note = document.createElement('div');
+      note.className = 'bp-onl-notice';
+      note.textContent = `You played Seat ${mySeat} (${sideLbl}). Choose whether to keep the same sides or swap sides for the next match.`;
+      body.appendChild(note);
+
+      const btnCancel = document.createElement('button');
+      btnCancel.type = 'button';
+      btnCancel.className = 'btn';
+      btnCancel.textContent = 'Cancel';
+      btnCancel.addEventListener('click', () => closeActiveDialog());
+
+      const btnSame = document.createElement('button');
+      btnSame.type = 'button';
+      btnSame.className = 'btn';
+      btnSame.dataset.rematchChoice = 'same';
+      btnSame.textContent = 'Rematch (Same Sides)';
+      btnSame.addEventListener('click', () => {
+        closeActiveDialog();
+        offerOrAcceptRematch(false);
+      });
+
+      const btnSwap = document.createElement('button');
+      btnSwap.type = 'button';
+      btnSwap.className = 'btn primary';
+      btnSwap.dataset.rematchChoice = 'swap';
+      btnSwap.textContent = 'Rematch (Swap Sides)';
+      btnSwap.addEventListener('click', () => {
+        closeActiveDialog();
+        offerOrAcceptRematch(true);
+      });
+
+      foot.appendChild(btnCancel);
+      foot.appendChild(btnSame);
+      foot.appendChild(btnSwap);
+    }
+
+    function offerOrAcceptRematch(swapSides) {
+      if (!isSessionActive() || !isSessionEnded() || getMyRole() !== 'player') return;
+      if (hostEngine) {
+        const oppOffer = hostEngine.pendingRematch[hostEngine.guestSeat];
+        if (oppOffer && typeof swapSides !== 'boolean') {
+          incomingRematchOffer = null;
+          hideOfferBanner();
+          hostEngine.respondRematchFromHost(true);
+          return;
+        }
+        if (typeof swapSides !== 'boolean') {
+          if (typeof document !== 'undefined') {
+            openRematchChoiceModal();
+            return;
+          }
+          swapSides = false;
+        }
+        localPendingRematch = true;
+        hostEngine.offerRematchFromHost(Boolean(swapSides));
+        hostApi.setStatus(
+          `Rematch offer sent (${swapSides ? 'Swap Sides' : 'Same Sides'}) — waiting for opponent…`,
+          false
+        );
+      } else if (clientEngine) {
+        if (incomingRematchOffer && typeof swapSides !== 'boolean') {
+          incomingRematchOffer = null;
+          hideOfferBanner();
+          clientEngine.sendRematchResponse(true);
+          return;
+        }
+        if (typeof swapSides !== 'boolean') {
+          if (typeof document !== 'undefined') {
+            openRematchChoiceModal();
+            return;
+          }
+          swapSides = false;
+        }
+        localPendingRematch = true;
+        clientEngine.sendRematchOffer(Boolean(swapSides));
+        hostApi.setStatus(
+          `Rematch offer sent (${swapSides ? 'Swap Sides' : 'Same Sides'}) — waiting for opponent…`,
+          false
+        );
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Wire DOM Buttons, Visibility Wakeup, Hash Listener & Session Resume
+    // -------------------------------------------------------------------------
+    if (btnOnlineRematch) btnOnlineRematch.addEventListener('click', () => offerOrAcceptRematch());
+    if (dom.btnOnlineInvite) dom.btnOnlineInvite.addEventListener('click', () => openInviteModal());
+    if (dom.btnOnlineTakeback) {
+      dom.btnOnlineTakeback.addEventListener('click', () => {
+        if (hostEngine) {
+          const r = hostEngine.requestTakebackFromHost();
+          if (r.ok) hostApi.setStatus('Takeback requested — waiting for opponent…', false);
+        } else if (clientEngine) {
+          clientEngine.sendTakebackRequest();
+          hostApi.setStatus('Takeback requested — waiting for opponent…', false);
+        }
+      });
+    }
+    if (dom.btnOnlineDraw) {
+      dom.btnOnlineDraw.addEventListener('click', () => {
+        if (hostEngine) {
+          const r = hostEngine.offerDrawFromHost();
+          if (r.ok && !r.agreed) hostApi.setStatus('Draw offer sent.', false);
+          else if (!r.ok && r.reason === 'ALREADY_OFFERED_THIS_PLY') hostApi.setStatus('Already offered a draw this turn.', false);
+        } else if (clientEngine) {
+          clientEngine.sendDrawOffer();
+          hostApi.setStatus('Draw offer sent.', false);
+        }
+      });
+    }
+    if (dom.btnOnlineResign) {
+      dom.btnOnlineResign.addEventListener('click', () => {
+        if (!isSessionActive() || isSessionEnded() || getMyRole() !== 'player') return;
+        if (!confirmFn('Resign this match?')) return;
+        if (hostEngine) hostEngine.resignHost();
+        else if (clientEngine) clientEngine.sendResign();
+      });
+    }
+    if (dom.btnOnlineLeave) {
+      dom.btnOnlineLeave.addEventListener('click', () => {
+        if (!isSessionActive()) return;
+        if (!isSessionEnded() && getMyRole() === 'player') {
+          if (!confirmFn('Leave this live online room? (Your clock keeps running unless you return.)')) return;
+        }
+        leaveRoom({ toOffline: true });
+      });
+    }
+
+    if (dom.chatChanBar) {
+      dom.chatChanBar.addEventListener('click', (e) => {
+        const btn = e.target && typeof e.target.closest === 'function' ? e.target.closest('[data-chan]') : null;
+        if (!btn || btn.disabled) return;
+        const ch = btn.getAttribute('data-chan');
+        if (ch === 'match' || ch === 'spectator') {
+          activeChatChan = ch;
+          renderChatChannelBar();
+          renderChatMessages();
+        }
+      });
+    }
+    if (dom.tabBtnChat) {
+      dom.tabBtnChat.addEventListener('click', () => {
+        unreadCount = 0;
+        if (dom.chatUnreadBadge) dom.chatUnreadBadge.style.display = 'none';
+        renderChatMessages();
+      });
+    }
+    if (dom.btnChatMute) {
+      dom.btnChatMute.addEventListener('click', () => {
+        chatMuted = !chatMuted;
+        dom.btnChatMute.textContent = chatMuted ? 'Unmute' : 'Mute';
+        renderChatMessages();
+      });
+    }
+    if (dom.chatForm) {
+      dom.chatForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (!dom.chatInput || !isSessionActive()) return;
+        const txt = dom.chatInput.value;
+        if (!txt.trim()) return;
+        if (hostEngine) {
+          const r = hostEngine.sendChatFromHost(activeChatChan, txt);
+          if (!r.ok && r.error) hostApi.setStatus(r.error, false);
+          else dom.chatInput.value = '';
+        } else if (clientEngine) {
+          if (clientEngine.sendChat(activeChatChan, txt)) dom.chatInput.value = '';
+        }
+      });
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && isSessionActive()) {
+          renderClockBadges();
+          ensureClockTicker();
+        }
+      });
+    }
+
+    function checkUrlHashAndSessionBoot() {
+      if (typeof location === 'undefined') return;
+      if (location.hash && location.hash.startsWith('#join=')) {
+        const rawHash = location.hash;
+        // Immediately scrub #join= ticket from URL bar / history / screen-share
+        try {
+          history.replaceState(null, '', location.pathname + location.search);
+        } catch (_) {}
+        const res = decodeTicket(rawHash);
+        if (!res.ok) {
+          hostApi.setStatus('Invalid invite link: ' + res.error, false);
+          return;
+        }
+        // NEVER auto-connect — always display explicit Privacy / Join Gate!
+        openGuestJoinGate(res.ticket);
+        return;
+      }
+
+      const rawSaved = safeSessionGet(SESSION_KEY);
+      if (!rawSaved) return;
+      let saved;
+      try { saved = JSON.parse(rawSaved); } catch (_) { safeSessionRemove(SESSION_KEY); return; }
+      if (!isPlainObject(saved) || saved.gameId !== GAME_ID) return;
+
+      if (saved.role === 'host' && isValidHex64(saved.secretKeyHex)) {
+        const ageMs = Date.now() - (saved.lastCheckpointWallMs || 0);
+        if (ageMs > HOST_RELOAD_WINDOW_MS) {
+          safeSessionRemove(SESSION_KEY);
+          return;
+        }
+        showOfferBanner(
+          'Previous hosted room found in this tab — restore room & EndpointId?',
+          () => {
+            const rv = saved.relayUrl ? validateRelayUrl(saved.relayUrl) : null;
+            startHostingRoom(
+              {
+                hostName: saved.hostName || 'Host',
+                hostSeat: saved.hostSeat || 1,
+                hostSeatType: saved.hostSeatType === 'worker_bot' ? 'human' : (saved.hostSeatType || 'human'),
+                policy: saved.policy || 'fair',
+                allowSpectators: saved.allowSpectators !== false,
+                allowAiSeats: saved.allowAiSeats !== false,
+                clockCfg: saved.clockCfg || { baseMs: 0, incMs: 0 },
+                regionChoice: 'custom',
+                customRelayUrl: saved.relayUrl,
+              },
+              rv && rv.ok ? rv : null,
+              saved
+            ).catch((e) => hostApi.setStatus('Room restore failed: ' + e.message, false));
+          },
+          () => safeSessionRemove(SESSION_KEY),
+          'Restore Hosted Room',
+          'Discard'
+        );
+      } else if ((saved.role === 'player' || saved.role === 'spectator') && saved.ticket) {
+        const dec = decodeTicket(saved.ticket);
+        if (!dec.ok) { safeSessionRemove(SESSION_KEY); return; }
+        // Never auto-connect custom relays without explicit click; show 1-click Reconnect banner!
+        showOfferBanner(
+          `Disconnected from ${dec.ticket.hostName}'s room — reconnect & resync?`,
+          () => {
+            if (!dec.ticket.isOfficialN0) {
+              openGuestJoinGate(dec.ticket, { defaultRole: saved.role });
+              return;
+            }
+            startClientJoin(dec.ticket, {
+              role: saved.role,
+              seatType: saved.seatType === 'worker_bot' ? 'human' : (saved.seatType || 'human'),
+              displayName: saved.displayName || 'Player',
+              resumeToken: saved.sessionToken || null,
+              secretKeyHex: saved.secretKeyHex || '',
+            }).catch((e) => hostApi.setStatus('Reconnect failed: ' + e.message, false));
+          },
+          () => safeSessionRemove(SESSION_KEY),
+          'Reconnect',
+          'Dismiss'
+        );
+      }
+    }
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('hashchange', () => {
+        if (location.hash && location.hash.startsWith('#join=')) {
+          checkUrlHashAndSessionBoot();
+        }
+      });
+    }
+
+    queueMicrotask(checkUrlHashAndSessionBoot);
+
+    const ctrl = {
+      openLobby,
+      openInviteModal,
+      onLocalMove,
+      submitLocalMove: onLocalMove,
+      confirmDetachIfOnline,
+      offerOrAcceptRematch,
+      leaveRoom,
+      isActive: isSessionActive,
+      isMatchEnded: isSessionEnded,
+      getTransport: () => transport,
+    };
+    return ctrl;
+  }
+
+  return {
+    ALPN,
+    PROTO_VERSION,
+    MAX_FRAME_BYTES,
+    MIN_FRAME_BYTES,
+    MAX_TICKET_CHARS,
+    MAX_SPECTATORS,
+    ERR_CODES,
+    OFFICIAL_N0_RELAYS,
+    GAME_HTML_MAP,
+    CLOCK_PRESETS,
+    sanitizeDisplayName,
+    sanitizeChatText,
+    validateRelayUrl,
+    classifyRelayRegion,
+    validateClockSpec,
+    encodeTicket,
+    decodeTicket,
+    ProtocolFrameError,
+    encodeFrame,
+    validateFrameLength,
+    readNextFrame,
+    TurnClockAuthority,
+    formatClockMs,
+    FairPlayChatStore,
+    computeTakebackTargetPly,
+    MockBroadcastTransport,
+    IrohWasmTransport,
+    MatchRoomHost,
+    MatchPeerClient,
+    SandboxedWorkerBotRunner,
+    buildOpaqueIframeBotSrcdoc,
+    attach,
+  };
+});
