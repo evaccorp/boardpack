@@ -1,0 +1,89 @@
+load("@iroh_cpp//bazel:cc_defs.bzl", "iroh_cc_binary", "iroh_wasm_binary")
+load("//bzl:boardpack.bzl", "boardpack_net_audit_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["boardpack_online.js"])
+
+_BP_WASM_EXPORTS = [
+    "_main",
+    "_malloc",
+    "_free",
+    "_bp_iroh_last_error",
+    "_bp_iroh_bind",
+    "_bp_iroh_id",
+    "_bp_iroh_secret_key_hex",
+    "_bp_iroh_home_relay",
+    "_bp_iroh_online",
+    "_bp_iroh_accept_incoming",
+    "_bp_iroh_incoming_accept",
+    "_bp_iroh_incoming_refuse",
+    "_bp_iroh_connect",
+    "_bp_iroh_close",
+    "_bp_iroh_conn_remote_id",
+    "_bp_iroh_conn_rtt_us",
+    "_bp_iroh_conn_tls_info",
+    "_bp_iroh_conn_on_closed",
+    "_bp_iroh_conn_open_bi",
+    "_bp_iroh_conn_accept_bi",
+    "_bp_iroh_conn_close",
+    "_bp_iroh_conn_destroy",
+    "_bp_iroh_stream_write_all",
+    "_bp_iroh_stream_read_exact",
+    "_bp_iroh_stream_finish",
+    "_bp_iroh_stream_destroy",
+]
+
+iroh_cc_binary(
+    name = "bp_iroh_wasm_cc",
+    srcs = ["bp_iroh_wasm.cc"],
+    copts = select({
+        "@platforms//cpu:wasm32": ["-Oz"],
+        "//conditions:default": [],
+    }),
+    linkopts = select({
+        "@platforms//cpu:wasm32": [
+            "-Oz",
+            "-sMODULARIZE=1",
+            "-sEXPORT_NAME=createBoardPackIrohModule",
+            "-sALLOW_MEMORY_GROWTH=1",
+            "-sINITIAL_MEMORY=33554432",
+            "-sNO_EXIT_RUNTIME=1",
+            "-sEXPORTED_FUNCTIONS=" + ",".join(_BP_WASM_EXPORTS),
+            "-sEXPORTED_RUNTIME_METHODS=HEAPU8,UTF8ToString,stringToUTF8,lengthBytesUTF8",
+        ],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+    deps = [
+        "@iroh_cpp//:iroh",
+    ],
+)
+
+iroh_wasm_binary(
+    name = "bp_iroh_wasm",
+    cc_target = ":bp_iroh_wasm_cc",
+    outputs = [
+        "bp_iroh_wasm.js",
+        "bp_iroh_wasm.wasm",
+    ],
+    threads = "off",
+)
+
+iroh_cc_binary(
+    name = "bp_native_bot_example",
+    srcs = ["bp_native_bot_example.cc"],
+    tags = ["manual"],
+    deps = [
+        "@iroh_cpp//:iroh",
+    ],
+)
+
+boardpack_net_audit_test(
+    name = "boardpack_net_audit_test",
+    srcs = [
+        "boardpack_online.js",
+        ":bp_iroh_wasm",
+    ],
+)

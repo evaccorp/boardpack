@@ -34,7 +34,7 @@ if str(_REPO_ROOT) not in sys.path:
 from engine.compiler.ctrl1_fusion import compile_ctrl1_fused
 from engine.compiler.marsv4_fusion import compile_marsv4_fused
 from engine.compiler.wasm_codegen import audit_wasm_sections, compile_native_test_exe, compile_wasm_aot, find_zig_cc
-from engine.sdk.bundler import audit_pii, build_standalone_html, minify_html
+from engine.sdk.bundler import audit_net_companion, audit_pii, build_standalone_html, minify_html
 from engine.sdk.calibration import get_game_calibration
 from engine.sdk.formats import (
     ARCH_NAMES,
@@ -344,6 +344,17 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit_net(args: argparse.Namespace) -> int:
+    paths = [Path(p) for p in args.file]
+    issues = audit_net_companion(paths)
+    if issues:
+        print(f"NET AUDIT FAILED: {issues}", file=sys.stderr)
+        return 1
+    summary = ", ".join(f"{p.name} ({p.stat().st_size / 1024:.1f} KiB)" for p in paths)
+    print(f"NET AUDIT PASS: {summary} (0 PII, 0 custom WASM sections, strict iroh.link allowlist)")
+    return 0
+
+
 def cmd_gallery(args: argparse.Namespace) -> int:
     metas = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.meta]
     esc = lambda s: html_mod.escape(str(s), quote=True)
@@ -554,6 +565,10 @@ def main(argv: List[str] | None = None) -> int:
     pa = sub.add_parser("audit")
     pa.add_argument("--html", required=True)
     pa.set_defaults(func=cmd_audit)
+
+    pan = sub.add_parser("audit-net")
+    pan.add_argument("--file", action="append", required=True)
+    pan.set_defaults(func=cmd_audit_net)
 
     pg = sub.add_parser("gallery")
     pg.add_argument("--meta", action="append", required=True)

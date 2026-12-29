@@ -5,11 +5,13 @@ import base64
 import html
 import json
 import os
+from pathlib import Path
 import re
 import socket
 import struct
+from typing import Any, Dict, List, Sequence, Tuple
+import urllib.parse
 import zlib
-from typing import Any, Dict, List, Tuple
 
 
 def minify_css(s: str) -> str:
@@ -388,6 +390,145 @@ def audit_pii(text: str, wasm_bytes: bytes = b"") -> List[str]:
     return issues
 
 
+_N0_DOMAIN_RE = re.compile(r"^([a-z0-9-]+\.)*iroh\.link\.?$", re.IGNORECASE)
+_NET_URL_SCAN_RE = re.compile(r"(?:https?|wss?)://[^\s\"'<>`)\]}\\]+", re.IGNORECASE)
+
+
+def audit_wasm_no_custom_sections(wasm_bytes: bytes) -> List[str]:
+    """Verify valid WASM magic and zero custom sections (sid == 0), allowing Emscripten imports (sid == 2)."""
+    issues: List[str] = []
+    if len(wasm_bytes) < 8 or wasm_bytes[:4] != b"\x00asm":
+        return ["Invalid WASM magic"]
+
+    def read_uleb(p: int) -> Tuple[int, int]:
+        v, sh = 0, 0
+        while True:
+            if p >= len(wasm_bytes):
+                raise ValueError("Truncated ULEB128 in WASM section header")
+            b = wasm_bytes[p]
+            p += 1
+            v |= (b & 0x7F) << sh
+            if not (b & 0x80):
+                return v, p
+            sh += 7
+
+    pos = 8
+    try:
+        while pos < len(wasm_bytes):
+            sid = wasm_bytes[pos]
+            pos += 1
+            slen, pos = read_uleb(pos)
+            if pos + slen > len(wasm_bytes):
+                issues.append(f"Truncated WASM section id={sid} len={slen}")
+                break
+            if sid == 0:
+                issues.append(f"WASM contains custom section (len={slen})")
+            pos += slen
+    except ValueError as exc:
+        issues.append(str(exc))
+    return issues
+
+
+def _is_allowed_n0_companion_url(raw_url: str, *, allow_js_template: bool) -> bool:
+    u = raw_url.rstrip(".,;:")
+    low = u.lower()
+    if low.startswith(("http://", "ws://")):
+        return False
+    if allow_js_template and (u.startswith("https://${") or u.startswith("wss://${")):
+        return True
+    try:
+        parsed = urllib.parse.urlsplit(u)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("https", "wss"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = parsed.hostname or ""
+    if not host or ".." in host or host.startswith("."):
+        return False
+    return bool(_N0_DOMAIN_RE.match(host))
+
+
+def audit_net_companion(files: Sequence[Path | str]) -> List[str]:
+    """Audit lazy-loaded online companion JS/WASM assets for zero PII, zero custom WASM
+    sections, and strict official n0 (`*.iroh.link`) URL allowlisting."""
+    issues: List[str] = []
+    base_checks = [
+        ("local_home_path", r"(?:[A-Za-z]:[/\\]Users[/\\]|/Users/|/home/(?!web_user\b))"),
+        ("win_abs_path", r"(?:[A-Za-z]:\\[A-Za-z0-9_.\-\\]{2,})"),
+        ("email", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+    ]
+    cur_user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+    check_user = len(cur_user) >= 3 and cur_user.lower() not in (
+        "root",
+        "user",
+        "admin",
+        "runner",
+        "builder",
+    )
+    cur_host = socket.gethostname() or ""
+    check_host = len(cur_host) >= 4 and cur_host.lower() not in (
+        "localhost",
+        "runner",
+        "builder",
+    )
+
+    for item in files:
+        path = Path(item)
+        label = path.name
+        if not path.exists():
+            issues.append(f"{label}: missing companion file")
+            continue
+        raw = path.read_bytes()
+        if not raw:
+            issues.append(f"{label}: empty companion file")
+            continue
+
+        is_wasm = path.suffix.lower() == ".wasm"
+        if is_wasm:
+            for sec_issue in audit_wasm_no_custom_sections(raw):
+                issues.append(f"{label}: {sec_issue}")
+            scan_text = "\n".join(
+                s.decode("ascii", errors="ignore") for s in re.findall(rb"[ -~]{6,}", raw)
+            )
+        else:
+            try:
+                scan_text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                issues.append(f"{label}: invalid UTF-8 ({exc})")
+                continue
+
+        checks = list(base_checks)
+        if check_user:
+            if is_wasm or label.endswith("iroh_wasm.js"):
+                # Avoid false positives on short OpenSSL/minified identifiers (e.g. 'max', 'key')
+                # while still catching path-embedded or >=5-char username leaks.
+                if len(cur_user) >= 5:
+                    checks.append(("host_username", r"(?:[/\\]|\b)" + re.escape(cur_user) + r"\b"))
+                else:
+                    checks.append(("host_username", r"[/\\]" + re.escape(cur_user) + r"(?:[/\\]|\b)"))
+            else:
+                checks.append(("host_username", r"\b" + re.escape(cur_user) + r"\b"))
+        if check_host:
+            checks.append(("host_name", r"\b" + re.escape(cur_host) + r"\b"))
+
+        for name, pat in checks:
+            hits = re.findall(pat, scan_text, flags=re.IGNORECASE)
+            if hits:
+                issues.append(f"{label}:{name}: {hits[:5]}")
+
+        bad_urls = [
+            u
+            for u in _NET_URL_SCAN_RE.findall(scan_text)
+            if not _is_allowed_n0_companion_url(u, allow_js_template=not is_wasm)
+        ]
+        if bad_urls:
+            issues.append(f"{label}:disallowed_url: {bad_urls[:5]}")
+
+    return issues
+
+
 def build_standalone_html(
     *,
     title: str,
@@ -433,6 +574,7 @@ def build_standalone_html(
     html_out = (
         f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
         f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f'<meta name="referrer" content="no-referrer">'
         f'{fav_tag}'
         f'<title>{safe_title}</title>'
         f'<style>html,body{{background:#130f0c;color:#f4ece0;margin:0;min-height:100%}}</style>'

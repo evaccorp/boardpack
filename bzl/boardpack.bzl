@@ -286,6 +286,24 @@ boardpack_audit_test = rule(
     },
 )
 
+def _boardpack_net_audit_test_impl(ctx):
+    args = ["@rf:" + ctx.file._cli.short_path, "audit-net"]
+    for f in ctx.files.srcs:
+        args.extend(["--file", "@rf:" + f.short_path])
+    rf = [ctx.file._cli] + ctx.files.srcs + ctx.files._engine_py
+    return _make_runfiles_launcher(ctx, "py", args, rf)
+
+boardpack_net_audit_test = rule(
+    implementation = _boardpack_net_audit_test_impl,
+    test = True,
+    attrs = {
+        "srcs": attr.label_list(allow_files = [".js", ".wasm"], mandatory = True),
+        "_cli": attr.label(default = "//engine/compiler:cli.py", allow_single_file = True),
+        "_runner": attr.label(default = "//engine/compiler:runfiles_exec.py", allow_single_file = True),
+        "_engine_py": attr.label(default = "//engine:py_sources"),
+    },
+)
+
 def _boardpack_rules_test_impl(ctx):
     runtime_hdrs = ctx.files._runtime_headers
     inc_short = {}
@@ -383,7 +401,7 @@ boardpack_gallery = rule(
 )
 
 def _boardpack_publish_impl(ctx):
-    files = ctx.files.htmls
+    files = ctx.files.htmls + ctx.files.companions
     args = [ctx.attr.dest_dir] + [f.short_path for f in files]
     return _make_runfiles_launcher(ctx, "publish", args, files)
 
@@ -392,6 +410,7 @@ boardpack_publish = rule(
     executable = True,
     attrs = {
         "htmls": attr.label_list(allow_files = [".html"], mandatory = True),
+        "companions": attr.label_list(allow_files = [".js", ".wasm"]),
         "dest_dir": attr.string(default = "web"),
         "_runner": attr.label(default = "//engine/compiler:runfiles_exec.py", allow_single_file = True),
     },

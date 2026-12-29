@@ -24,6 +24,11 @@ ALL_GAME_METAS = [
     "//games/santorini:santorini_meta.json",
 ]
 
+COMPANION_FILES = [
+    "//engine/net:boardpack_online.js",
+    "//engine/net:bp_iroh_wasm",
+]
+
 boardpack_gallery(
     name = "gallery",
     metas = ALL_GAME_METAS,
@@ -32,11 +37,12 @@ boardpack_gallery(
 
 filegroup(
     name = "suite",
-    srcs = ALL_GAME_HTMLS + [":index.html"],
+    srcs = ALL_GAME_HTMLS + [":index.html"] + COMPANION_FILES,
 )
 
 boardpack_publish(
     name = "publish",
+    companions = COMPANION_FILES,
     dest_dir = "web",
     htmls = ALL_GAME_HTMLS + [":index.html"],
 )
