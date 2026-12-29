@@ -46,6 +46,52 @@
   const elImportDialog = $('bpImportDialog'), elImportClose = $('bpImportClose');
   const elImportInput = $('bpImportInput'), elImportHint = $('bpImportHint'), elImportErr = $('bpImportErr');
   const elBtnImportLoadEnd = $('btnImportLoadEnd'), elBtnImportLoadPlay = $('btnImportLoadPlay');
+  const elBtnOnline = $('btnOnline'), elBtnFlip = $('btnFlip');
+  const elClockP1 = $('clockP1'), elClockP2 = $('clockP2');
+  const elSpectatorPill = $('spectatorPill');
+  const elSeatBadgeP1 = $('seatBadgeP1'), elSeatBadgeP2 = $('seatBadgeP2');
+  const elEvalCenter = $('evalCenter'), elTabEngine = $('tab-engine'), elEngineFairPlayMask = $('engineFairPlayMask');
+  const elOnlineMatchBar = $('onlineMatchBar'), elOnlineBarInfo = $('onlineBarInfo');
+  const elBtnOnlineInvite = $('btnOnlineInvite'), elBtnOnlineTakeback = $('btnOnlineTakeback');
+  const elBtnOnlineDraw = $('btnOnlineDraw'), elBtnOnlineResign = $('btnOnlineResign'), elBtnOnlineLeave = $('btnOnlineLeave');
+  const elOnlineOfferBanner = $('onlineOfferBanner');
+  const elReplayLiveHint = $('replayLiveHint');
+  const elTabBtnChat = $('tabBtnChat'), elChatUnreadBadge = $('chatUnreadBadge'), elTabChat = $('tab-chat');
+  const elChatChanBar = $('chatChanBar'), elBtnChatMute = $('btnChatMute');
+  const elChatMessages = $('chatMessages'), elChatForm = $('chatForm'), elChatInput = $('chatInput'), elBtnChatSend = $('btnChatSend');
+  const elModalMount = $('bpOnlineModalMount');
+  const elBtnNew = $('btnNew'), elBtnRematch = $('btnRematch');
+
+  function setElVisible(el, visible, displayVal = '') {
+    if (!el) return;
+    el.removeAttribute('hidden');
+    el.style.display = visible ? displayVal : 'none';
+  }
+  function bindHiddenStyleCompat(el) {
+    if (!el) return;
+    Object.defineProperty(el, 'hidden', {
+      configurable: true,
+      get() { return el.hasAttribute('hidden') || el.style.display === 'none'; },
+      set(v) {
+        if (v) {
+          el.setAttribute('hidden', '');
+          el.style.display = 'none';
+        } else {
+          el.removeAttribute('hidden');
+          if (el.style.display === 'none') el.style.display = '';
+        }
+      },
+    });
+  }
+  for (const optEl of [
+    elBtnFlip, elClockP1, elClockP2, elSpectatorPill, elSeatBadgeP1, elSeatBadgeP2,
+    elOnlineMatchBar, elOnlineOfferBanner, elTabBtnChat, elChatUnreadBadge, elChatChanBar,
+  ]) {
+    bindHiddenStyleCompat(optEl);
+  }
+  if (BOARD && BOARD.supportsFlip === true) {
+    setElVisible(elBtnFlip, true, 'inline-flex');
+  }
 
   // --- Apply Dynamic Game Theme & Metadata ---
   const markEl = $('brandMark');
@@ -112,6 +158,158 @@
   let turnEpoch = 0;
   let mctsTreeDirty = false;
   const elBtnParity = $('btnParity');
+  let manualFlip = false;
+  let gameOverSoundPlayed = false;
+  let matchEndPresented = false;
+  let onlineCtrl = null;
+  let onlineLoadPromise = null;
+
+  // --- Unified SeatController & Online Match State ---
+  function makeSeat(kind, opts = {}) {
+    const k = kind || 'human';
+    const isAi = (k === 'builtin_ai' || k === 'worker_bot' || !!opts.isAi);
+    const isLocal = (opts.isLocal !== undefined) ? !!opts.isLocal : (k !== 'remote');
+    const defaultLabel = k === 'builtin_ai'
+      ? CFG.modelDisplay
+      : (k === 'worker_bot' ? 'Custom Bot' : (k === 'remote' ? 'Opponent' : 'You'));
+    const defaultBadge = k === 'builtin_ai'
+      ? '🤖 BoardPack AI'
+      : (k === 'worker_bot' ? '⚙ Worker Bot' : '');
+    return {
+      kind: k,
+      isLocal,
+      isAi,
+      label: (opts.label !== undefined && opts.label !== '') ? String(opts.label) : defaultLabel,
+      badge: (opts.badge !== undefined) ? String(opts.badge) : defaultBadge,
+    };
+  }
+
+  const seats = {
+    1: makeSeat('human', { label: 'You', badge: '' }),
+    2: makeSeat('builtin_ai', { label: CFG.modelDisplay, badge: '' }),
+  };
+
+  function syncSeatsFromOfflineMode(mode) {
+    if (mode === 'p1') {
+      seats[1] = makeSeat('human', { label: 'You', badge: '' });
+      seats[2] = makeSeat('builtin_ai', { label: CFG.modelDisplay, badge: '' });
+    } else if (mode === 'p2') {
+      seats[1] = makeSeat('builtin_ai', { label: CFG.modelDisplay, badge: '' });
+      seats[2] = makeSeat('human', { label: 'You', badge: '' });
+    } else {
+      seats[1] = makeSeat('builtin_ai', { label: CFG.modelDisplay, badge: '' });
+      seats[2] = makeSeat('builtin_ai', { label: CFG.modelDisplay, badge: '' });
+    }
+  }
+
+  function createDefaultOnlineState() {
+    return {
+      active: false,
+      role: 'offline', // 'offline' | 'player' | 'spectator'
+      mySeat: 0,       // 1 | 2 | 0
+      isHost: false,
+      policy: 'fair',  // 'fair' | 'open'
+      allowSpectators: true,
+      spectatorCount: 0,
+      hasExplicitSpectatorCount: false,
+      hasExplicitSeats: false,
+      matchEnded: false,
+      endInfo: null,
+      canAct: true,
+      roomId: '',
+      matchId: 0,
+      stateEpoch: 0,
+      timed: false,
+      clocks: null,
+    };
+  }
+  let onlineState = createDefaultOnlineState();
+
+  function normalizeOnlineSeat(side, raw) {
+    const isMineDefault = (onlineState.role === 'player' && onlineState.mySeat === side);
+    if (!raw || typeof raw !== 'object') {
+      return makeSeat(isMineDefault ? 'human' : 'remote', {
+        isLocal: isMineDefault,
+        label: isMineDefault ? 'You' : `Player ${side}`,
+        badge: '',
+      });
+    }
+    const rawKind = String(raw.kind || raw.seatType || raw.type || '');
+    const isMine = (raw.isLocal !== undefined) ? !!raw.isLocal : isMineDefault;
+    let kind = 'human';
+    if (!isMine) {
+      kind = 'remote';
+    } else if (rawKind === 'builtin_ai' || rawKind === 'ai') {
+      kind = 'builtin_ai';
+    } else if (rawKind === 'worker_bot' || rawKind === 'bot') {
+      kind = 'worker_bot';
+    }
+    const remoteIsAi = (rawKind === 'builtin_ai' || rawKind === 'worker_bot' || rawKind === 'native_bot' || !!raw.isAi);
+    const autoBadge = rawKind === 'builtin_ai'
+      ? '🤖 BoardPack AI'
+      : (rawKind === 'worker_bot' ? '⚙ Worker Bot' : (rawKind === 'native_bot' ? '⚡ Native Bot' : ''));
+    const badge = (raw.badge !== undefined) ? String(raw.badge || '') : autoBadge;
+    const fallbackLbl = isMine ? 'You' : (raw.connected === false ? 'Waiting…' : `Player ${side}`);
+    const label = String(raw.label || raw.name || fallbackLbl);
+    return {
+      kind,
+      isLocal: isMine,
+      isAi: (kind === 'builtin_ai' || kind === 'worker_bot' || remoteIsAi),
+      label,
+      badge,
+    };
+  }
+
+  function applySeatsPayload(rawSeats) {
+    if (!rawSeats || typeof rawSeats !== 'object') {
+      seats[1] = normalizeOnlineSeat(1, null);
+      seats[2] = normalizeOnlineSeat(2, null);
+      return;
+    }
+    let s1 = rawSeats[1] || rawSeats['1'] || rawSeats.p1 || null;
+    let s2 = rawSeats[2] || rawSeats['2'] || rawSeats.p2 || null;
+    if (Array.isArray(rawSeats)) {
+      const bySeat1 = rawSeats.find(x => x && (x.seat === 1 || x.side === 1));
+      const bySeat2 = rawSeats.find(x => x && (x.seat === 2 || x.side === 2));
+      s1 = bySeat1 || rawSeats[0] || s1;
+      s2 = bySeat2 || rawSeats[1] || s2;
+    }
+    seats[1] = normalizeOnlineSeat(1, s1);
+    seats[2] = normalizeOnlineSeat(2, s2);
+    onlineState.hasExplicitSeats = true;
+  }
+
+  function isOnlineLive() {
+    return !!(onlineState.active && !onlineState.matchEnded);
+  }
+  function isMatchOver(st) {
+    return !!((st && st.terminal) || (onlineState.active && onlineState.matchEnded));
+  }
+  function isFairPlayLocked() {
+    return !!(
+      isOnlineLive() &&
+      onlineState.policy === 'fair' &&
+      onlineState.role === 'player' &&
+      seats[onlineState.mySeat]?.kind === 'human'
+    );
+  }
+  function getEffectiveShowMind() {
+    return !!(showMind && !isFairPlayLocked());
+  }
+  function getCanonicalStateHash() {
+    if (BOARD && typeof BOARD.getStateHash === 'function') {
+      const h = BOARD.getStateHash();
+      if (typeof h === 'string' && /^[0-9a-f]{16}$/i.test(h)) return h.toLowerCase();
+    }
+    if (W && typeof W.wasm_game_hash === 'function') {
+      const ptr = W.wasm_game_hash();
+      const u = new Uint32Array(W.memory.buffer, ptr, 2);
+      const lo = u[0] >>> 0;
+      const hi = u[1] >>> 0;
+      return hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0');
+    }
+    return '0000000000000000';
+  }
 
   function clearPendingTimers() {
     turnEpoch++;
@@ -1324,30 +1522,57 @@
     renderScalingChart();
   }
 
-  // --- Turn Ownership Helpers ---
+  // --- Turn Ownership & Perspective Helpers ---
   function getViewPly() {
     return replayPly === null ? moveHistory.length : replayPly;
   }
   function isSideAi(side) {
-    if (gameMode === 'aivsai') return true;
-    return (gameMode === 'p1') ? (side === 2) : (side === 1);
+    return !!(seats[side] && seats[side].isAi);
+  }
+  function isLocalBuiltinAi(side) {
+    return !!(seats[side] && seats[side].isLocal && seats[side].kind === 'builtin_ai');
+  }
+  function isLocalHumanSeat(side) {
+    return !!(seats[side] && seats[side].isLocal && seats[side].kind === 'human');
+  }
+  function getLocalPerspectiveSeat() {
+    if (onlineState.active) {
+      return (onlineState.role === 'player' && onlineState.mySeat === 2) ? 2 : 1;
+    }
+    return (gameMode === 'p2') ? 2 : 1;
+  }
+  function isBoardFlipped() {
+    const defaultFlip = (getLocalPerspectiveSeat() === 2);
+    return Boolean(defaultFlip !== manualFlip);
   }
   function isHumanTurn() {
     const st = BOARD.getState();
-    return !st.terminal && !st.autoPass && !searchActive && !replayPlaying && !isSideAi(st.turn);
+    if (isMatchOver(st) || st.autoPass || searchActive || replayPlaying) return false;
+    if (onlineState.active && onlineState.canAct === false) return false;
+    return isLocalHumanSeat(st.turn);
   }
 
-  function updateEvalBar(qP1) {
-    lastEvalP1 = Math.max(-1, Math.min(1, qP1));
+  function renderEvalBarDisplay() {
+    if (isFairPlayLocked()) {
+      elEvalBarP1.style.width = '50%';
+      elEvalLabel.textContent = '⚖ Fair Play';
+      return;
+    }
     const pct = Math.round((lastEvalP1 + 1) * 50);
     elEvalBarP1.style.width = `${Math.max(4, Math.min(96, pct))}%`;
     const who = Math.abs(lastEvalP1) < 0.04 ? 'Even' : (lastEvalP1 > 0 ? `${CFG.p1Label} +` : `${CFG.p2Label} +`);
     elEvalLabel.textContent = `${pct}% · ${who}`;
   }
 
+  function updateEvalBar(qP1) {
+    lastEvalP1 = Math.max(-1, Math.min(1, qP1));
+    renderEvalBarDisplay();
+  }
+
   function renderTranscript() {
     const total = moveHistory.length;
     const curPly = getViewPly();
+    const liveLocked = isOnlineLive();
     elPlyCount.textContent = (replayPly !== null && curPly < total) ? `Ply ${curPly} / ${total}` : `Ply ${total}`;
     if (total === 0) {
       elMovesList.innerHTML = `<div style="color:var(--cream-faint);font-style:italic;">Opening position — ${CFG.p1Label} to move.</div>`;
@@ -1357,9 +1582,11 @@
       if (!m) return '<span></span>';
       const isAct = (curPly === plyNum);
       const isFut = (plyNum > curPly);
-      const c = `${cls} mv-btn${isAct ? ' active-ply' : ''}${isFut ? ' future-ply' : ''}`;
+      const lockCls = liveLocked ? ' mv-live-locked' : '';
+      const c = `${cls} mv-btn${isAct ? ' active-ply' : ''}${isFut ? ' future-ply' : ''}${lockCls}`;
       const curAttr = isAct ? ' aria-current="step"' : '';
-      return `<button type="button" class="${c}" data-ply="${plyNum}"${curAttr}>${m.notation}</button>`;
+      const disAttr = liveLocked ? ' disabled tabindex="-1"' : '';
+      return `<button type="button" class="${c}" data-ply="${plyNum}"${curAttr}${disAttr}>${m.notation}</button>`;
     };
     let html = '';
     for (let i = 0; i < total; i += 2) {
@@ -1377,22 +1604,42 @@
     const total = moveHistory.length;
     const cur = getViewPly();
     const inReplay = replayPly !== null;
-    elReplayBar.classList.toggle('replaying', inReplay || replayPlaying);
-    elBtnRpStart.disabled = (total === 0 || cur === 0);
-    elBtnRpPrev.disabled = (total === 0 || cur === 0);
-    elBtnRpPlay.disabled = (total === 0);
-    elBtnRpPlay.classList.toggle('playing', replayPlaying);
-    elBtnRpPlay.textContent = replayPlaying ? '❚❚' : '▶\uFE0E';
-    elBtnRpPlay.setAttribute('aria-label', replayPlaying ? 'Pause replay' : 'Play replay');
-    elBtnRpNext.disabled = (total === 0 || cur >= total);
-    elBtnRpEnd.disabled = (total === 0 || (!inReplay && cur >= total) || (cur >= total && !replayPlaying));
+    const liveLocked = isOnlineLive();
+
+    elReplayBar.classList.toggle('live-locked', liveLocked);
+    elReplayBar.classList.toggle('replaying', !liveLocked && (inReplay || replayPlaying));
+    setElVisible(elReplayLiveHint, liveLocked, 'inline-flex');
+
+    elBtnRpStart.disabled = liveLocked || (total === 0 || cur === 0);
+    elBtnRpPrev.disabled = liveLocked || (total === 0 || cur === 0);
+    elBtnRpPlay.disabled = liveLocked || (total === 0);
+    elBtnRpPlay.classList.toggle('playing', !liveLocked && replayPlaying);
+    elBtnRpPlay.textContent = (!liveLocked && replayPlaying) ? '❚❚' : '▶\uFE0E';
+    elBtnRpPlay.setAttribute('aria-label', (!liveLocked && replayPlaying) ? 'Pause replay' : 'Play replay');
+    elBtnRpNext.disabled = liveLocked || (total === 0 || cur >= total);
+    elBtnRpEnd.disabled = liveLocked || (total === 0 || (!inReplay && cur >= total) || (cur >= total && !replayPlaying));
+    elBtnRpSpeed.disabled = liveLocked;
+    elBtnRpSpeed.textContent = REPLAY_SPEEDS[replaySpeedIdx].label;
     elReplaySlider.max = String(total);
     elReplaySlider.value = String(cur);
-    elReplaySlider.disabled = (total === 0);
+    elReplaySlider.disabled = liveLocked || (total === 0);
     elReplayPlyLabel.textContent = `${cur}/${total}`;
-    elBtnRpSpeed.textContent = REPLAY_SPEEDS[replaySpeedIdx].label;
-    const showResume = !replayPlaying && !st.terminal && inReplay && (cur < total || isSideAi(st.turn) || st.autoPass);
-    elBtnResumeHere.style.display = showResume ? 'inline-flex' : 'none';
+    if (elBtnRpImport) elBtnRpImport.disabled = liveLocked;
+    if (elBtnImportMoves) elBtnImportMoves.disabled = liveLocked;
+
+    if (liveLocked) {
+      elBtnResumeHere.style.display = 'none';
+    } else if (onlineState.active && onlineState.matchEnded) {
+      const showAnalyze = !replayPlaying && !st.terminal;
+      elBtnResumeHere.textContent = 'Analyze Locally';
+      elBtnResumeHere.title = 'Leave the online room and continue local analysis from this position';
+      elBtnResumeHere.style.display = showAnalyze ? 'inline-flex' : 'none';
+    } else {
+      const showResume = !replayPlaying && !st.terminal && inReplay && (cur < total || isSideAi(st.turn) || st.autoPass);
+      elBtnResumeHere.textContent = 'Play Here';
+      elBtnResumeHere.title = 'Branch and resume playing from this turn';
+      elBtnResumeHere.style.display = showResume ? 'inline-flex' : 'none';
+    }
   }
 
   function setStatus(msg, thinking = false) {
@@ -1402,30 +1649,86 @@
 
   function renderAll() {
     const st = BOARD.getState();
-    elNameP1.textContent = (gameMode === 'p1') ? 'You' : CFG.modelDisplay;
-    elNameP2.textContent = (gameMode === 'p2') ? 'You' : CFG.modelDisplay;
+    const matchOver = isMatchOver(st);
+    const fairLocked = isFairPlayLocked();
+    const effShowMind = getEffectiveShowMind();
+
+    elNameP1.textContent = seats[1].label;
+    elNameP2.textContent = seats[2].label;
     elScoreP1.textContent = String(st.p1Score);
     elScoreP2.textContent = String(st.p2Score);
     elMetaTag.textContent = st.metaTag;
-    elBadgeP1.classList.toggle('active-turn', !st.terminal && st.turn === 1);
-    elBadgeP2.classList.toggle('active-turn', !st.terminal && st.turn === 2);
+    elBadgeP1.classList.toggle('active-turn', !matchOver && st.turn === 1);
+    elBadgeP2.classList.toggle('active-turn', !matchOver && st.turn === 2);
 
-    const humanCanAct = !st.terminal && !st.autoPass && !searchActive && !replayPlaying && !isSideAi(st.turn);
-    const humanSide = gameMode === 'p1' ? 1 : (gameMode === 'p2' ? 2 : 0);
-    const canUndo = moveHistory.length > 0 && (
-      gameMode === 'aivsai' || moveHistory.some(h => h.side === humanSide && h.moveId !== -1)
-    );
-    elBtnUndo.disabled = (!canUndo || searchActive || replayPlaying || replayPly !== null);
-    elBtnHint.disabled = (!humanCanAct);
-    if (elBtnParity) elBtnParity.disabled = !!searchActive;
+    if (onlineState.active) {
+      if (onlineState.hasExplicitSeats) {
+        if (elSeatBadgeP1) {
+          elSeatBadgeP1.textContent = seats[1].badge || '';
+          setElVisible(elSeatBadgeP1, !!seats[1].badge, 'inline-flex');
+        }
+        if (elSeatBadgeP2) {
+          elSeatBadgeP2.textContent = seats[2].badge || '';
+          setElVisible(elSeatBadgeP2, !!seats[2].badge, 'inline-flex');
+        }
+      }
+      if (onlineState.hasExplicitSpectatorCount && elSpectatorPill) {
+        elSpectatorPill.textContent = `👁 ${onlineState.spectatorCount}`;
+        setElVisible(elSpectatorPill, onlineState.allowSpectators !== false || onlineState.spectatorCount > 0, 'inline-flex');
+      }
+      if (elBtnOnline) elBtnOnline.classList.add('live');
+      if (elBtnRematch) {
+        elBtnRematch.style.display = (onlineState.role === 'spectator') ? 'none' : '';
+        elBtnRematch.textContent = 'Rematch';
+      }
+    } else {
+      setElVisible(elSeatBadgeP1, false);
+      setElVisible(elSeatBadgeP2, false);
+      setElVisible(elSpectatorPill, false);
+      if (elBtnOnline) elBtnOnline.classList.remove('live');
+      if (elBtnRematch) {
+        elBtnRematch.style.display = '';
+        elBtnRematch.textContent = 'Play Again';
+      }
+    }
 
-    // Contextual game action button (Go Pass / Hex Swap), with Hint & Spinor Mind visibility
+    if (elBtnFlip && BOARD.supportsFlip === true) {
+      setElVisible(elBtnFlip, true, 'inline-flex');
+      elBtnFlip.classList.toggle('active', manualFlip);
+    }
+
+    // Fair Play UI masking (Eval Bar, Engine tab, Spinor Mind, Hint, Parity)
+    if (elEvalCenter) elEvalCenter.classList.toggle('fair-locked', fairLocked);
+    if (elTabEngine) elTabEngine.classList.toggle('fair-locked', fairLocked);
+    setElVisible(elEngineFairPlayMask, fairLocked, 'block');
+    renderEvalBarDisplay();
+    elBtnMind.disabled = fairLocked;
+    elBtnMind.classList.toggle('active', effShowMind);
+
+    const humanCanAct = !matchOver && !st.autoPass && !searchActive && !replayPlaying &&
+      (!onlineState.active || onlineState.canAct !== false) && isLocalHumanSeat(st.turn);
+
+    if (onlineState.active) {
+      elBtnUndo.disabled = true;
+      const canAnalyzeOnline = !fairLocked && !st.terminal && !st.autoPass && !searchActive && !replayPlaying;
+      elBtnHint.disabled = !canAnalyzeOnline;
+    } else {
+      const humanSide = gameMode === 'p1' ? 1 : (gameMode === 'p2' ? 2 : 0);
+      const canUndo = moveHistory.length > 0 && (
+        gameMode === 'aivsai' || moveHistory.some(h => h.side === humanSide && h.moveId !== -1)
+      );
+      elBtnUndo.disabled = (!canUndo || searchActive || replayPlaying || replayPly !== null);
+      elBtnHint.disabled = (!humanCanAct);
+    }
+    if (elBtnParity) elBtnParity.disabled = !!(searchActive || fairLocked);
+
+    // Contextual game action button (Go Pass / Hex Swap), gated against Fair Play % leaks
     if (st.specialBtn && humanCanAct) {
       elBtnSpecial.style.display = 'inline-flex';
-      const mdSpec = (showMind && mindMap) ? mindMap.get(st.specialBtn.moveId) : null;
-      const pctStr = (mdSpec && mdSpec.share >= 0.01) ? ` (${Math.round(mdSpec.share * 100)}%)` : '';
+      const mdSpec = (effShowMind && mindMap) ? mindMap.get(st.specialBtn.moveId) : null;
+      const pctStr = (!fairLocked && mdSpec && mdSpec.share >= 0.01) ? ` (${Math.round(mdSpec.share * 100)}%)` : '';
       elBtnSpecial.textContent = st.specialBtn.label + pctStr;
-      elBtnSpecial.classList.toggle('hint-btn', hintMoveId === st.specialBtn.moveId);
+      elBtnSpecial.classList.toggle('hint-btn', !fairLocked && hintMoveId === st.specialBtn.moveId);
       elBtnSpecial.dataset.moveId = String(st.specialBtn.moveId);
     } else {
       elBtnSpecial.style.display = 'none';
@@ -1433,12 +1736,17 @@
       delete elBtnSpecial.dataset.moveId;
     }
 
-    elBtnPauseAi.style.display = (gameMode === 'aivsai' && !st.terminal && replayPly === null) ? 'inline-flex' : 'none';
+    elBtnPauseAi.style.display = (!onlineState.active && gameMode === 'aivsai' && !matchOver && replayPly === null) ? 'inline-flex' : 'none';
     elBtnPauseAi.textContent = aiPaused ? 'Resume' : 'Pause';
 
     BOARD.render(st, {
-      showMind, mindMap, humanCanAct, gameMode,
-      lastMove: lastMoveId, hintMove: hintMoveId,
+      showMind: effShowMind,
+      mindMap: fairLocked ? new Map() : mindMap,
+      humanCanAct,
+      gameMode,
+      boardFlipped: isBoardFlipped(),
+      lastMove: lastMoveId,
+      hintMove: fairLocked ? null : hintMoveId,
     });
     renderTranscript();
     syncReplayUI(st);
@@ -1535,7 +1843,7 @@
 
   // --- Quick 1-Eval Root Mind Refresh (when human turns on Spinor Mind!) ---
   function refreshMindRoot() {
-    if (!W) return;
+    if (!W || isFairPlayLocked()) return;
     const st = BOARD.getState();
     if (st.terminal || st.autoPass || searchActive) return;
     BOARD.prepareMctsReset(!mctsTreeDirty);
@@ -1553,26 +1861,44 @@
     renderAll();
   }
 
-  // --- Async Non-Blocking MCTS + Solver Engine Search ---
-  async function runSearch(isHint = false) {
-    if (!W || searchActive) return;
+  // --- Async Non-Blocking MCTS + Solver Engine Search (Time-Bounded & Spectator-Safe) ---
+  async function runSearch(isHint = false, opts = {}) {
+    const analyzeOnly = !!(isHint || opts.analyzeOnly);
+    const returnMove = !!opts.returnMove;
+    const maxThinkMs = (Number.isFinite(opts.maxThinkMs) && opts.maxThinkMs > 0) ? Number(opts.maxThinkMs) : Infinity;
+
+    if (!W) return null;
+    if (searchActive) {
+      if (returnMove) cancelSearch();
+      else return null;
+    }
+    if (analyzeOnly && isFairPlayLocked()) return null;
+
     const st = BOARD.getState();
-    if (st.terminal || st.autoPass) return;
-    if (isHint && !isHumanTurn()) return;
-    if (!isHint && (!isSideAi(st.turn) || (gameMode === 'aivsai' && aiPaused))) return;
+    if (analyzeOnly) {
+      if (st.terminal || st.autoPass) return null;
+      if (!opts.analyzeOnly && !onlineState.active && !isHumanTurn()) return null;
+    } else {
+      if (isMatchOver(st) || st.autoPass) return null;
+      if (!returnMove && (!isLocalBuiltinAi(st.turn) || (!onlineState.active && gameMode === 'aivsai' && aiPaused))) return null;
+    }
 
     clearPendingTimers();
+    const tSearchStart = performance.now();
+    const hardDeadline = Number.isFinite(maxThinkMs)
+      ? (tSearchStart + Math.max(25, maxThinkMs - 45))
+      : Infinity;
     const mySeq = ++searchSeq;
     searchActive = true;
     searchCancel = false;
     searchForceCommit = false;
     hintMoveId = null;
-    elBtnPlayNow.style.display = isHint ? 'none' : 'inline-flex';
+    elBtnPlayNow.style.display = (analyzeOnly || returnMove) ? 'none' : 'inline-flex';
     elThinkProg.style.width = '0%';
     renderAll();
 
     const sideLabel = st.turn === 1 ? CFG.p1Label : CFG.p2Label;
-    setStatus(isHint ? `Analyzing best move for ${sideLabel}…` : `${CFG.modelDisplay} (${sideLabel}) thinking…`, true);
+    setStatus(analyzeOnly ? `Analyzing best move for ${sideLabel}…` : `${CFG.modelDisplay} (${sideLabel}) thinking…`, true);
 
     const isLegalMove = (stateObj, mv) => {
       if (mv === null || mv === undefined) return false;
@@ -1580,17 +1906,20 @@
       return Array.isArray(stateObj.legalMoves) && stateObj.legalMoves.includes(mv);
     };
 
-    // 1. Check tactical/endgame solver first whenever solverMode is active
-    if (solverMode > 0) {
+    // 1. Check tactical/endgame solver first (skip Othello 25M sync endgame solver below 4000ms remaining!)
+    const skipSyncOthelloSolver = (GAME_ID === 'othello' && maxThinkMs < 4000);
+    if (solverMode > 0 && !skipSyncOthelloSolver) {
       const solv = BOARD.trySolver(solverMode, st, () => evalBatchAuto(1));
       if (solv && solv.found && isLegalMove(st, solv.move)) {
-        elStatSolver.textContent = solv.label;
-        if (solv.marginText) elStatMargin.textContent = solv.marginText;
-        elStatTree.textContent = 'Solver';
-        elPvStrip.innerHTML = `<span>PV:</span> ${BOARD.formatMove(solv.move)} (Solved)`;
-        updateEvalBar(solv.evalP1);
+        if (!isFairPlayLocked()) {
+          elStatSolver.textContent = solv.label;
+          if (solv.marginText) elStatMargin.textContent = solv.marginText;
+          elStatTree.textContent = 'Solver';
+          elPvStrip.innerHTML = `<span>PV:</span> ${BOARD.formatMove(solv.move)} (Solved)`;
+          updateEvalBar(solv.evalP1);
+        }
         elThinkProg.style.width = '100%';
-        if (isHint) {
+        if (analyzeOnly) {
           elBtnPlayNow.style.display = 'none';
           elThinkProg.style.width = '0%';
           searchActive = false;
@@ -1599,39 +1928,45 @@
           const hintDesc = BOARD.formatHint ? BOARD.formatHint(solv.move, st) : BOARD.formatMove(solv.move);
           setStatus(`Hint: ${hintDesc} (${solv.label})`, false);
           renderAll();
-        } else {
-          await new Promise(r => setTimeout(r, 140));
-          if (searchCancel || mySeq !== searchSeq) return;
-          elBtnPlayNow.style.display = 'none';
-          elThinkProg.style.width = '0%';
-          searchActive = false;
-          if (gameMode === 'aivsai' && aiPaused) { renderAll(); return; }
-          const cur = BOARD.getState();
-          if (cur.terminal || cur.autoPass || !isSideAi(cur.turn)) { renderAll(); return; }
-          if (!commitMove(solv.move, true)) {
-            if (cur.legalMoves && cur.legalMoves.length > 0) commitMove(cur.legalMoves[0], true);
-            else renderAll();
-          }
+          return solv.move;
         }
-        return;
+        if (maxThinkMs >= 1500 && gameMode !== 'aivsai') {
+          await new Promise(r => setTimeout(r, 140));
+          if (searchCancel || mySeq !== searchSeq) return null;
+        }
+        elBtnPlayNow.style.display = 'none';
+        elThinkProg.style.width = '0%';
+        searchActive = false;
+        if (returnMove) {
+          renderAll();
+          return solv.move;
+        }
+        if (!onlineState.active && gameMode === 'aivsai' && aiPaused) { renderAll(); return null; }
+        const cur = BOARD.getState();
+        if (isMatchOver(cur) || cur.autoPass || !isLocalBuiltinAi(cur.turn)) { renderAll(); return null; }
+        if (!commitMove(solv.move, 'local_ai')) {
+          if (cur.legalMoves && cur.legalMoves.length > 0) commitMove(cur.legalMoves[0], 'local_ai');
+          else renderAll();
+        }
+        return solv.move;
       }
     }
 
     // 2. Chunked 3-Wave Pipelined PUCT MCTS loop (Triple-Buffered Async PBO CPU<->GPU overlap!)
     BOARD.prepareMctsReset(!mctsTreeDirty);
     mctsTreeDirty = false;
-    const goal = isHint ? Math.min(Math.max(400, targetSims), 4000) : Math.max(1, targetSims);
+    const goal = analyzeOnly ? Math.min(Math.max(400, targetSims), 4000) : Math.max(1, targetSims);
     const usePipe = !!(useGpu && gpu && gpu.ready && gpu.supportsAsync && W.wasm_mcts_select_batch_slot && goal > 8);
     const maxWaves = (usePipe && gpu.waveSlots >= 2) ? gpu.waveSlots : 2;
     const batchSz = (useGpu && gpu && gpu.ready) ? Math.min(CFG.gpuBatch || 256, gpu.maxB || 256) : 8;
     const tStart = performance.now();
     let res = readMctsResult(goal >= 64);
 
-    // Ensure root is expanded before launching wave pipelining
-    if (usePipe && res.rootDone === 0 && res.totalSims < goal) {
+    // Ensure root is expanded at least once so even tight time cutoffs have neural priors
+    if (res.rootDone === 0 && res.totalSims < goal) {
       const bn0 = selectBatchSlot(0, 1, goal);
       if (bn0 > 0) {
-        gpu.evalBatch(bn0);
+        evalBatchAuto(bn0);
         backpropSlot(0, bn0);
       }
       res = readMctsResult(goal >= 64);
@@ -1642,12 +1977,15 @@
     const getSims = () => (W.wasm_mcts_get_total_sims ? W.wasm_mcts_get_total_sims() : readMctsResult(false).totalSims);
     let totalSimsNow = res.totalSims;
     let loopIters = 0;
-    while (!searchCancel && mySeq === searchSeq && !searchForceCommit && totalSimsNow < goal) {
+    while (!searchCancel && mySeq === searchSeq && !searchForceCommit && totalSimsNow < goal && performance.now() < hardDeadline) {
       loopIters++;
       const chunkStart = performance.now();
       let stuck = false;
       if (usePipe) {
-        while (!searchCancel && mySeq === searchSeq && totalSimsNow < goal && (performance.now() - chunkStart) < 42) {
+        while (
+          !searchCancel && mySeq === searchSeq && totalSimsNow < goal &&
+          (performance.now() - chunkStart) < 42 && performance.now() < hardDeadline
+        ) {
           let submitted = false;
           const prevSims = totalSimsNow;
           if (activeWaveQueue.length < maxWaves) {
@@ -1670,7 +2008,8 @@
             if (totalSimsNow === prevSims) { stuck = true; break; }
           }
         }
-        if (activeWaveQueue.length > 0 && (totalSimsNow >= goal || searchCancel || mySeq !== searchSeq || searchForceCommit || stuck)) {
+        const timeUp = performance.now() >= hardDeadline;
+        if (activeWaveQueue.length > 0 && (totalSimsNow >= goal || timeUp || searchCancel || mySeq !== searchSeq || searchForceCommit || stuck)) {
           const alive = (!searchCancel && mySeq === searchSeq);
           if (alive) {
             while (activeWaveQueue.length > 0) {
@@ -1684,7 +2023,10 @@
           }
         }
       } else {
-        while (!searchCancel && mySeq === searchSeq && totalSimsNow < goal && (performance.now() - chunkStart) < 38) {
+        while (
+          !searchCancel && mySeq === searchSeq && totalSimsNow < goal &&
+          (performance.now() - chunkStart) < 38 && performance.now() < hardDeadline
+        ) {
           const prevSims = totalSimsNow;
           const bn = selectBatchSlot(0, batchSz, goal);
           if (bn > 0) {
@@ -1704,15 +2046,17 @@
       if (res.totalSims >= 40) measuredSimsPerSec = measuredSimsPerSec * 0.6 + sps * 0.4;
 
       elThinkProg.style.width = `${Math.min(100, (res.totalSims / goal) * 100).toFixed(1)}%`;
-      populateMindFromResult(res);
-      updateTelemetry(res, st, sps, goal <= 1 ? '0-Ply Policy' : (usePipe ? `PUCT · ${maxWaves}-Wave PBO` : 'PUCT MCTS'));
+      if (!isFairPlayLocked()) {
+        populateMindFromResult(res);
+        updateTelemetry(res, st, sps, goal <= 1 ? '0-Ply Policy' : (usePipe ? `PUCT · ${maxWaves}-Wave PBO` : 'PUCT MCTS'));
+      }
       setStatus(
-        `${isHint ? 'Hint' : CFG.modelDisplay} · ${res.totalSims.toLocaleString()} / ${goal.toLocaleString()} sims (${Math.round(sps).toLocaleString()}/s)`,
+        `${analyzeOnly ? 'Hint' : CFG.modelDisplay} · ${res.totalSims.toLocaleString()} / ${goal.toLocaleString()} sims (${Math.round(sps).toLocaleString()}/s)`,
         true
       );
-      if (showMind) renderAll();
-      if (stuck || res.totalSims >= goal) break;
-      if (showMind && typeof requestAnimationFrame === 'function') {
+      if (getEffectiveShowMind()) renderAll();
+      if (stuck || res.totalSims >= goal || performance.now() >= hardDeadline) break;
+      if (getEffectiveShowMind() && typeof requestAnimationFrame === 'function') {
         await new Promise(r => requestAnimationFrame(r));
       } else {
         await yieldTick();
@@ -1728,7 +2072,7 @@
         searchActive = false;
         renderAll();
       }
-      return;
+      return null;
     }
 
     let drainedExtra = false;
@@ -1740,19 +2084,23 @@
     }
 
     res = readMctsResult(goal >= 64);
-    populateMindFromResult(res);
-    if (drainedExtra || loopIters === 0) {
-      const elapsedEnd = Math.max(1, performance.now() - tStart);
-      const spsEnd = res.totalSims > 0 ? (res.totalSims * 1000) / elapsedEnd : 0;
-      updateTelemetry(res, st, spsEnd, goal <= 1 ? '0-Ply Policy' : (usePipe ? `PUCT · ${maxWaves}-Wave PBO` : 'PUCT MCTS'));
+    if (!isFairPlayLocked()) {
+      populateMindFromResult(res);
+      if (drainedExtra || loopIters === 0) {
+        const elapsedEnd = Math.max(1, performance.now() - tStart);
+        const spsEnd = res.totalSims > 0 ? (res.totalSims * 1000) / elapsedEnd : 0;
+        updateTelemetry(res, st, spsEnd, goal <= 1 ? '0-Ply Policy' : (usePipe ? `PUCT · ${maxWaves}-Wave PBO` : 'PUCT MCTS'));
+      }
     }
     const curForChoice = BOARD.getState();
     let chosen = res.bestMove;
     if (!isLegalMove(curForChoice, chosen)) {
-      chosen = (curForChoice.legalMoves && curForChoice.legalMoves.length > 0) ? curForChoice.legalMoves[0] : null;
+      chosen = (curForChoice.legalMoves && curForChoice.legalMoves.length > 0)
+        ? curForChoice.legalMoves[0]
+        : (curForChoice.specialBtn ? curForChoice.specialBtn.moveId : null);
     }
 
-    if (isHint) {
+    if (analyzeOnly) {
       elBtnPlayNow.style.display = 'none';
       elThinkProg.style.width = '0%';
       searchActive = false;
@@ -1766,51 +2114,108 @@
         setStatus('No legal move available.', false);
       }
       renderAll();
-      return;
+      return chosen;
     }
 
-    // Small human-comfortable breath for super-fast moves so board changes feel tactile
-    // Keep searchActive = true across the breath so Undo/clicks cannot race the pending commit!
+    // Small human-comfortable breath for super-fast moves (skipped below 1500ms remaining clock!)
     const dt = performance.now() - tStart;
-    if (dt < 130 && gameMode !== 'aivsai') {
+    if (dt < 130 && maxThinkMs >= 1500 && gameMode !== 'aivsai') {
       await new Promise(r => setTimeout(r, 130 - dt));
-      if (searchCancel || mySeq !== searchSeq) return;
+      if (searchCancel || mySeq !== searchSeq) return null;
     }
 
     elBtnPlayNow.style.display = 'none';
     elThinkProg.style.width = '0%';
     searchActive = false;
     syncDifficultyUI();
-    if (gameMode === 'aivsai' && aiPaused) { renderAll(); return; }
-    const curAfter = BOARD.getState();
-    if (curAfter.terminal || curAfter.autoPass || !isSideAi(curAfter.turn)) { renderAll(); return; }
-    if (chosen === null || !commitMove(chosen, true)) {
-      if (curAfter.legalMoves && curAfter.legalMoves.length > 0) commitMove(curAfter.legalMoves[0], true);
-      else renderAll();
+    if (returnMove) {
+      renderAll();
+      return chosen;
     }
+    if (!onlineState.active && gameMode === 'aivsai' && aiPaused) { renderAll(); return null; }
+    const curAfter = BOARD.getState();
+    if (isMatchOver(curAfter) || curAfter.autoPass || !isLocalBuiltinAi(curAfter.turn)) { renderAll(); return null; }
+    if (chosen === null || !commitMove(chosen, 'local_ai')) {
+      if (curAfter.legalMoves && curAfter.legalMoves.length > 0) {
+        const fb = curAfter.legalMoves[0];
+        commitMove(fb, 'local_ai');
+        return fb;
+      }
+      renderAll();
+      return null;
+    }
+    return chosen;
   }
 
   // --- Commit Move & Advance Game Loop ---
-  function commitMove(moveId, fromAi = false) {
+  function commitMove(moveId, source = 'human', meta = null) {
+    if (source === true) source = 'local_ai';
+    else if (source === false || !source) source = 'human';
+    if (!Number.isInteger(moveId)) return false;
+
+    // On authoritative remote move or online autoPass, abort any in-flight Spectator/Open-mode MCTS PBO search FIRST!
+    if (source === 'remote' || (onlineState.active && source === 'autopass')) {
+      cancelSearch();
+      BOARD.clearSelection?.();
+      if (replayPly !== null || replayPlaying) {
+        stopReplayPlayback();
+        replayPly = null;
+        BOARD.replayHistory(moveHistory.map(h => h.moveId));
+      }
+    }
+
     const pre = BOARD.getState();
-    if (pre.terminal) return false;
-    if (!fromAi && (searchActive || pre.autoPass || isSideAi(pre.turn))) return false;
-    if (fromAi && !isSideAi(pre.turn) && !(pre.autoPass && moveId === -1)) return false;
+    if (isMatchOver(pre)) return false;
+
+    // Route local human & local built-in AI moves through online controller while match is live
+    if (onlineState.active && !onlineState.matchEnded && (source === 'human' || source === 'local_ai')) {
+      if (source === 'human' && (searchActive || pre.autoPass || onlineState.canAct === false || !isLocalHumanSeat(pre.turn))) {
+        return false;
+      }
+      if (source === 'local_ai' && (pre.autoPass || !isLocalBuiltinAi(pre.turn))) {
+        return false;
+      }
+      const isSpecialOnline = !!(pre.specialBtn && moveId === pre.specialBtn.moveId);
+      if (!isSpecialOnline && Array.isArray(pre.legalMoves) && !pre.legalMoves.includes(moveId)) return false;
+      BOARD.clearSelection?.();
+      if (onlineCtrl && typeof onlineCtrl.onLocalMove === 'function') {
+        const r = onlineCtrl.onLocalMove(moveId);
+        return r !== false;
+      }
+      return false;
+    }
+
+    if (!onlineState.active) {
+      if (source === 'human' && (searchActive || pre.autoPass || !isLocalHumanSeat(pre.turn))) return false;
+      if (source === 'local_ai' && !isLocalBuiltinAi(pre.turn)) return false;
+      if (source === 'autopass' && !(pre.autoPass && moveId === -1)) return false;
+    }
+
+    const isAutoPass = !!(pre.autoPass && moveId === -1);
     const isSpecial = !!(pre.specialBtn && moveId === pre.specialBtn.moveId);
-    if (!isSpecial && Array.isArray(pre.legalMoves) && !pre.legalMoves.includes(moveId)) return false;
+    if (!isAutoPass && !isSpecial && Array.isArray(pre.legalMoves) && !pre.legalMoves.includes(moveId)) return false;
 
     clearPendingTimers();
+    BOARD.clearSelection?.();
     const res = BOARD.playMove(moveId);
     if (!res || !res.ok) return false;
 
-    moveHistory.push({ moveId, side: pre.turn, notation: res.notation });
+    const notation = (meta && typeof meta.notation === 'string' && meta.notation) ? meta.notation : res.notation;
+    moveHistory.push({ moveId, side: pre.turn, notation });
     lastMoveId = moveId;
     hintMoveId = null;
     mindMap = new Map();
-    const sm = Object.assign({ side: pre.turn, fromAi }, res.soundMeta || {});
-    playSound(res.soundType || 'place', sm);
+    mctsTreeDirty = true;
+    if (meta && meta.clocks !== undefined) onlineState.clocks = meta.clocks;
+    if (meta && meta.stateEpoch !== undefined) onlineState.stateEpoch = meta.stateEpoch;
+
+    const silent = !!(meta && meta.silent);
+    if (!silent) {
+      const sm = Object.assign({ side: pre.turn, fromAi: source !== 'human' }, res.soundMeta || {});
+      playSound(res.soundType || 'place', sm);
+    }
     renderAll();
-    if (!res.fxHandled && res.soundType !== 'pass') {
+    if (!silent && !res.fxHandled && res.soundType !== 'pass') {
       const mount = $('boardMount');
       const targetEl = mount && mount.querySelector('.last-to, .last-move, .last-sq');
       if (targetEl) {
@@ -1870,9 +2275,79 @@
     BP_FX.celebrate(elGoOverlay.querySelector('.gameover-card'), humanSide > 0);
   }
 
+  function formatMatchOverSummary(st) {
+    if (onlineState.active && onlineState.endInfo) {
+      const t = onlineState.endInfo.title || (st && st.terminal ? st.goTitle : 'Match Complete');
+      const sc = onlineState.endInfo.scoreText || (st && st.terminal ? st.goScore : '');
+      return sc ? `${t} · ${sc}` : t;
+    }
+    if (st && st.terminal) return `${st.goTitle} · ${st.goScore}`;
+    return 'Match complete';
+  }
+
+  function syncOnlineTurnStatus(stInput) {
+    const st = stInput || BOARD.getState();
+    if (isMatchOver(st)) {
+      setStatus(formatMatchOverSummary(st), false);
+      return;
+    }
+    if (st.autoPass) {
+      const who = st.turn === 1 ? CFG.p1Label : CFG.p2Label;
+      setStatus(`${who} has no legal moves — automatic pass…`, false);
+      return;
+    }
+    const side = st.turn;
+    const sideLabel = side === 1 ? CFG.p1Label : CFG.p2Label;
+    const seat = seats[side];
+    if (onlineState.role === 'spectator') {
+      setStatus(`Spectating · ${seat.label} (${sideLabel}) to move.`, false);
+    } else if (isLocalHumanSeat(side)) {
+      if (onlineState.canAct === false) {
+        setStatus(`Waiting for opponent to join (${sideLabel} to move)…`, false);
+      } else {
+        setStatus(`${st.statusHint}Your turn (${sideLabel}).`, false);
+      }
+    } else if (seat.isLocal && seat.isAi) {
+      setStatus(`${seat.label} (${sideLabel}) thinking…`, true);
+    } else {
+      setStatus(`Waiting for ${seat.label} (${sideLabel})…`, false);
+    }
+  }
+
   function advanceTurn() {
     clearPendingTimers();
     const st = BOARD.getState();
+
+    if (onlineState.active) {
+      if (st.terminal) {
+        onlineState.matchEnded = true;
+        setStatus(`${st.goTitle} · ${st.goScore}`, false);
+        elGoTitle.textContent = st.goTitle;
+        elGoScore.textContent = st.goScore;
+        elGoSub.textContent = st.goSub;
+        const mySide = (onlineState.role === 'player') ? onlineState.mySeat : 0;
+        const isDraw = (st.winner === 0 || st.winner === 3);
+        const outcomeSound = isDraw ? 'draw' : ((mySide === 0 || st.winner === mySide) ? 'win' : 'loss');
+        if (!gameOverSoundPlayed) {
+          gameOverSoundPlayed = true;
+          triggerGameOverFlourish(outcomeSound, mySide);
+          elGoOverlay.classList.add('visible');
+          playSound(outcomeSound, { delay: 0.24 });
+        }
+        renderAll();
+        return;
+      }
+      if (onlineState.matchEnded) {
+        renderAll();
+        return;
+      }
+      // Online Othello autoPass is driven deterministically by Host (no local 620ms autoPassTimerId!)
+      syncOnlineTurnStatus(st);
+      renderAll();
+      if (!st.autoPass && getEffectiveShowMind()) refreshMindRoot();
+      return;
+    }
+
     if (st.terminal) {
       setStatus(`${st.goTitle} · ${st.goScore}`, false);
       elGoTitle.textContent = st.goTitle;
@@ -1881,6 +2356,7 @@
       const humanSide = gameMode === 'p1' ? 1 : (gameMode === 'p2' ? 2 : 0);
       const isDraw = (st.winner === 0 || st.winner === 3);
       const outcomeSound = isDraw ? 'draw' : ((humanSide === 0 || st.winner === humanSide) ? 'win' : 'loss');
+      gameOverSoundPlayed = true;
       triggerGameOverFlourish(outcomeSound, humanSide);
       elGoOverlay.classList.add('visible');
       playSound(outcomeSound, { delay: 0.24 });
@@ -1888,7 +2364,7 @@
       return;
     }
 
-    // Othello forced auto-pass when a player has zero legal moves
+    // Othello forced auto-pass when a player has zero legal moves (offline only)
     if (st.autoPass) {
       const who = st.turn === 1 ? CFG.p1Label : CFG.p2Label;
       if (gameMode === 'aivsai' && aiPaused) {
@@ -1900,10 +2376,10 @@
       const ep = turnEpoch;
       autoPassTimerId = setTimeout(() => {
         autoPassTimerId = null;
-        if (ep !== turnEpoch || searchActive) return;
+        if (ep !== turnEpoch || searchActive || onlineState.active) return;
         if (gameMode === 'aivsai' && aiPaused) return;
         const cur = BOARD.getState();
-        if (!cur.terminal && cur.autoPass) commitMove(-1, true);
+        if (!isMatchOver(cur) && cur.autoPass) commitMove(-1, 'autopass');
       }, 620);
       return;
     }
@@ -1918,15 +2394,15 @@
         const ep = turnEpoch;
         turnTimerId = setTimeout(() => {
           turnTimerId = null;
-          if (ep !== turnEpoch || searchActive) return;
+          if (ep !== turnEpoch || searchActive || onlineState.active) return;
           if (gameMode === 'aivsai' && aiPaused) return;
           const cur = BOARD.getState();
-          if (!cur.terminal && !cur.autoPass && isSideAi(cur.turn)) runSearch(false);
+          if (!isMatchOver(cur) && !cur.autoPass && isLocalBuiltinAi(cur.turn)) runSearch(false);
         }, gameMode === 'aivsai' ? 160 : 50);
       }
     } else {
       setStatus(`${st.statusHint}Your turn (${sideLabel}).`, false);
-      if (showMind) refreshMindRoot();
+      if (getEffectiveShowMind()) refreshMindRoot();
     }
   }
 
@@ -1947,7 +2423,9 @@
     replayPly = null;
     cancelSearch();
     clearGameOverFlourish();
-    if (BOARD.clearSelection) BOARD.clearSelection();
+    gameOverSoundPlayed = false;
+    matchEndPresented = false;
+    BOARD.clearSelection?.();
     BOARD.reset();
     W.wasm_mcts_clear_cache();
     mctsTreeDirty = true;
@@ -1962,12 +2440,13 @@
   }
 
   function undoMove() {
-    if (!W || searchActive || replayPlaying || replayPly !== null || moveHistory.length === 0) return;
+    if (!W || onlineState.active || searchActive || replayPlaying || replayPly !== null || moveHistory.length === 0) return;
     const humanSideCheck = gameMode === 'p1' ? 1 : (gameMode === 'p2' ? 2 : 0);
     if (gameMode !== 'aivsai' && !moveHistory.some(h => h.side === humanSideCheck && h.moveId !== -1)) return;
     cancelSearch();
     clearGameOverFlourish();
-    if (BOARD.clearSelection) BOARD.clearSelection();
+    gameOverSoundPlayed = false;
+    BOARD.clearSelection?.();
     const replaySafe = () => {
       const r = BOARD.replayHistory(moveHistory.map(h => h.moveId));
       if (r && typeof r === 'object' && r.ok === false && typeof r.applied === 'number') {
@@ -2009,10 +2488,10 @@
   function finishReplayPlayback() {
     const st = BOARD.getState();
     const total = moveHistory.length;
-    if (st.terminal) {
+    if (isMatchOver(st)) {
       replayPly = null;
-      setStatus(`${st.goTitle} · ${st.goScore}`, false);
-    } else if (!st.autoPass && !isSideAi(st.turn)) {
+      setStatus(formatMatchOverSummary(st), false);
+    } else if (!st.autoPass && isLocalHumanSeat(st.turn)) {
       replayPly = null;
       const sideLabel = st.turn === 1 ? CFG.p1Label : CFG.p2Label;
       setStatus(`Replay complete · Your turn (${sideLabel}).`, false);
@@ -2022,11 +2501,11 @@
       setStatus(`Replay complete · Ply ${total} / ${total} (${sideLabel} to move — click Play Here to continue).`, false);
     }
     renderAll();
-    if (showMind && !st.terminal && !st.autoPass) refreshMindRoot();
+    if (getEffectiveShowMind() && !st.terminal && !st.autoPass) refreshMindRoot();
   }
 
   function goToReplayPly(targetPly, opts = {}) {
-    if (!W) return;
+    if (!W || isOnlineLive()) return;
     const animate = !!opts.animate;
     const keepPlayback = !!opts.keepPlayback;
     if (!keepPlayback) stopReplayPlayback();
@@ -2034,9 +2513,9 @@
     if (total === 0) return;
 
     cancelSearch();
-    if (gameMode === 'aivsai') aiPaused = true;
+    if (!onlineState.active && gameMode === 'aivsai') aiPaused = true;
     clearGameOverFlourish();
-    if (BOARD.clearSelection) BOARD.clearSelection();
+    BOARD.clearSelection?.();
     hintMoveId = null;
     mindMap = new Map();
     mctsTreeDirty = true;
@@ -2061,30 +2540,31 @@
 
     lastMoveId = clamped > 0 ? moveHistory[clamped - 1].moveId : null;
     const stNow = BOARD.getState();
-    if (!replayPlaying && clamped === total && (stNow.terminal || (!stNow.autoPass && !isSideAi(stNow.turn)))) {
+    const matchOverNow = isMatchOver(stNow);
+    if (!replayPlaying && clamped === total && (matchOverNow || (!stNow.autoPass && isLocalHumanSeat(stNow.turn)))) {
       replayPly = null;
     }
     renderAll();
 
     const stepNote = clamped > 0 ? moveHistory[clamped - 1].notation : 'Start';
     if (replayPly === null) {
-      if (stNow.terminal) setStatus(`${stNow.goTitle} · ${stNow.goScore}`, false);
+      if (matchOverNow) setStatus(formatMatchOverSummary(stNow), false);
       else setStatus(`${stNow.statusHint}Your turn (${stNow.turn === 1 ? CFG.p1Label : CFG.p2Label}).`, false);
     } else {
       const prefix = replayPlaying ? 'Replaying' : 'Replay';
       setStatus(`${prefix} · Ply ${clamped} / ${total} (${stepNote})`, false);
     }
-    if (showMind && !replayPlaying && !stNow.terminal && !stNow.autoPass) refreshMindRoot();
+    if (getEffectiveShowMind() && !replayPlaying && !stNow.terminal && !stNow.autoPass) refreshMindRoot();
   }
 
   function jumpToLatest() {
-    if (!W) return;
+    if (!W || isOnlineLive()) return;
     stopReplayPlayback();
     const total = moveHistory.length;
     if (total === 0) return;
     cancelSearch();
     clearGameOverFlourish();
-    if (BOARD.clearSelection) BOARD.clearSelection();
+    BOARD.clearSelection?.();
     hintMoveId = null;
     mindMap = new Map();
     mctsTreeDirty = true;
@@ -2095,11 +2575,11 @@
   }
 
   function scheduleNextReplayStep(customDelay) {
-    if (!replayPlaying) return;
+    if (!replayPlaying || isOnlineLive()) return;
     const delay = (customDelay !== undefined) ? customDelay : REPLAY_SPEEDS[replaySpeedIdx].ms;
     replayTimer = setTimeout(() => {
       replayTimer = null;
-      if (!replayPlaying) return;
+      if (!replayPlaying || isOnlineLive()) return;
       const cur = getViewPly();
       if (cur >= moveHistory.length) {
         stopReplayPlayback();
@@ -2117,12 +2597,12 @@
   }
 
   function startReplayPlayback(fromStart = false) {
-    if (!W || moveHistory.length === 0) return;
+    if (!W || isOnlineLive() || moveHistory.length === 0) return;
     stopReplayPlayback();
     cancelSearch();
-    if (gameMode === 'aivsai') aiPaused = true;
+    if (!onlineState.active && gameMode === 'aivsai') aiPaused = true;
     clearGameOverFlourish();
-    if (BOARD.clearSelection) BOARD.clearSelection();
+    BOARD.clearSelection?.();
     replayPlaying = true;
     const startAtZero = fromStart || getViewPly() >= moveHistory.length;
     if (startAtZero) {
@@ -2134,24 +2614,45 @@
   }
 
   function toggleReplayPlayback() {
-    if (!W || moveHistory.length === 0) return;
+    if (!W || isOnlineLive() || moveHistory.length === 0) return;
     if (replayPlaying) {
       stopReplayPlayback();
       renderAll();
       setStatus(`Replay paused · Ply ${getViewPly()} / ${moveHistory.length}`, false);
       const st = BOARD.getState();
-      if (showMind && !st.terminal && !st.autoPass) refreshMindRoot();
+      if (getEffectiveShowMind() && !st.terminal && !st.autoPass) refreshMindRoot();
     } else {
       startReplayPlayback(false);
     }
   }
 
-  function resumeFromReplay() {
-    if (!W) return;
+  async function ensureDetachedForLocalAction(reason = 'branch') {
+    if (!onlineState.active) return true;
+    if (onlineCtrl && typeof onlineCtrl.confirmDetachIfOnline === 'function') {
+      const ok = await onlineCtrl.confirmDetachIfOnline(reason);
+      if (!ok) return false;
+      if (onlineState.active) {
+        if (typeof onlineCtrl.leaveRoom === 'function') {
+          try { await onlineCtrl.leaveRoom(); } catch (_) {}
+        }
+        if (onlineState.active) detachToOffline();
+      }
+      return true;
+    }
+    const ok = window.confirm('Switch to local offline mode and leave the online room?');
+    if (!ok) return false;
+    detachToOffline();
+    return true;
+  }
+
+  async function resumeFromReplay() {
+    if (!W || isOnlineLive()) return;
+    if (onlineState.active && !(await ensureDetachedForLocalAction('analyze'))) return;
     stopReplayPlayback();
     cancelSearch();
     clearGameOverFlourish();
-    if (BOARD.clearSelection) BOARD.clearSelection();
+    gameOverSoundPlayed = false;
+    BOARD.clearSelection?.();
     const cur = getViewPly();
     if (cur < moveHistory.length) {
       moveHistory = moveHistory.slice(0, cur);
@@ -2247,6 +2748,8 @@
 
   function loadTranscriptText(rawText, autoPlay) {
     if (!W) return { ok: false, error: 'Engine is still loading…' };
+    if (isOnlineLive()) return { ok: false, error: 'Replay transcript loading is locked during a live online match.' };
+    if (onlineState.active) detachToOffline();
     const tokens = tokenizeTranscript(rawText);
     if (tokens.length === 0) {
       return { ok: false, error: 'Paste at least one move to load a replay.' };
@@ -2256,7 +2759,7 @@
     const savedPly = replayPly;
     stopReplayPlayback();
     cancelSearch();
-    if (BOARD.clearSelection) BOARD.clearSelection();
+    BOARD.clearSelection?.();
 
     const parsed = [];
     BOARD.reset();
@@ -2322,8 +2825,9 @@
     return `Paste moves from Copy Transcript (e.g. ${ex}).`;
   }
 
-  function openImportDialog() {
-    if (!W || !elImportDialog) return;
+  async function openImportDialog() {
+    if (!W || !elImportDialog || isOnlineLive()) return;
+    if (onlineState.active && !(await ensureDetachedForLocalAction('import'))) return;
     stopReplayPlayback();
     elImportHint.textContent = transcriptExampleHint();
     elImportErr.textContent = '';
@@ -2445,7 +2949,7 @@
       else closeHowToPlay();
     });
     document.addEventListener('keydown', (e) => {
-      if (elImportDialog && elImportDialog.open) return;
+      if (document.querySelector('dialog[open]')) return;
       if (tutOpen) {
         const inTabs = elTutStepper.contains(document.activeElement);
         if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeHowToPlay(); }
@@ -2476,7 +2980,8 @@
 
   // Global keyboard shortcuts for 1-turn board replay navigation
   document.addEventListener('keydown', (e) => {
-    if (tutOpen || (elImportDialog && elImportDialog.open)) return;
+    if (isOnlineLive()) return;
+    if (tutOpen || document.querySelector('dialog[open]')) return;
     if (/INPUT|TEXTAREA|SELECT/.test((document.activeElement?.tagName) || '')) return;
     if (moveHistory.length === 0) return;
     if (e.key === 'ArrowLeft' && getViewPly() > 0) {
@@ -2494,6 +2999,16 @@
     }
   });
 
+  function activateSidebarTab(tabName) {
+    const btn = document.querySelector(`.tab-btn[data-tab="${tabName}"]`);
+    const pane = $('tab-' + tabName);
+    if (!btn || !pane) return;
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    pane.classList.add('active');
+  }
+
   // --- Wire UI Events ---
   elBtnBackend.addEventListener('click', () => {
     if (!gpu || !gpu.ready) return;
@@ -2505,12 +3020,21 @@
   });
 
   elBtnMind.addEventListener('click', () => {
-    if (!W) return;
+    if (!W || isFairPlayLocked()) return;
     showMind = !showMind;
-    elBtnMind.classList.toggle('active', showMind);
-    if (showMind && mindMap.size === 0) refreshMindRoot();
+    elBtnMind.classList.toggle('active', getEffectiveShowMind());
+    if (getEffectiveShowMind() && mindMap.size === 0) refreshMindRoot();
     else renderAll();
   });
+
+  if (elBtnFlip) {
+    elBtnFlip.addEventListener('click', () => {
+      if (!BOARD.supportsFlip) return;
+      manualFlip = !manualFlip;
+      playSound('ui_click');
+      renderAll();
+    });
+  }
 
   if (elBtnAmbience) {
     elBtnAmbience.addEventListener('click', (e) => {
@@ -2533,16 +3057,23 @@
   });
 
   $('modeGroup').querySelectorAll('.seg-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      if (!W || btn.dataset.mode === gameMode) return;
+    btn.addEventListener('click', async () => {
+      if (!W) return;
+      if (onlineState.active) {
+        if (!(await ensureDetachedForLocalAction('mode'))) return;
+      } else if (btn.dataset.mode === gameMode) {
+        return;
+      }
       $('modeGroup').querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       gameMode = btn.dataset.mode;
+      manualFlip = false;
+      syncSeatsFromOfflineMode(gameMode);
       aiPaused = false;
       stopReplayPlayback();
       cancelSearch();
-      if (BOARD.clearSelection) BOARD.clearSelection();
-      if (BOARD.getState().terminal) {
+      BOARD.clearSelection?.();
+      if (isMatchOver(BOARD.getState())) {
         renderAll();
         return;
       }
@@ -2551,15 +3082,35 @@
     });
   });
 
-  $('btnNew').addEventListener('click', startNewGame);
-  $('btnRematch').addEventListener('click', startNewGame);
-  if (elBtnGoReplay) elBtnGoReplay.addEventListener('click', () => startReplayPlayback(true));
+  elBtnNew.addEventListener('click', async () => {
+    if (!W) return;
+    if (onlineState.active && !(await ensureDetachedForLocalAction('new_game'))) return;
+    startNewGame();
+  });
+  elBtnRematch.addEventListener('click', () => {
+    if (!W) return;
+    if (onlineState.active) {
+      if (onlineState.role === 'spectator') return;
+      if (onlineCtrl && typeof onlineCtrl.offerOrAcceptRematch === 'function') {
+        onlineCtrl.offerOrAcceptRematch();
+      }
+      return;
+    }
+    startNewGame();
+  });
+  if (elBtnGoReplay) elBtnGoReplay.addEventListener('click', () => {
+    if (isOnlineLive()) return;
+    startReplayPlayback(true);
+  });
   $('btnDismissGo').addEventListener('click', clearGameOverFlourish);
   elBtnUndo.addEventListener('click', undoMove);
-  elBtnHint.addEventListener('click', () => runSearch(true));
+  elBtnHint.addEventListener('click', () => {
+    if (!W || isFairPlayLocked()) return;
+    runSearch(true, { analyzeOnly: onlineState.active || !isHumanTurn() });
+  });
   elBtnPlayNow.addEventListener('click', () => { searchForceCommit = true; });
   elBtnPauseAi.addEventListener('click', () => {
-    if (!W) return;
+    if (!W || onlineState.active) return;
     aiPaused = !aiPaused;
     if (aiPaused) {
       cancelSearch();
@@ -2570,20 +3121,23 @@
       renderAll();
     }
   });
-  elBtnSpecial.addEventListener('click', () => {
+  elBtnSpecial.addEventListener('click', async () => {
     if (!W || !isHumanTurn()) return;
     const st = BOARD.getState();
     if (!st.specialBtn) return;
+    if (onlineState.active && onlineState.matchEnded) {
+      if (!(await ensureDetachedForLocalAction('branch'))) return;
+    }
     const prevHist = moveHistory;
     const prevReplayPly = replayPly;
-    if (replayPly !== null) {
+    if (replayPly !== null && !isOnlineLive()) {
       stopReplayPlayback();
       if (replayPly < moveHistory.length) moveHistory = moveHistory.slice(0, replayPly);
       replayPly = null;
       W.wasm_mcts_clear_cache();
       mctsTreeDirty = true;
     }
-    if (!commitMove(st.specialBtn.moveId, false) && prevReplayPly !== null) {
+    if (!commitMove(st.specialBtn.moveId, 'human') && prevReplayPly !== null) {
       moveHistory = prevHist;
       replayPly = prevReplayPly;
     }
@@ -2596,16 +3150,19 @@
   if (elBtnRpNext) elBtnRpNext.addEventListener('click', () => goToReplayPly(getViewPly() + 1, { animate: true }));
   if (elBtnRpEnd) elBtnRpEnd.addEventListener('click', jumpToLatest);
   if (elBtnRpSpeed) elBtnRpSpeed.addEventListener('click', () => {
+    if (isOnlineLive()) return;
     replaySpeedIdx = (replaySpeedIdx + 1) % REPLAY_SPEEDS.length;
     elBtnRpSpeed.textContent = REPLAY_SPEEDS[replaySpeedIdx].label;
   });
   if (elReplaySlider) elReplaySlider.addEventListener('input', () => {
+    if (isOnlineLive()) return;
     goToReplayPly(Number(elReplaySlider.value));
   });
-  if (elBtnResumeHere) elBtnResumeHere.addEventListener('click', resumeFromReplay);
-  if (elBtnRpImport) elBtnRpImport.addEventListener('click', openImportDialog);
-  if (elBtnImportMoves) elBtnImportMoves.addEventListener('click', openImportDialog);
+  if (elBtnResumeHere) elBtnResumeHere.addEventListener('click', () => { resumeFromReplay(); });
+  if (elBtnRpImport) elBtnRpImport.addEventListener('click', () => { openImportDialog(); });
+  if (elBtnImportMoves) elBtnImportMoves.addEventListener('click', () => { openImportDialog(); });
   elMovesList.addEventListener('click', (e) => {
+    if (isOnlineLive()) return;
     const btn = e.target.closest('.mv-btn[data-ply]');
     if (!btn) return;
     goToReplayPly(Number(btn.dataset.ply));
@@ -2614,7 +3171,9 @@
   if (elImportDialog) {
     elImportClose.addEventListener('click', () => elImportDialog.close());
     elImportDialog.addEventListener('close', () => { elImportDialog.returnValue = ''; });
-    const runImport = (autoPlay) => {
+    const runImport = async (autoPlay) => {
+      if (isOnlineLive()) return;
+      if (onlineState.active && !(await ensureDetachedForLocalAction('import'))) return;
       const res = loadTranscriptText(elImportInput.value, autoPlay);
       if (!res.ok) {
         elImportErr.textContent = res.error;
@@ -2626,8 +3185,8 @@
         elImportDialog.close();
       }
     };
-    elBtnImportLoadPlay.addEventListener('click', () => runImport(true));
-    elBtnImportLoadEnd.addEventListener('click', () => runImport(false));
+    elBtnImportLoadPlay.addEventListener('click', () => { runImport(true); });
+    elBtnImportLoadEnd.addEventListener('click', () => { runImport(false); });
     if (!('closedBy' in HTMLDialogElement.prototype)) {
       const outside = (e) => {
         const r = elImportDialog.getBoundingClientRect();
@@ -2662,12 +3221,14 @@
 
   document.querySelectorAll('.tab-btn').forEach(btn => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-      document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
-      btn.classList.add('active');
-      $('tab-' + btn.dataset.tab).classList.add('active');
+      activateSidebarTab(btn.dataset.tab);
     });
   });
+
+  if (elChatForm) {
+    // Prevent native form navigation even before boardpack_online.js attaches its handler
+    elChatForm.addEventListener('submit', (e) => { e.preventDefault(); });
+  }
 
   $('btnCopyMoves').addEventListener('click', async () => {
     if (moveHistory.length === 0) {
@@ -2695,7 +3256,7 @@
   });
 
   $('btnParity').addEventListener('click', () => {
-    if (!W || searchActive) return;
+    if (!W || searchActive || isFairPlayLocked()) return;
     if (!gpu || !gpu.ready) {
       elParityOut.textContent = 'WebGL2 unavailable — running on WASM SIMD CPU.';
       elParityOut.className = 'parity-out visible warn';
@@ -2755,18 +3316,21 @@
   // Init physical board adapter
   BOARD.init(W, CFG, $('boardMount'), {
     isHumanTurn,
-    onHumanMove: (mv) => {
+    onHumanMove: async (mv) => {
       if (!W || !isHumanTurn()) return;
+      if (onlineState.active && onlineState.matchEnded) {
+        if (!(await ensureDetachedForLocalAction('branch'))) return;
+      }
       const prevHist = moveHistory;
       const prevReplayPly = replayPly;
-      if (replayPly !== null) {
+      if (replayPly !== null && !isOnlineLive()) {
         stopReplayPlayback();
         if (replayPly < moveHistory.length) moveHistory = moveHistory.slice(0, replayPly);
         replayPly = null;
         W.wasm_mcts_clear_cache();
         mctsTreeDirty = true;
       }
-      if (!commitMove(mv, false) && prevReplayPly !== null) {
+      if (!commitMove(mv, 'human') && prevReplayPly !== null) {
         moveHistory = prevHist;
         replayPly = prevReplayPly;
       }
@@ -2777,6 +3341,526 @@
     fx: BP_FX,
   });
 
+  // --- Online Multiplayer Host API & Lazy-Loading Bridge (./boardpack_online.js) ---
+  function applyOnlineState(patch = {}) {
+    if (!patch || typeof patch !== 'object') return;
+    const prevSeat = onlineState.mySeat;
+    const wasActive = onlineState.active;
+
+    if (patch.active !== undefined) onlineState.active = !!patch.active;
+    if (patch.role !== undefined) onlineState.role = patch.role;
+    if (patch.assignedSeat !== undefined) onlineState.mySeat = Number(patch.assignedSeat) || 0;
+    if (patch.mySeat !== undefined) onlineState.mySeat = Number(patch.mySeat) || 0;
+    if (patch.isHost !== undefined) onlineState.isHost = !!patch.isHost;
+    if (patch.policy !== undefined) onlineState.policy = patch.policy === 'open' ? 'open' : 'fair';
+    if (patch.allowSpectators !== undefined) onlineState.allowSpectators = !!patch.allowSpectators;
+    if (patch.spectatorCount !== undefined) {
+      onlineState.spectatorCount = Math.max(0, Number(patch.spectatorCount) || 0);
+      onlineState.hasExplicitSpectatorCount = true;
+    }
+    if (patch.matchEnded !== undefined) onlineState.matchEnded = !!patch.matchEnded;
+    if (patch.endInfo !== undefined) onlineState.endInfo = patch.endInfo;
+    if (patch.canAct !== undefined) onlineState.canAct = !!patch.canAct;
+    if (patch.roomId !== undefined) onlineState.roomId = String(patch.roomId || '');
+    if (patch.matchId !== undefined) onlineState.matchId = patch.matchId;
+    if (patch.stateEpoch !== undefined) onlineState.stateEpoch = patch.stateEpoch;
+    if (patch.timed !== undefined) onlineState.timed = !!patch.timed;
+    if (patch.clocks !== undefined) onlineState.clocks = patch.clocks;
+
+    if (onlineState.active) {
+      if (patch.seats !== undefined) {
+        applySeatsPayload(patch.seats);
+      } else if (!wasActive || prevSeat !== onlineState.mySeat) {
+        if (!onlineState.hasExplicitSeats) applySeatsPayload(null);
+      }
+      setElVisible(elOnlineMatchBar, true, 'flex');
+      setElVisible(elTabBtnChat, true, 'inline-flex');
+      if (!wasActive || prevSeat !== onlineState.mySeat) {
+        manualFlip = false;
+      }
+      if (!onlineState.matchEnded) {
+        if (elImportDialog && elImportDialog.open) elImportDialog.close();
+        if (replayPlaying || replayPly !== null) {
+          stopReplayPlayback();
+          replayPly = null;
+          BOARD.replayHistory(moveHistory.map(h => h.moveId));
+          lastMoveId = moveHistory.length ? moveHistory[moveHistory.length - 1].moveId : null;
+        }
+      }
+      if (isFairPlayLocked()) {
+        if (searchActive) cancelSearch();
+        hintMoveId = null;
+        mindMap = new Map();
+      }
+    } else if (wasActive) {
+      detachToOffline();
+      return;
+    }
+    renderAll();
+  }
+
+  function applyOnlineSnapshot(snap = {}) {
+    if (!W || !snap || typeof snap !== 'object') {
+      return { ok: false, ply: moveHistory.length, stateHash: getCanonicalStateHash() };
+    }
+    stopReplayPlayback();
+    replayPly = null;
+    cancelSearch();
+    if (elImportDialog && elImportDialog.open) elImportDialog.close();
+    clearGameOverFlourish();
+    gameOverSoundPlayed = false;
+    matchEndPresented = false;
+    BOARD.clearSelection?.();
+
+    const assignedSeat = (snap.assignedSeat !== undefined)
+      ? (Number(snap.assignedSeat) || 0)
+      : ((snap.mySeat !== undefined) ? (Number(snap.mySeat) || 0) : onlineState.mySeat);
+    const role = snap.role || (assignedSeat === 0 ? 'spectator' : 'player');
+
+    applyOnlineState({
+      active: snap.active !== undefined ? !!snap.active : true,
+      role,
+      mySeat: assignedSeat,
+      isHost: snap.isHost !== undefined ? !!snap.isHost : onlineState.isHost,
+      policy: snap.policy !== undefined ? snap.policy : onlineState.policy,
+      allowSpectators: snap.allowSpectators !== undefined ? snap.allowSpectators : onlineState.allowSpectators,
+      spectatorCount: snap.spectatorCount,
+      roomId: snap.roomId !== undefined ? snap.roomId : onlineState.roomId,
+      matchId: snap.matchId !== undefined ? snap.matchId : onlineState.matchId,
+      stateEpoch: snap.stateEpoch !== undefined ? snap.stateEpoch : onlineState.stateEpoch,
+      canAct: snap.canAct !== undefined ? !!snap.canAct : true,
+      clocks: snap.clocks !== undefined ? snap.clocks : onlineState.clocks,
+      timed: snap.timed !== undefined ? !!snap.timed : !!(snap.clockCfg && snap.clockCfg.baseMs > 0),
+      matchEnded: !!(snap.matchEnded || snap.matchEnd || snap.endInfo),
+      endInfo: snap.endInfo || snap.matchEnd || null,
+      seats: snap.seats,
+    });
+
+    const rawHist = Array.isArray(snap.moveHistory)
+      ? snap.moveHistory
+      : (Array.isArray(snap.moves) ? snap.moves : []);
+    const rebuilt = [];
+    BOARD.reset();
+    for (let i = 0; i < rawHist.length; i++) {
+      const item = rawHist[i];
+      const mv = (typeof item === 'number') ? item : (item && item.moveId);
+      if (!Number.isInteger(mv)) break;
+      const stBefore = BOARD.getState();
+      const res = BOARD.playMove(mv);
+      if (!res || !res.ok) break;
+      const notation = (item && typeof item === 'object' && typeof item.notation === 'string' && item.notation)
+        ? item.notation
+        : res.notation;
+      rebuilt.push({ moveId: mv, side: stBefore.turn, notation });
+    }
+    // Replay cleanly via replayHistory so adapters snap without queued multi-ply animations
+    BOARD.replayHistory(rebuilt.map(h => h.moveId));
+    moveHistory = rebuilt;
+    lastMoveId = moveHistory.length > 0 ? moveHistory[moveHistory.length - 1].moveId : null;
+    hintMoveId = null;
+    mindMap = new Map();
+    W.wasm_mcts_clear_cache();
+    mctsTreeDirty = true;
+    resetTelemetry();
+
+    const stAfter = BOARD.getState();
+    if (stAfter.terminal) {
+      onlineState.matchEnded = true;
+    }
+    renderAll();
+    syncOnlineTurnStatus(stAfter);
+    if (!isMatchOver(stAfter) && !stAfter.autoPass && getEffectiveShowMind()) {
+      refreshMindRoot();
+    }
+    return {
+      ok: true,
+      ply: moveHistory.length,
+      stateHash: getCanonicalStateHash(),
+      state: stAfter,
+    };
+  }
+
+  function applyRemoteMove(mv, meta = {}) {
+    if (!W || !Number.isInteger(mv)) {
+      return { ok: false, reason: 'invalid_move_id', ply: moveHistory.length, stateHash: getCanonicalStateHash() };
+    }
+    const pre = BOARD.getState();
+    const src = (pre.autoPass && mv === -1) ? 'autopass' : 'remote';
+    const side = pre.turn;
+    const ok = commitMove(mv, src, meta);
+    const post = BOARD.getState();
+    const lastEntry = moveHistory.length > 0 ? moveHistory[moveHistory.length - 1] : null;
+    return {
+      ok,
+      moveId: mv,
+      side,
+      notation: ok && lastEntry ? lastEntry.notation : '',
+      ply: moveHistory.length,
+      turn: post.turn,
+      terminal: post.terminal,
+      winner: post.winner,
+      stateHash: getCanonicalStateHash(),
+      state: post,
+    };
+  }
+
+  function applyTakeback(targetPly) {
+    if (!W) return { ok: false, ply: moveHistory.length, stateHash: getCanonicalStateHash() };
+    const clamped = Math.max(0, Math.min(moveHistory.length, Number.isInteger(targetPly) ? targetPly : (Number(targetPly) || 0)));
+    stopReplayPlayback();
+    replayPly = null;
+    cancelSearch();
+    clearGameOverFlourish();
+    gameOverSoundPlayed = false;
+    matchEndPresented = false;
+    onlineState.matchEnded = false;
+    onlineState.endInfo = null;
+    BOARD.clearSelection?.();
+    moveHistory = moveHistory.slice(0, clamped);
+    BOARD.replayHistory(moveHistory.map(h => h.moveId));
+    lastMoveId = moveHistory.length > 0 ? moveHistory[moveHistory.length - 1].moveId : null;
+    hintMoveId = null;
+    mindMap = new Map();
+    W.wasm_mcts_clear_cache();
+    mctsTreeDirty = true;
+    resetTelemetry();
+    playSound('undo');
+    renderAll();
+    const stNow = BOARD.getState();
+    syncOnlineTurnStatus(stNow);
+    if (!stNow.terminal && !stNow.autoPass && getEffectiveShowMind()) {
+      refreshMindRoot();
+    }
+    return {
+      ok: true,
+      ply: moveHistory.length,
+      stateHash: getCanonicalStateHash(),
+      state: stNow,
+    };
+  }
+
+  function applyMatchEnd(endInfo = {}) {
+    if (!W) return;
+    const info = (endInfo && typeof endInfo === 'object') ? endInfo : {};
+    cancelSearch();
+    BOARD.clearSelection?.();
+
+    // Roll back any optimistic Guest move if authoritative finalPly is earlier
+    if (Number.isInteger(info.finalPly) && info.finalPly >= 0 && info.finalPly < moveHistory.length) {
+      moveHistory = moveHistory.slice(0, info.finalPly);
+      BOARD.replayHistory(moveHistory.map(h => h.moveId));
+      lastMoveId = moveHistory.length > 0 ? moveHistory[moveHistory.length - 1].moveId : null;
+      W.wasm_mcts_clear_cache();
+      mctsTreeDirty = true;
+    }
+
+    const alreadyPresented = matchEndPresented;
+    matchEndPresented = true;
+    onlineState.matchEnded = true;
+    if (info.clocks !== undefined) onlineState.clocks = info.clocks;
+    if (info.stateEpoch !== undefined) onlineState.stateEpoch = info.stateEpoch;
+
+    const st = BOARD.getState();
+    const rawWinner = (info.winner === 0 || info.winner === 1 || info.winner === 2)
+      ? info.winner
+      : (st.terminal ? (st.winner === 3 ? 0 : st.winner) : 0);
+    const winner = (rawWinner === 1 || rawWinner === 2) ? rawWinner : 0;
+    const mySide = (onlineState.role === 'player') ? onlineState.mySeat : 0;
+    const reason = String(info.reason || (st.terminal ? 'terminal' : 'match_end'));
+    const p1Desc = `${seats[1].label} (${CFG.p1Label})`;
+    const p2Desc = `${seats[2].label} (${CFG.p2Label})`;
+
+    let goTitle = info.title || '';
+    let goScore = info.scoreText !== undefined ? String(info.scoreText || '') : '';
+    let goSub = info.sub || '';
+
+    if (reason === 'resign') {
+      if (!goTitle) {
+        goTitle = winner === 0
+          ? 'Match Aborted'
+          : (mySide > 0 ? (winner === mySide ? 'Victory by Resignation' : 'Resigned') : `${winner === 1 ? CFG.p1Label : CFG.p2Label} Wins`);
+      }
+      if (!goScore) goScore = winner === 1 ? '1 – 0' : (winner === 2 ? '0 – 1' : '—');
+      if (!goSub) goSub = winner === 1 ? `${p2Desc} resigned.` : (winner === 2 ? `${p1Desc} resigned.` : 'Match ended.');
+    } else if (reason === 'clock_flag') {
+      if (!goTitle) {
+        goTitle = mySide > 0
+          ? (winner === mySide ? 'Victory on Time' : 'Flagged on Time')
+          : `${winner === 1 ? CFG.p1Label : CFG.p2Label} Wins on Time`;
+      }
+      if (!goScore) goScore = winner === 1 ? '1 – 0 · Time' : (winner === 2 ? '0 – 1 · Time' : 'Time');
+      if (!goSub) goSub = winner === 1 ? `${p2Desc} ran out of time.` : `${p1Desc} ran out of time.`;
+    } else if (reason === 'draw_agreement' || reason === 'draw_agreed') {
+      if (!goTitle) goTitle = 'Draw by Agreement';
+      if (!goScore) goScore = '½ – ½';
+      if (!goSub) goSub = 'Both players agreed to a draw.';
+    } else if (reason === 'abandon' || reason === 'abandoned' || reason === 'abort' || reason === 'first_move_abort') {
+      if (!goTitle) goTitle = winner === 0 ? 'Match Aborted' : `${winner === 1 ? CFG.p1Label : CFG.p2Label} Wins by Abandonment`;
+      if (!goScore) goScore = winner === 1 ? '1 – 0' : (winner === 2 ? '0 – 1' : 'Aborted');
+      if (!goSub) goSub = winner === 0 ? 'No opening move was played within 30 seconds.' : 'Opponent disconnected and ran out of time.';
+    } else if (st.terminal) {
+      if (!goTitle) goTitle = st.goTitle;
+      if (!goScore) goScore = st.goScore;
+      if (!goSub) goSub = st.goSub;
+    } else {
+      if (!goTitle) goTitle = winner === 0 ? 'Match Drawn' : `${winner === 1 ? CFG.p1Label : CFG.p2Label} Wins`;
+    }
+
+    onlineState.endInfo = Object.assign({}, info, { winner, title: goTitle, scoreText: goScore, sub: goSub });
+    elGoTitle.textContent = goTitle;
+    elGoScore.textContent = goScore;
+    elGoSub.textContent = goSub;
+
+    const outcome = winner === 0 ? 'draw' : ((mySide === 0 || winner === mySide) ? 'win' : 'loss');
+    if (!alreadyPresented) {
+      triggerGameOverFlourish(outcome, mySide);
+      elGoOverlay.classList.add('visible');
+      if (!gameOverSoundPlayed) {
+        gameOverSoundPlayed = true;
+        playSound(outcome, { delay: 0.18 });
+      }
+    }
+
+    setStatus(`${goTitle}${goScore ? ' · ' + goScore : ''} — Replay & local analysis unlocked`, false);
+    renderAll();
+    if (!st.terminal && !st.autoPass && getEffectiveShowMind()) {
+      refreshMindRoot();
+    }
+  }
+
+  function applyRematchStart(snap = null) {
+    if (!W) return;
+    if (elImportDialog && elImportDialog.open) elImportDialog.close();
+    stopReplayPlayback();
+    replayPly = null;
+    cancelSearch();
+    clearGameOverFlourish();
+    gameOverSoundPlayed = false;
+    matchEndPresented = false;
+    BOARD.clearSelection?.();
+    manualFlip = false;
+    onlineState.matchEnded = false;
+    onlineState.endInfo = null;
+
+    if (snap && typeof snap === 'object') {
+      applyOnlineSnapshot(Object.assign({}, snap, { matchEnded: false, endInfo: null, matchEnd: null }));
+      return;
+    }
+
+    BOARD.reset();
+    W.wasm_mcts_clear_cache();
+    mctsTreeDirty = true;
+    moveHistory = [];
+    lastMoveId = null;
+    hintMoveId = null;
+    mindMap = new Map();
+    resetTelemetry();
+    renderAll();
+    const stNow = BOARD.getState();
+    syncOnlineTurnStatus(stNow);
+    if (!stNow.autoPass && getEffectiveShowMind()) {
+      refreshMindRoot();
+    }
+  }
+
+  function detachToOffline() {
+    const wasActive = onlineState.active;
+    if (wasActive) cancelSearch();
+    matchEndPresented = false;
+    onlineState = createDefaultOnlineState();
+    syncSeatsFromOfflineMode(gameMode);
+
+    setElVisible(elOnlineMatchBar, false);
+    setElVisible(elOnlineOfferBanner, false);
+    setElVisible(elSpectatorPill, false);
+    setElVisible(elClockP1, false);
+    setElVisible(elClockP2, false);
+    setElVisible(elSeatBadgeP1, false);
+    setElVisible(elSeatBadgeP2, false);
+    setElVisible(elTabBtnChat, false);
+    setElVisible(elChatUnreadBadge, false);
+
+    if (elTabChat && elTabChat.classList.contains('active')) {
+      activateSidebarTab('moves');
+    }
+    renderAll();
+  }
+
+  async function runBuiltInAiMove(maxThinkMs) {
+    return await runSearch(false, { maxThinkMs, returnMove: true });
+  }
+
+  function buildOnlineHostApi() {
+    return {
+      CFG,
+      W,
+      BOARD,
+      GAME_ID,
+      dom: {
+        btnOnline: elBtnOnline,
+        btnFlip: elBtnFlip,
+        clockP1: elClockP1,
+        clockP2: elClockP2,
+        spectatorPill: elSpectatorPill,
+        seatBadgeP1: elSeatBadgeP1,
+        seatBadgeP2: elSeatBadgeP2,
+        onlineMatchBar: elOnlineMatchBar,
+        onlineBarInfo: elOnlineBarInfo,
+        btnOnlineInvite: elBtnOnlineInvite,
+        btnOnlineTakeback: elBtnOnlineTakeback,
+        btnOnlineDraw: elBtnOnlineDraw,
+        btnOnlineResign: elBtnOnlineResign,
+        btnOnlineLeave: elBtnOnlineLeave,
+        onlineOfferBanner: elOnlineOfferBanner,
+        tabBtnChat: elTabBtnChat,
+        chatUnreadBadge: elChatUnreadBadge,
+        tabChat: elTabChat,
+        chatChanBar: elChatChanBar,
+        btnChatMute: elBtnChatMute,
+        chatMessages: elChatMessages,
+        chatForm: elChatForm,
+        chatInput: elChatInput,
+        btnChatSend: elBtnChatSend,
+        modalMount: elModalMount,
+      },
+      getGameState: () => BOARD.getState(),
+      getStateHash: () => getCanonicalStateHash(),
+      getMoveHistory: () => moveHistory.map(h => ({ moveId: h.moveId, side: h.side, notation: h.notation })),
+      getReplayState: () => ({
+        replayPly,
+        viewPly: getViewPly(),
+        totalPlies: moveHistory.length,
+        replayPlaying,
+        isReplaying: replayPly !== null || replayPlaying,
+      }),
+      formatMove: (mv) => BOARD.formatMove(mv),
+      playSound: (kind, meta) => playSound(kind, meta),
+      setStatus: (msg, thinking = false) => setStatus(msg, thinking),
+      renderAll: () => renderAll(),
+      applyOnlineState,
+      applyOnlineSnapshot,
+      applyRemoteMove,
+      applyTakeback,
+      applyMatchEnd,
+      applyRematchStart,
+      detachToOffline,
+      runBuiltInAiMove,
+    };
+  }
+
+  function showFileProtocolNotice() {
+    const msg = 'Online mode requires HTTP or HTTPS (GitHub Pages or a local static web server); offline AI and replays work normally.';
+    setStatus(msg, false);
+    if (!elModalMount) return;
+    let dlg = document.getElementById('bpFileProtoDialog');
+    if (!dlg) {
+      dlg = document.createElement('dialog');
+      dlg.id = 'bpFileProtoDialog';
+      dlg.innerHTML = [
+        '<div class="bp-tut-head">',
+        '  <div>',
+        '    <div class="bp-tut-eyebrow">Local File Security Boundary</div>',
+        '    <h2 class="bp-tut-title">Online Mode Requires Web Hosting</h2>',
+        '  </div>',
+        '  <button type="button" class="bp-tut-close" data-close-file-dlg aria-label="Close notice">✕</button>',
+        '</div>',
+        '<div class="bp-tut-copy" style="margin-bottom:12px;">',
+        '  <p class="bp-tut-lead" style="margin-bottom:6px;">Browsers block loading companion WebAssembly networking modules when a standalone HTML file is opened directly from disk.</p>',
+        '  <p style="font-size:0.82rem;color:var(--cream-muted);line-height:1.5;">Open this folder through <strong>GitHub Pages</strong> or a local static server over <strong>HTTP or HTTPS</strong> to host, join, or spectate encrypted online rooms. Offline neural AI, Spinor Mind, and transcript replays continue working 100% locally.</p>',
+        '</div>',
+        '<div style="display:flex;justify-content:flex-end;">',
+        '  <button type="button" class="btn compact primary" data-close-file-dlg>Got It</button>',
+        '</div>',
+      ].join('\n');
+      dlg.querySelectorAll('[data-close-file-dlg]').forEach(b => {
+        b.addEventListener('click', () => dlg.close());
+      });
+      elModalMount.appendChild(dlg);
+    }
+    if (!dlg.open) dlg.showModal();
+  }
+
+  function ensureOnlineModuleLoaded() {
+    if (onlineCtrl) return Promise.resolve(onlineCtrl);
+    if (onlineLoadPromise) return onlineLoadPromise;
+
+    onlineLoadPromise = new Promise((resolve) => {
+      const finishAttach = async () => {
+        if (!window.BoardPackOnline || typeof window.BoardPackOnline.attach !== 'function') {
+          onlineLoadPromise = null;
+          setStatus('Online module did not expose BoardPackOnline.attach — offline play remains active.', false);
+          resolve(null);
+          return;
+        }
+        try {
+          onlineCtrl = await window.BoardPackOnline.attach(buildOnlineHostApi());
+          resolve(onlineCtrl || null);
+        } catch (err) {
+          onlineLoadPromise = null;
+          setStatus(`Online module failed to initialize: ${err && err.message ? err.message : String(err)}`, false);
+          resolve(null);
+        }
+      };
+
+      if (window.BoardPackOnline && typeof window.BoardPackOnline.attach === 'function') {
+        finishAttach();
+        return;
+      }
+
+      setStatus('Loading encrypted online multiplayer module…', true);
+      const sc = document.createElement('script');
+      sc.src = './boardpack_online.js';
+      sc.async = true;
+      sc.onload = () => { finishAttach(); };
+      sc.onerror = () => {
+        sc.remove();
+        onlineLoadPromise = null;
+        setStatus('Online companion module (boardpack_online.js) not found alongside this page — offline play remains active.', false);
+        resolve(null);
+      };
+      document.head.appendChild(sc);
+    });
+    return onlineLoadPromise;
+  }
+
+  function hasSavedOnlineSession() {
+    try {
+      if (sessionStorage.getItem('bp_online_session_v1_' + GAME_ID)) return true;
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const k = sessionStorage.key(i);
+        if (k && k.startsWith('bp_online_session_v1')) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  if (elBtnOnline) {
+    elBtnOnline.addEventListener('click', async () => {
+      playSound('ui_click');
+      if (location.protocol === 'file:') {
+        showFileProtocolNotice();
+        return;
+      }
+      const ctrl = await ensureOnlineModuleLoaded();
+      if (ctrl && typeof ctrl.openLobby === 'function') {
+        ctrl.openLobby();
+      }
+    });
+  }
+
+  syncSeatsFromOfflineMode(gameMode);
   renderAll();
   advanceTurn();
+
+  // Auto-attach online module on #join= invite link or active sessionStorage recovery (ZERO auto-connect!)
+  const hasInviteHash = typeof location !== 'undefined' && typeof location.hash === 'string' && location.hash.startsWith('#join=');
+  if (hasInviteHash || hasSavedOnlineSession()) {
+    if (typeof location !== 'undefined' && location.protocol === 'file:') {
+      if (hasInviteHash) {
+        setStatus('Online invite link detected — serve over HTTP or HTTPS to join encrypted online rooms.', false);
+      }
+    } else {
+      ensureOnlineModuleLoaded();
+    }
+  }
 })();
