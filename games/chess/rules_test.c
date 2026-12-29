@@ -166,6 +166,34 @@ int main(void) {
     int pawns = 0;
     for (int sq = 0; sq < 64; ++sq) pawns += planes[sq];
     check(pawns == 8, "initial white pawn plane must have 8 pawns");
+
+    // 9. wasm_game_hash determinism: reset invariance, move/ply/halfmove sensitivity, replay parity
+    {
+        wasm_game_reset();
+        const uint32_t* hp = (const uint32_t*)wasm_game_hash();
+        uint64_t h0 = ((uint64_t)hp[1] << 32) | hp[0];
+        uint64_t hist_h[5];
+        uint32_t hist_mv[4];
+        hist_h[0] = h0;
+        int hseq[4][2] = {{6, 21}, {62, 45}, {21, 6}, {45, 62}};
+        for (int i = 0; i < 4; ++i) {
+            hist_mv[i] = find_move(&g_live, hseq[i][0], hseq[i][1], 0);
+            check(hist_mv[i] != 0 && wasm_game_play(hist_mv[i]) == 1, "hash test move");
+            hp = (const uint32_t*)wasm_game_hash();
+            hist_h[i + 1] = ((uint64_t)hp[1] << 32) | hp[0];
+            check(hist_h[i + 1] != hist_h[i], "wasm_game_hash must change on every move");
+        }
+        check(hist_h[4] != hist_h[0], "repeated board at ply 4 (halfmove=4, rep=2) must differ in wasm_game_hash");
+        wasm_game_reset();
+        hp = (const uint32_t*)wasm_game_hash();
+        check((((uint64_t)hp[1] << 32) | hp[0]) == h0, "post-reset wasm_game_hash must equal initial hash");
+        for (int i = 0; i < 4; ++i) {
+            check(wasm_game_play(hist_mv[i]) == 1, "replay move");
+            hp = (const uint32_t*)wasm_game_hash();
+            check((((uint64_t)hp[1] << 32) | hp[0]) == hist_h[i + 1], "replay must produce bit-identical wasm_game_hash");
+        }
+    }
+
     printf("PASS [chess]: FIDE perft (startpos/Kiwipete/Pos3/Pos4), draws, 16-ply rep, EP hash & mate-vs-50move verified (BP_MAX_B=%d)\n", BP_MAX_B);
     return 0;
 }

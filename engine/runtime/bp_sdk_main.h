@@ -36,6 +36,7 @@ static inline int32_t game_try_solver(const GameState* s, int mode) {
 static GameState g_live;
 static int       g_live_inited = 0;
 static int32_t   g_state_out[BP_GAME_UI_INTS];
+static uint32_t  g_hash_out[2];
 
 static inline void bp_ensure_live(void) {
     if (!g_live_inited) {
@@ -79,6 +80,14 @@ BP_EXPORT int32_t wasm_game_try_solver(int solver_mode) {
     float tv = 0.0f;
     if (game_is_terminal(&g_live, &tv)) return -1;
     return game_try_solver(&g_live, solver_mode);
+}
+
+BP_EXPORT uintptr_t wasm_game_hash(void) {
+    bp_ensure_live();
+    uint64_t h = bp_mix64(game_hash(&g_live) ^ ((uint64_t)g_live.ply * 0x9E3779B97F4A7C15ULL));
+    g_hash_out[0] = (uint32_t)(h & 0xFFFFFFFFULL);
+    g_hash_out[1] = (uint32_t)(h >> 32);
+    return (uintptr_t)g_hash_out;
 }
 
 // -----------------------------------------------------------------------------

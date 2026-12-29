@@ -4,7 +4,7 @@
 window.BoardAdapter = (() => {
   const FILES = ['A','B','C','D','E','F','G','H'];
   let W, cfg, mountEl, cbs;
-  let blackBB = 0n, whiteBB = 0n, turn = 1; // 1=Black, 2=White
+  let blackBB = 0n, whiteBB = 0n, turn = 1, histPly = 0; // 1=Black, 2=White
   let cells = [], feltEl = null;
   let pendingAnim = null;
   let snapAllNext = false;
@@ -27,6 +27,7 @@ window.BoardAdapter = (() => {
   const lo32 = (x) => Number(x & 0xFFFFFFFFn) >>> 0;
   const hi32 = (x) => Number((x >> 32n) & 0xFFFFFFFFn) >>> 0;
   const bit64 = (sq) => 1n << BigInt(sq);
+  const hex64 = (x) => (hi32(x) >>> 0).toString(16).padStart(8, '0') + (lo32(x) >>> 0).toString(16).padStart(8, '0');
   function popcnt64(x) { let c = 0, v = x; while (v) { v &= v - 1n; c++; } return c; }
 
   function legalBB(my, opp) {
@@ -47,7 +48,10 @@ window.BoardAdapter = (() => {
   }
 
   function clearFlipPreview() {
-    for (let i = 0; i < 64; i++) cells[i].sqEl.classList.remove('will-flip');
+    for (let i = 0; i < cells.length; i++) cells[i].sqEl.classList.remove('will-flip');
+  }
+  function clearSelection() {
+    clearFlipPreview();
   }
   function previewFlips(sq) {
     clearFlipPreview();
@@ -122,9 +126,16 @@ window.BoardAdapter = (() => {
     blackBB = bit64(28) | bit64(35);
     whiteBB = bit64(27) | bit64(36);
     turn = 1;
+    histPly = 0;
     clearAllAnims();
     snapAllNext = true;
     clearFlipPreview();
+  }
+
+  function getStateHash() {
+    const ptr = W.wasm_othello_hash(lo32(blackBB), hi32(blackBB), lo32(whiteBB), hi32(whiteBB), turn >>> 0, histPly >>> 0);
+    const u = new Uint32Array(W.memory.buffer, ptr, 2);
+    return (u[1] >>> 0).toString(16).padStart(8, '0') + (u[0] >>> 0).toString(16).padStart(8, '0');
   }
 
   function getState() {
@@ -144,8 +155,16 @@ window.BoardAdapter = (() => {
       if (bc > wc) { winner = 1; goTitle = 'Black Wins'; goSub = `Black claimed a +${bc - wc} disc victory.`; }
       else if (wc > bc) { winner = 2; goTitle = 'White Wins'; goSub = `White claimed a +${wc - bc} disc victory.`; }
     }
+    const board = new Int8Array(64);
+    for (let i = 0; i < 64; i++) {
+      const b = bit64(i);
+      board[i] = (blackBB & b) !== 0n ? 1 : ((whiteBB & b) !== 0n ? 2 : 0);
+    }
     return {
       turn, ply: 60 - empty, empty,
+      board,
+      blackBB: hex64(blackBB),
+      whiteBB: hex64(whiteBB),
       p1Score: bc, p2Score: wc,
       metaTag: `${empty} empty`,
       terminal, winner,
@@ -163,6 +182,7 @@ window.BoardAdapter = (() => {
     if (sq === -1) {
       if (legalBB(my, opp) !== 0n || legalBB(opp, my) === 0n) return { ok: false };
       turn = 3 - turn;
+      histPly++;
       pendingAnim = null;
       clearFlipPreview();
       return { ok: true, notation: 'PASS', flippedCount: 0, soundType: 'pass' };
@@ -188,6 +208,7 @@ window.BoardAdapter = (() => {
     if (turn === 1) { blackBB = nMy; whiteBB = nOpp; }
     else { whiteBB = nMy; blackBB = nOpp; }
     turn = 3 - turn;
+    histPly++;
     return {
       ok: true,
       notation: formatMove(sq),
@@ -372,7 +393,7 @@ window.BoardAdapter = (() => {
   }
 
   return {
-    init, reset, getState, playMove, replayHistory, render, formatMove,
+    init, reset, getState, getStateHash, playMove, replayHistory, render, formatMove, clearSelection,
     prepareMctsReset, prepareRootEval, trySolver, evalFromP1, formatMargin, runParityTest,
   };
 })();

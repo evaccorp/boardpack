@@ -2892,8 +2892,28 @@ WASM_EXPORT uintptr_t wasm_solve_endgame(uint32_t my_lo, uint32_t my_hi, uint32_
     return (uintptr_t)&g_solver_res;
 }
 
-// Bitboard helper exports for JS board logic
+// Bitboard & canonical 64-bit state-hash exports for JS board logic & multiplayer sync
 static uint32_t g_bb_out[2];
+static uint32_t g_hash_out[2];
+
+static inline uint64_t oth_mix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+WASM_EXPORT uintptr_t wasm_othello_hash(uint32_t b_lo, uint32_t b_hi, uint32_t w_lo, uint32_t w_hi, uint32_t turn, uint32_t ply) {
+    uint64_t b = ((uint64_t)b_hi << 32) | (uint64_t)b_lo;
+    uint64_t w = ((uint64_t)w_hi << 32) | (uint64_t)w_lo;
+    uint64_t h = oth_mix64(b ^ 0xA17C9B5E3F12D409ULL);
+    h ^= oth_mix64(w + 0x517CC1B727220A95ULL);
+    h = oth_mix64(h ^ ((uint64_t)turn & 0xFFULL) ^ (((uint64_t)ply & 0xFFFFULL) << 16));
+    g_hash_out[0] = (uint32_t)(h & 0xFFFFFFFFULL);
+    g_hash_out[1] = (uint32_t)(h >> 32);
+    return (uintptr_t)g_hash_out;
+}
+
 WASM_EXPORT uintptr_t wasm_legal_moves(uint32_t my_lo, uint32_t my_hi, uint32_t opp_lo, uint32_t opp_hi) {
     uint64_t l = legal_moves_bb(((uint64_t)my_hi<<32)|my_lo, ((uint64_t)opp_hi<<32)|opp_lo);
     g_bb_out[0] = (uint32_t)(l & 0xFFFFFFFFULL);

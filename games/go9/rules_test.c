@@ -128,6 +128,30 @@ int main(void) {
         check(game_is_terminal(&g_live, &tv) == 1 && game_gen_moves(&g_live, mvs) == 0, "game terminates cleanly with 0 legal moves");
     }
 
+    // 8. wasm_game_hash determinism: reset invariance, move/pass sensitivity, replay parity
+    {
+        wasm_game_reset();
+        const uint32_t* hp = (const uint32_t*)wasm_game_hash();
+        uint64_t h0 = ((uint64_t)hp[1] << 32) | hp[0];
+        const int hseq[5] = {40, 20, 60, GO_PASS, 22};
+        uint64_t hh[6];
+        hh[0] = h0;
+        for (int i = 0; i < 5; ++i) {
+            check(wasm_game_play(hseq[i]) == 1, "go9 hash move");
+            hp = (const uint32_t*)wasm_game_hash();
+            hh[i + 1] = ((uint64_t)hp[1] << 32) | hp[0];
+            check(hh[i + 1] != hh[i], "go9 wasm_game_hash must change on move/pass");
+        }
+        wasm_game_reset();
+        hp = (const uint32_t*)wasm_game_hash();
+        check((((uint64_t)hp[1] << 32) | hp[0]) == h0, "go9 post-reset hash equals initial hash");
+        for (int i = 0; i < 5; ++i) {
+            check(wasm_game_play(hseq[i]) == 1, "go9 replay move");
+            hp = (const uint32_t*)wasm_game_hash();
+            check((((uint64_t)hp[1] << 32) | hp[0]) == hh[i + 1], "go9 replay produces identical wasm_game_hash");
+        }
+    }
+
     printf("PASS [go9]: 9x9 Go suicide, Ko, snapback, terminal rejection & 20-game bijection verified (BP_MAX_B=%d)\n", BP_MAX_B);
     return 0;
 }

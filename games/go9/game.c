@@ -301,6 +301,7 @@ static inline void game_compute_priors(const GameState* s, int b, const uint32_t
 static GameState g_live;
 static int       g_live_inited = 0;
 static int32_t   g_state_out[200];
+static uint32_t  g_hash_out[2];
 
 static inline void go_ensure_live(void) {
     go_init_masks();
@@ -376,4 +377,12 @@ BP_EXPORT int wasm_game_try_solver(int solver_mode) {
         if (non_eye == 0) return GO_PASS;
     }
     return -1;
+}
+
+BP_EXPORT uintptr_t wasm_game_hash(void) {
+    go_ensure_live();
+    uint64_t h = go_sm64(game_hash(&g_live) ^ ((uint64_t)g_live.ply * 0x9E3779B97F4A7C15ULL));
+    g_hash_out[0] = (uint32_t)(h & 0xFFFFFFFFULL);
+    g_hash_out[1] = (uint32_t)(h >> 32);
+    return (uintptr_t)g_hash_out;
 }

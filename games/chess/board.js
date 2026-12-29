@@ -245,6 +245,7 @@ window.BoardAdapter = (() => {
       });
     }
     document.addEventListener('keydown', (e) => {
+      if (document.querySelector('dialog[open]')) return;
       const ov = document.getElementById('promoOverlay');
       if (e.key === 'Escape' && ov && ov.classList.contains('visible')) {
         hidePromoPicker();
@@ -268,7 +269,7 @@ window.BoardAdapter = (() => {
   function getState() {
     const ptr = W.wasm_game_get_state();
     const s = new Int32Array(W.memory.buffer, ptr, 300);
-    const stm = s[0], ply = s[4], inChk = s[5], status = s[6], nm = s[7];
+    const stm = s[0], castling = s[1], epSq = s[2], halfmove = s[3], ply = s[4], inChk = s[5], status = s[6], nm = s[7];
     const wkSq = s[8], bkSq = s[9];
     const mailbox = new Int32Array(64);
     let wMat = 0, bMat = 0;
@@ -291,7 +292,7 @@ window.BoardAdapter = (() => {
     const diff = wMat - bMat;
     const st = {
       turn: stm === 0 ? 1 : 2,
-      ply, inChk: !!inChk, wkSq, bkSq, mailbox,
+      ply, castling, epSq, halfmove, inChk: !!inChk, wkSq, bkSq, mailbox,
       p1Score: diff > 0 ? `+${diff}` : (diff === 0 ? '=' : ''),
       p2Score: diff < 0 ? `+${-diff}` : (diff === 0 ? '=' : ''),
       metaTag: `Move ${Math.floor(ply / 2) + 1}${inChk ? ' · Check!' : ''}`,
@@ -374,7 +375,7 @@ window.BoardAdapter = (() => {
       selectedSq = -1;
       hidePromoPicker();
     }
-    const wantFlip = (uiCtx.gameMode === 'p2');
+    const wantFlip = (typeof uiCtx.boardFlipped === 'boolean') ? uiCtx.boardFlipped : (uiCtx.gameMode === 'p2');
     let forcePieces = false;
     if (wantFlip !== flipped) {
       flipped = wantFlip;
@@ -563,6 +564,7 @@ window.BoardAdapter = (() => {
   }
 
   return {
+    supportsFlip: true,
     init, reset, getState, playMove, replayHistory, render, formatMove, clearSelection,
     prepareMctsReset, prepareRootEval, trySolver, evalFromP1, formatMargin, runParityTest,
   };

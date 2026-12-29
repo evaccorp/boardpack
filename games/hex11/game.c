@@ -234,6 +234,14 @@ static int hex_find_one_ply_wins(const GameState* s, uint8_t player, int* out_al
 static GameState g_live;
 static int       g_live_inited = 0;
 static int32_t   g_state_out[8 + 2 * HEX_CELLS];
+static uint32_t  g_hash_out[2];
+
+static inline uint64_t hex_mix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
 
 static inline void hex_ensure_live(void) {
     hex_init_tables();
@@ -291,4 +299,12 @@ BP_EXPORT int wasm_game_try_solver(int solver_mode) {
     hex_find_one_ply_wins(&g_live, (uint8_t)(3 - g_live.turn), opp_wins, &ocnt);
     if (ocnt == 1) return opp_wins[0] + HEX_CELLS;
     return -1;
+}
+
+BP_EXPORT uintptr_t wasm_game_hash(void) {
+    hex_ensure_live();
+    uint64_t h = hex_mix64(game_hash(&g_live) ^ ((uint64_t)g_live.ply * 0x9E3779B97F4A7C15ULL));
+    g_hash_out[0] = (uint32_t)(h & 0xFFFFFFFFULL);
+    g_hash_out[1] = (uint32_t)(h >> 32);
+    return (uintptr_t)g_hash_out;
 }

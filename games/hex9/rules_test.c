@@ -87,6 +87,39 @@ int main(void) {
         check(sres == 76 + HEX_CELLS, "unique forced block MUST encode as sq + HEX_CELLS");
     }
 
+    // 6. wasm_game_hash determinism: reset invariance (valid even if internal game_hash==0 at ply 0), swap & replay parity
+    {
+        wasm_game_reset();
+        check(game_hash(&g_live) == 0ULL, "hex9 internal ply-0 game_hash is 0ULL");
+        const uint32_t* hp = (const uint32_t*)wasm_game_hash();
+        uint64_t h0 = ((uint64_t)hp[1] << 32) | hp[0];
+        check(wasm_game_play(12) == 1, "hex9 hash move 1");
+        hp = (const uint32_t*)wasm_game_hash();
+        uint64_t h1 = ((uint64_t)hp[1] << 32) | hp[0];
+        check(h1 != h0, "hex9 hash changes on ply 1");
+        check(wasm_game_swap() == 1, "hex9 hash swap");
+        hp = (const uint32_t*)wasm_game_hash();
+        uint64_t h2 = ((uint64_t)hp[1] << 32) | hp[0];
+        check(h2 != h1 && h2 != h0, "hex9 hash changes on Pie Swap");
+        check(wasm_game_play(40) == 1, "hex9 hash move 3");
+        hp = (const uint32_t*)wasm_game_hash();
+        uint64_t h3 = ((uint64_t)hp[1] << 32) | hp[0];
+        check(h3 != h2, "hex9 hash changes on ply 3");
+
+        wasm_game_reset();
+        hp = (const uint32_t*)wasm_game_hash();
+        check((((uint64_t)hp[1] << 32) | hp[0]) == h0, "hex9 post-reset hash equals initial hash");
+        check(wasm_game_play(12) == 1, "hex9 replay 1");
+        hp = (const uint32_t*)wasm_game_hash();
+        check((((uint64_t)hp[1] << 32) | hp[0]) == h1, "hex9 replay ply 1 hash parity");
+        check(wasm_game_swap() == 1, "hex9 replay swap");
+        hp = (const uint32_t*)wasm_game_hash();
+        check((((uint64_t)hp[1] << 32) | hp[0]) == h2, "hex9 replay swap hash parity");
+        check(wasm_game_play(40) == 1, "hex9 replay 3");
+        hp = (const uint32_t*)wasm_game_hash();
+        check((((uint64_t)hp[1] << 32) | hp[0]) == h3, "hex9 replay ply 3 hash parity");
+    }
+
     printf("PASS [hex9]: 9x9 Hex union-find, Pie Swap, Zobrist parity & post-swap 80-stone win verified (BP_MAX_B=%d)\n", BP_MAX_B);
     return 0;
 }

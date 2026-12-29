@@ -131,6 +131,51 @@ int main(void) {
         }
     }
 
+    // 7. wasm_othello_hash determinism: reset invariance, move/turn/ply/pass sensitivity, replay parity
+    {
+        uint64_t b0 = (1ULL << 28) | (1ULL << 35);
+        uint64_t w0 = (1ULL << 27) | (1ULL << 36);
+        const uint32_t* hp = (const uint32_t*)wasm_othello_hash((uint32_t)b0, (uint32_t)(b0 >> 32), (uint32_t)w0, (uint32_t)(w0 >> 32), 1u, 0u);
+        uint64_t h0 = ((uint64_t)hp[1] << 32) | hp[0];
+        hp = (const uint32_t*)wasm_othello_hash((uint32_t)b0, (uint32_t)(b0 >> 32), (uint32_t)w0, (uint32_t)(w0 >> 32), 2u, 1u);
+        uint64_t h_pass = ((uint64_t)hp[1] << 32) | hp[0];
+        check(h_pass != h0, "wasm_othello_hash must distinguish turn/ply on forced pass");
+
+        const int mseq[4] = {19, 18, 26, 20};
+        uint64_t hh[5];
+        hh[0] = h0;
+        uint64_t cb = b0, cw = w0;
+        uint32_t cturn = 1u;
+        for (int i = 0; i < 4; ++i) {
+            uint64_t my_bb = (cturn == 1u) ? cb : cw;
+            uint64_t op_bb = (cturn == 1u) ? cw : cb;
+            uint64_t fl_m = flips_bb(my_bb, op_bb, mseq[i]);
+            check(fl_m != 0ULL, "othello hash move legal");
+            my_bb |= (1ULL << mseq[i]) | fl_m;
+            op_bb &= ~fl_m;
+            if (cturn == 1u) { cb = my_bb; cw = op_bb; } else { cw = my_bb; cb = op_bb; }
+            cturn = 3u - cturn;
+            hp = (const uint32_t*)wasm_othello_hash((uint32_t)cb, (uint32_t)(cb >> 32), (uint32_t)cw, (uint32_t)(cw >> 32), cturn, (uint32_t)(i + 1));
+            hh[i + 1] = ((uint64_t)hp[1] << 32) | hp[0];
+            check(hh[i + 1] != hh[i], "wasm_othello_hash must change on every move");
+        }
+        // Reset & replay parity
+        cb = b0; cw = w0; cturn = 1u;
+        hp = (const uint32_t*)wasm_othello_hash((uint32_t)cb, (uint32_t)(cb >> 32), (uint32_t)cw, (uint32_t)(cw >> 32), cturn, 0u);
+        check((((uint64_t)hp[1] << 32) | hp[0]) == h0, "othello post-reset hash equals initial hash");
+        for (int i = 0; i < 4; ++i) {
+            uint64_t my_bb = (cturn == 1u) ? cb : cw;
+            uint64_t op_bb = (cturn == 1u) ? cw : cb;
+            uint64_t fl_m = flips_bb(my_bb, op_bb, mseq[i]);
+            my_bb |= (1ULL << mseq[i]) | fl_m;
+            op_bb &= ~fl_m;
+            if (cturn == 1u) { cb = my_bb; cw = op_bb; } else { cw = my_bb; cb = op_bb; }
+            cturn = 3u - cturn;
+            hp = (const uint32_t*)wasm_othello_hash((uint32_t)cb, (uint32_t)(cb >> 32), (uint32_t)cw, (uint32_t)(cw >> 32), cturn, (uint32_t)(i + 1));
+            check((((uint64_t)hp[1] << 32) | hp[0]) == hh[i + 1], "othello replay produces identical wasm_othello_hash");
+        }
+    }
+
     printf("PASS [othello]: SWAR bitboard soundness, occupied/OOB rejection, wrap-around, solver & 40-game bijection verified (MAX_BATCH=%d)\n", MAX_BATCH);
     return 0;
 }

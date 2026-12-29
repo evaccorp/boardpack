@@ -117,6 +117,33 @@ int main(void) {
         check((uint32_t)(raw & 0xFFFF) == MV_STEP(6, 5, 1), "Forced Dome Defense picks 6->5+1");
     }
 
+    // 6. wasm_game_hash determinism: reset invariance, setup+step sensitivity, replay parity
+    {
+        wasm_game_reset();
+        const uint32_t* hp = (const uint32_t*)wasm_game_hash();
+        uint64_t h0 = ((uint64_t)hp[1] << 32) | hp[0];
+        const uint32_t hseq[6] = {
+            MV_SETUP(6), MV_SETUP(18), MV_SETUP(8), MV_SETUP(16),
+            MV_STEP(6, 7, 6), MV_STEP(18, 17, 18)
+        };
+        uint64_t hh[7];
+        hh[0] = h0;
+        for (int i = 0; i < 6; ++i) {
+            check(wasm_game_play(hseq[i]) == 1, "santorini hash move");
+            hp = (const uint32_t*)wasm_game_hash();
+            hh[i + 1] = ((uint64_t)hp[1] << 32) | hp[0];
+            check(hh[i + 1] != hh[i], "santorini wasm_game_hash changes on move");
+        }
+        wasm_game_reset();
+        hp = (const uint32_t*)wasm_game_hash();
+        check((((uint64_t)hp[1] << 32) | hp[0]) == h0, "santorini post-reset hash equals initial hash");
+        for (int i = 0; i < 6; ++i) {
+            check(wasm_game_play(hseq[i]) == 1, "santorini replay move");
+            hp = (const uint32_t*)wasm_game_hash();
+            check((((uint64_t)hp[1] << 32) | hp[0]) == hh[i + 1], "santorini replay produces identical wasm_game_hash");
+        }
+    }
+
     printf("PASS [santorini]: 5x5 Santorini setup, [0..0xFFFF] bijection, climb/drop, vacated build, L3 win & trap verified (BP_MAX_B=%d)\n", BP_MAX_B);
     return 0;
 }

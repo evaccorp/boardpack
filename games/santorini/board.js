@@ -565,9 +565,10 @@ window.BoardAdapter = (() => {
       if (!dragActive && hoverSq !== -1) { hoverSq = -1; if (cachedState) renderFooter(cachedState); }
     });
 
-    // Q / E keyboard camera snap (ignored while typing or while tutorial modal is open)
+    // Q / E keyboard camera snap (ignored while typing or while tutorial/dialog modal is open)
     document.addEventListener('keydown', (e) => {
       if (document.getElementById('bpTutBackdrop')?.classList.contains('open')) return;
+      if (document.querySelector('dialog[open]')) return;
       if (/INPUT|TEXTAREA|SELECT/.test((document.activeElement?.tagName) || '')) return;
       if (e.key === 'q' || e.key === 'Q') snapRotate(-1);
       else if (e.key === 'e' || e.key === 'E') snapRotate(1);

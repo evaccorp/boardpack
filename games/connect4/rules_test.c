@@ -87,6 +87,30 @@ int main(void) {
     check(game_gen_moves(&g_live, mvs) == 0 && wasm_game_try_solver(1) == -1, "draw has 0 moves");
     for (uint32_t c = 0; c < 7; ++c) check(wasm_game_play(c) == 0, "all post-draw drops rejected");
 
+    // 6. wasm_game_hash determinism: reset invariance, move sensitivity, replay parity
+    {
+        wasm_game_reset();
+        const uint32_t* hp = (const uint32_t*)wasm_game_hash();
+        uint64_t h0 = ((uint64_t)hp[1] << 32) | hp[0];
+        const uint32_t hseq[5] = {3, 2, 3, 4, 0};
+        uint64_t hh[6];
+        hh[0] = h0;
+        for (int i = 0; i < 5; ++i) {
+            check(wasm_game_play(hseq[i]) == 1, "connect4 hash move");
+            hp = (const uint32_t*)wasm_game_hash();
+            hh[i + 1] = ((uint64_t)hp[1] << 32) | hp[0];
+            check(hh[i + 1] != hh[i], "connect4 wasm_game_hash changes on move");
+        }
+        wasm_game_reset();
+        hp = (const uint32_t*)wasm_game_hash();
+        check((((uint64_t)hp[1] << 32) | hp[0]) == h0, "connect4 post-reset hash equals initial hash");
+        for (int i = 0; i < 5; ++i) {
+            check(wasm_game_play(hseq[i]) == 1, "connect4 replay move");
+            hp = (const uint32_t*)wasm_game_hash();
+            check((((uint64_t)hp[1] << 32) | hp[0]) == hh[i + 1], "connect4 replay produces identical wasm_game_hash");
+        }
+    }
+
     printf("PASS [connect4]: 6x7 gravity, 69 windows, sentinel safety, 42-disc draw & solver verified (BP_MAX_B=%d)\n", BP_MAX_B);
     return 0;
 }

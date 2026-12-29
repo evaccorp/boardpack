@@ -570,6 +570,14 @@ static uint32_t ch_find_mate2(const GameState* p, int* node_budget) {
 static GameState g_live;
 static int       g_live_inited = 0;
 static int32_t   g_state_out[320]; // [header(10), mailbox(64), legal_moves(220)]
+static uint32_t  g_hash_out[2];
+
+static inline uint64_t ch_mix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
 
 static inline void chess_ensure_live(void) {
     chess_init_tables();
@@ -643,6 +651,16 @@ BP_EXPORT uint32_t wasm_game_try_solver(int solver_mode) {
         if (m2) return m2;
     }
     return 0;
+}
+
+BP_EXPORT uintptr_t wasm_game_hash(void) {
+    chess_ensure_live();
+    uint64_t rep = (uint64_t)(ch_rep_count(&g_live) & 0xFF);
+    uint64_t meta = ((uint64_t)g_live.ply << 16) | ((uint64_t)g_live.halfmove << 8) | rep;
+    uint64_t h = ch_mix64(game_hash(&g_live) ^ ch_mix64(meta));
+    g_hash_out[0] = (uint32_t)(h & 0xFFFFFFFFULL);
+    g_hash_out[1] = (uint32_t)(h >> 32);
+    return (uintptr_t)g_hash_out;
 }
 
 #ifdef TEST_PERFT
