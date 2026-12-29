@@ -1,5 +1,6 @@
 #include "iroh/io/native.hpp"
 
+#include <charconv>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -21,7 +22,11 @@ class NativeHttpSession : public std::enable_shared_from_this<NativeHttpSession>
         request_(std::move(request)),
         handle_state_(std::move(handle_state)),
         callback_(std::move(cb)),
-        parser_(request_.method == HttpMethod::kHead) {}
+        parser_(request_.method == HttpMethod::kHead,
+                kDefaultMaxHttpHeaderBytes,
+                request_.max_response_bytes > 0
+                    ? request_.max_response_bytes
+                    : kDefaultMaxHttpResponseBytes) {}
 
   void start() {
     auto self = shared_from_this();
@@ -37,10 +42,37 @@ class NativeHttpSession : public std::enable_shared_from_this<NativeHttpSession>
     }
     url_ = std::move(*parsed);
 
+    std::string hdr_err;
+    if (!ValidateHttpHeaders(request_.headers, &hdr_err)) {
+      finish_error(IoError::Make(IoErrorCode::kProtocolError, hdr_err));
+      return;
+    }
+    for (const auto& h : request_.headers) {
+      if (AsciiEqualsIgnoreCase(h.name, "Transfer-Encoding")) {
+        finish_error(IoError::Make(
+            IoErrorCode::kProtocolError,
+            "Custom Transfer-Encoding request header is not supported"));
+        return;
+      }
+      if (AsciiEqualsIgnoreCase(h.name, "Content-Length")) {
+        size_t explicit_len = 0;
+        auto [ptr, ec] = std::from_chars(
+            h.value.data(), h.value.data() + h.value.size(), explicit_len);
+        if (ec != std::errc{} || ptr != h.value.data() + h.value.size() ||
+            explicit_len != request_.body.size()) {
+          finish_error(IoError::Make(
+              IoErrorCode::kProtocolError,
+              "Explicit Content-Length header does not match body size"));
+          return;
+        }
+      }
+    }
+
     if (request_.timeout_ms > 0) {
       std::weak_ptr<NativeHttpSession> weak = self;
       total_timer_ = loop_->schedule_after(request_.timeout_ms, [weak]() {
         if (auto s = weak.lock()) {
+          s->total_timer_ = kInvalidTimerId;
           s->finish_error(
               IoError::Make(IoErrorCode::kTimeout, "HTTP request timed out"));
         }

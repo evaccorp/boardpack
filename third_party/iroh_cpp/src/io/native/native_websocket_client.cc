@@ -1,5 +1,6 @@
 #include "iroh/io/native.hpp"
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <sstream>
@@ -40,9 +41,22 @@ class NativeWebSocketConn final
     }
     url_ = std::move(*parsed);
 
-    // Reject CR/LF in auth_token to prevent header injection.
-    if (options_.auth_token.find_first_of("\r\n") != std::string::npos) {
+    // Validate auth_token, subprotocols, and extra_headers to prevent CRLF /
+    // HTTP header injection and request smuggling.
+    if (!options_.auth_token.empty() &&
+        !IsValidHttpHeaderValue(options_.auth_token)) {
       fail_async("Invalid characters in WebSocket auth_token");
+      return;
+    }
+    for (const auto& proto : options_.subprotocols) {
+      if (!IsValidHttpToken(proto)) {
+        fail_async("Invalid WebSocket subprotocol token");
+        return;
+      }
+    }
+    std::string hdr_err;
+    if (!ValidateHttpHeaders(options_.extra_headers, &hdr_err)) {
+      fail_async(hdr_err);
       return;
     }
 
@@ -50,6 +64,7 @@ class NativeWebSocketConn final
       std::weak_ptr<NativeWebSocketConn> weak = self;
       connect_timer_ = loop_->schedule_after(options_.timeout_ms, [weak]() {
         if (auto s = weak.lock()) {
+          s->connect_timer_ = kInvalidTimerId;
           if (s->state_ != State::kOpen && s->state_ != State::kClosed) {
             s->fail_now("WebSocket handshake timed out");
           }
@@ -104,7 +119,10 @@ class NativeWebSocketConn final
   bool send_frame(WsOpcode opcode, std::span<const uint8_t> payload) {
     if (!stream_) return false;
     std::array<uint8_t, 4> mask{};
-    RAND_bytes(mask.data(), static_cast<int>(mask.size()));
+    if (RAND_bytes(mask.data(), static_cast<int>(mask.size())) != 1) {
+      fail_now("CSPRNG failure generating WebSocket frame mask");
+      return false;
+    }
     auto frame = EncodeWsClientFrame(opcode, payload, mask, /*fin=*/true);
     return stream_->write(frame);
   }
@@ -114,7 +132,10 @@ class NativeWebSocketConn final
     state_ = State::kUpgrading;
 
     std::array<uint8_t, 16> raw_key{};
-    RAND_bytes(raw_key.data(), static_cast<int>(raw_key.size()));
+    if (RAND_bytes(raw_key.data(), static_cast<int>(raw_key.size())) != 1) {
+      fail_now("CSPRNG failure generating Sec-WebSocket-Key");
+      return;
+    }
     ws_key_ = Base64Encode(raw_key);
 
     std::ostringstream oss;
@@ -176,13 +197,32 @@ class NativeWebSocketConn final
         return;
       }
 
+      std::string selected_proto;
+      size_t proto_header_count = 0;
+      for (const auto& h : upgrade_parser_.headers()) {
+        if (AsciiEqualsIgnoreCase(h.name, "Sec-WebSocket-Protocol")) {
+          ++proto_header_count;
+          selected_proto = h.value;
+        }
+      }
+      if (proto_header_count > 1) {
+        fail_now("Duplicate Sec-WebSocket-Protocol response headers");
+        return;
+      }
+      if (proto_header_count == 1) {
+        if (selected_proto.empty() ||
+            std::find(options_.subprotocols.begin(),
+                      options_.subprotocols.end(),
+                      selected_proto) == options_.subprotocols.end()) {
+          fail_now("Server selected unrequested WebSocket subprotocol");
+          return;
+        }
+      }
+
       if (connect_timer_ != kInvalidTimerId) {
         loop_->cancel_timer(connect_timer_);
         connect_timer_ = kInvalidTimerId;
       }
-
-      const std::string selected_proto =
-          upgrade_parser_.header("Sec-WebSocket-Protocol").value_or("");
 
       // Copy leftover bytes before invoking on_open (server may have sent
       // ServerChallenge in the same TLS record as HTTP 101).

@@ -5,8 +5,8 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
-#include <queue>
-#include <unordered_set>
+#include <map>
+#include <unordered_map>
 #include <vector>
 
 namespace iroh::io {
@@ -73,31 +73,25 @@ class MockEventLoop final : public EventLoop {
   // Returns the number of callbacks executed.
   size_t drain_ready();
 
-  size_t pending_timers() const;
+  size_t pending_timers() const { return timers_.size(); }
   size_t pending_posts() const { return posts_.size(); }
 
  private:
-  struct TimerEntry {
+  struct TimerKey {
     int64_t due_us = 0;
     TimerId id = 0;
-    std::function<void()> cb;
-  };
-  struct TimerGreater {
-    bool operator()(const TimerEntry& a, const TimerEntry& b) const {
-      if (a.due_us != b.due_us) return a.due_us > b.due_us;
-      return a.id > b.id;
+    bool operator<(const TimerKey& other) const {
+      if (due_us != other.due_us) return due_us < other.due_us;
+      return id < other.id;
     }
   };
-
-  void prune_cancelled_top();
-  bool has_active_timers();
 
   int64_t now_monotonic_us_ = 0;
   int64_t now_unix_us_ = 0;
   TimerId next_timer_id_ = 1;
   bool stopped_ = false;
-  std::priority_queue<TimerEntry, std::vector<TimerEntry>, TimerGreater> timers_;
-  std::unordered_set<TimerId> cancelled_;
+  std::map<TimerKey, std::function<void()>> timers_;
+  std::unordered_map<TimerId, int64_t> timer_due_by_id_;
   std::deque<std::function<void()>> posts_;
 };
 

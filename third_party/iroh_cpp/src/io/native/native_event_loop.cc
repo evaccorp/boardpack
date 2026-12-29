@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <thread>
 #include <utility>
 
@@ -37,13 +38,34 @@ void EnsureWinsockInitialized() {
 
 }  // namespace
 
+namespace {
+
+int64_t SaturatingDueUs(int64_t now_us, int64_t delay_ms) {
+  const int64_t clamped_ms = delay_ms < 0 ? 0 : delay_ms;
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  if (clamped_ms > kMax / 1000LL) return kMax;
+  const int64_t delta_us = clamped_ms * 1000LL;
+  if (now_us > 0 && delta_us > kMax - now_us) return kMax;
+  return now_us + delta_us;
+}
+
+}  // namespace
+
 NativeEventLoop::NativeEventLoop() {
 #ifdef _WIN32
   EnsureWinsockInitialized();
 #endif
 }
 
-NativeEventLoop::~NativeEventLoop() = default;
+NativeEventLoop::~NativeEventLoop() {
+  timer_due_by_id_.clear();
+  std::map<TimerKey, std::function<void()>> timers;
+  std::swap(timers, timers_);
+  std::deque<std::function<void()>> posts;
+  std::swap(posts, posts_);
+  std::unordered_map<SocketFd, SocketWatcher> watchers;
+  std::swap(watchers, watchers_);
+}
 
 int64_t NativeEventLoop::now_monotonic_us() const {
   const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -57,20 +79,20 @@ int64_t NativeEventLoop::now_unix_us() const {
 
 TimerId NativeEventLoop::schedule_after(int64_t delay_ms,
                                         std::function<void()> cb) {
-  const int64_t clamped_ms = delay_ms < 0 ? 0 : delay_ms;
-  const TimerId id = next_timer_id_++;
-  timers_.push(TimerEntry{
-      now_monotonic_us() + clamped_ms * 1000LL,
-      id,
-      std::move(cb),
-  });
+  TimerId id = next_timer_id_++;
+  if (id == kInvalidTimerId) id = next_timer_id_++;
+  const int64_t due_us = SaturatingDueUs(now_monotonic_us(), delay_ms);
+  timers_.emplace(TimerKey{due_us, id}, std::move(cb));
+  timer_due_by_id_.emplace(id, due_us);
   return id;
 }
 
 void NativeEventLoop::cancel_timer(TimerId id) {
-  if (id != kInvalidTimerId) {
-    cancelled_.insert(id);
-  }
+  if (id == kInvalidTimerId) return;
+  auto it = timer_due_by_id_.find(id);
+  if (it == timer_due_by_id_.end()) return;
+  timers_.erase(TimerKey{it->second, id});
+  timer_due_by_id_.erase(it);
 }
 
 void NativeEventLoop::post(std::function<void()> cb) {
@@ -80,7 +102,8 @@ void NativeEventLoop::post(std::function<void()> cb) {
 void NativeEventLoop::watch_socket(SocketFd fd, uint32_t events,
                                    SocketCallback cb) {
   if (fd == kInvalidSocketFd) return;
-  watchers_[fd] = SocketWatcher{fd, events, std::move(cb)};
+  watchers_[fd] =
+      SocketWatcher{fd, events, next_watcher_generation_++, std::move(cb)};
 }
 
 void NativeEventLoop::update_socket(SocketFd fd, uint32_t events) {
@@ -94,45 +117,42 @@ void NativeEventLoop::unwatch_socket(SocketFd fd) {
   watchers_.erase(fd);
 }
 
-void NativeEventLoop::prune_cancelled_top() {
-  while (!timers_.empty() && cancelled_.count(timers_.top().id) > 0) {
-    cancelled_.erase(timers_.top().id);
-    timers_.pop();
-  }
-}
-
 void NativeEventLoop::drain_posts_and_timers() {
-  for (;;) {
-    bool did_work = false;
+  // Snapshot current posted queue and bound timer firings per pass so
+  // self-reposting tasks or 0ms timers yield back to socket polling.
+  static constexpr size_t kMaxTimersPerPass = 1024;
+  std::deque<std::function<void()>> batch;
+  std::swap(batch, posts_);
+  while (!batch.empty()) {
+    auto fn = std::move(batch.front());
+    batch.pop_front();
+    if (fn) fn();
+    if (stopped_) return;
+  }
 
-    while (!posts_.empty()) {
-      auto fn = std::move(posts_.front());
-      posts_.pop_front();
-      if (fn) fn();
-      did_work = true;
-    }
-
-    prune_cancelled_top();
-    const int64_t now_us = now_monotonic_us();
-    if (!timers_.empty() && timers_.top().due_us <= now_us) {
-      TimerEntry entry = std::move(const_cast<TimerEntry&>(timers_.top()));
-      timers_.pop();
-      if (entry.cb) entry.cb();
-      did_work = true;
-    }
-
-    if (!did_work) break;
+  const int64_t now_us = now_monotonic_us();
+  size_t fired = 0;
+  while (fired < kMaxTimersPerPass && !timers_.empty() &&
+         timers_.begin()->first.due_us <= now_us) {
+    auto node = timers_.extract(timers_.begin());
+    timer_due_by_id_.erase(node.key().id);
+    ++fired;
+    if (node.mapped()) node.mapped()();
+    if (stopped_) return;
   }
 }
 
 int NativeEventLoop::compute_wait_ms(int max_timeout_ms) {
   if (!posts_.empty()) return 0;
-  prune_cancelled_top();
   int wait_ms = max_timeout_ms;
   if (!timers_.empty()) {
-    const int64_t remaining_us = timers_.top().due_us - now_monotonic_us();
+    const int64_t remaining_us =
+        timers_.begin()->first.due_us - now_monotonic_us();
     if (remaining_us <= 0) return 0;
-    const int64_t remaining_ms = (remaining_us + 999LL) / 1000LL;
+    const int64_t remaining_ms =
+        remaining_us > (std::numeric_limits<int64_t>::max() - 999LL)
+            ? 60'000LL
+            : (remaining_us + 999LL) / 1000LL;
     if (wait_ms < 0 || remaining_ms < wait_ms) {
       wait_ms = static_cast<int>(
           std::min<int64_t>(remaining_ms, 60'000LL));
@@ -157,7 +177,9 @@ void NativeEventLoop::poll_once(int timeout_ms) {
 
 #ifdef _WIN32
   std::vector<WSAPOLLFD> pfds;
+  std::vector<uint64_t> pfd_generations;
   pfds.reserve(watchers_.size());
+  pfd_generations.reserve(watchers_.size());
   for (const auto& [fd, w] : watchers_) {
     WSAPOLLFD p{};
     p.fd = static_cast<SOCKET>(fd);
@@ -166,6 +188,7 @@ void NativeEventLoop::poll_once(int timeout_ms) {
     if (w.events & kPollWrite) p.events |= POLLWRNORM;
     if (p.events != 0) {
       pfds.push_back(p);
+      pfd_generations.push_back(w.generation);
     }
   }
   if (pfds.empty()) {
@@ -179,7 +202,9 @@ void NativeEventLoop::poll_once(int timeout_ms) {
   const int ready =
       WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), wait_ms);
   if (ready > 0) {
-    for (const auto& p : pfds) {
+    for (size_t i = 0; i < pfds.size(); ++i) {
+      if (stopped_) break;
+      const auto& p = pfds[i];
       if (p.revents == 0) continue;
       uint32_t rev = 0;
       if (p.revents & (POLLRDNORM | POLLIN)) rev |= kPollRead;
@@ -190,7 +215,9 @@ void NativeEventLoop::poll_once(int timeout_ms) {
 
       const SocketFd fd = static_cast<SocketFd>(p.fd);
       auto it = watchers_.find(fd);
-      if (it != watchers_.end() && it->second.cb) {
+      if (it != watchers_.end() &&
+          it->second.generation == pfd_generations[i] &&
+          it->second.cb) {
         auto cb = it->second.cb;
         cb(rev);
       }
@@ -198,7 +225,9 @@ void NativeEventLoop::poll_once(int timeout_ms) {
   }
 #else
   std::vector<struct pollfd> pfds;
+  std::vector<uint64_t> pfd_generations;
   pfds.reserve(watchers_.size());
+  pfd_generations.reserve(watchers_.size());
   for (const auto& [fd, w] : watchers_) {
     struct pollfd p {};
     p.fd = fd;
@@ -207,6 +236,7 @@ void NativeEventLoop::poll_once(int timeout_ms) {
     if (w.events & kPollWrite) p.events |= POLLOUT;
     if (p.events != 0) {
       pfds.push_back(p);
+      pfd_generations.push_back(w.generation);
     }
   }
   if (pfds.empty()) {
@@ -219,7 +249,9 @@ void NativeEventLoop::poll_once(int timeout_ms) {
 
   const int ready = poll(pfds.data(), pfds.size(), wait_ms);
   if (ready > 0) {
-    for (const auto& p : pfds) {
+    for (size_t i = 0; i < pfds.size(); ++i) {
+      if (stopped_) break;
+      const auto& p = pfds[i];
       if (p.revents == 0) continue;
       uint32_t rev = 0;
       if (p.revents & POLLIN) rev |= kPollRead;
@@ -228,7 +260,9 @@ void NativeEventLoop::poll_once(int timeout_ms) {
       if (p.revents & POLLHUP) rev |= kPollHup;
 
       auto it = watchers_.find(p.fd);
-      if (it != watchers_.end() && it->second.cb) {
+      if (it != watchers_.end() &&
+          it->second.generation == pfd_generations[i] &&
+          it->second.cb) {
         auto cb = it->second.cb;
         cb(rev);
       }

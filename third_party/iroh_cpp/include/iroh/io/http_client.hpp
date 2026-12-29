@@ -2,6 +2,7 @@
 #define IROH_IO_HTTP_CLIENT_HPP
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -13,6 +14,9 @@
 #include "iroh/io/error.hpp"
 
 namespace iroh::io {
+
+inline constexpr std::size_t kDefaultMaxHttpHeaderBytes = 64 * 1024;
+inline constexpr std::size_t kDefaultMaxHttpResponseBytes = 16 * 1024 * 1024;
 
 enum class HttpMethod {
   kGet,
@@ -32,6 +36,8 @@ struct HttpRequest {
   std::vector<HttpHeader> headers;
   std::vector<uint8_t> body;
   int64_t timeout_ms = 10'000;
+  // Maximum HTTP response body size in bytes (0 = default 16 MiB cap).
+  std::size_t max_response_bytes = 0;
   // Test-only escape hatch for self-signed loopback servers. Never set in production.
   bool insecure_skip_verify = false;
 };

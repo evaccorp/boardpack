@@ -1,6 +1,8 @@
 #include "src/io/native/tls_context.hpp"
 
+#include <cstring>
 #include <sstream>
+#include <vector>
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -21,6 +23,67 @@
 #include <openssl/x509.h>
 
 namespace iroh::io::native_detail {
+
+#ifdef _WIN32
+#ifndef CERT_DISALLOWED_FILETIME_PROP_ID
+#  define CERT_DISALLOWED_FILETIME_PROP_ID 104
+#endif
+
+bool IsWindowsRootCertTrustedForServerAuth(PCCERT_CONTEXT cert_ctx) {
+  if (!cert_ctx || (cert_ctx->dwCertEncodingType & X509_ASN_ENCODING) == 0) {
+    return false;
+  }
+
+  DWORD disallowed_cb = 0;
+  if (CertGetCertificateContextProperty(
+          cert_ctx, CERT_DISALLOWED_FILETIME_PROP_ID, nullptr,
+          &disallowed_cb)) {
+    return false;
+  }
+
+  if (!cert_ctx->pCertInfo ||
+      CertVerifyTimeValidity(nullptr, cert_ctx->pCertInfo) != 0) {
+    return false;
+  }
+
+  // If no out-of-band CERT_ENHKEY_USAGE_PROP_ID property is attached to the
+  // store context, Windows imposes no store-level EKU restriction on the root.
+  DWORD prop_cb = 0;
+  if (!CertGetCertificateContextProperty(cert_ctx, CERT_ENHKEY_USAGE_PROP_ID,
+                                         nullptr, &prop_cb)) {
+    return true;
+  }
+
+  DWORD eku_cb = 0;
+  if (!CertGetEnhancedKeyUsage(cert_ctx, CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG,
+                               nullptr, &eku_cb) ||
+      eku_cb == 0) {
+    return false;
+  }
+
+  std::vector<uint8_t> eku_buf(eku_cb);
+  auto* usage = reinterpret_cast<PCERT_ENHKEY_USAGE>(eku_buf.data());
+  if (!CertGetEnhancedKeyUsage(cert_ctx, CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG,
+                               usage, &eku_cb)) {
+    return false;
+  }
+
+  // An explicit empty EKU property marks an explicitly disabled/distrusted CA.
+  if (usage->cUsageIdentifier == 0 || usage->rgpszUsageIdentifier == nullptr) {
+    return false;
+  }
+
+  for (DWORD i = 0; i < usage->cUsageIdentifier; ++i) {
+    const LPSTR oid = usage->rgpszUsageIdentifier[i];
+    if (!oid) continue;
+    if (std::strcmp(oid, szOID_PKIX_KP_SERVER_AUTH) == 0 ||
+        std::strcmp(oid, szOID_ANY_ENHANCED_KEY_USAGE) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+#endif
 
 std::string LastOpenSslErrorString() {
   std::ostringstream oss;
@@ -75,7 +138,7 @@ UniqueSslCtx CreateNativeTlsClientContext(bool insecure_skip_verify,
   PCCERT_CONTEXT cert_ctx = nullptr;
   while ((cert_ctx = CertEnumCertificatesInStore(win_store, cert_ctx)) !=
          nullptr) {
-    if ((cert_ctx->dwCertEncodingType & X509_ASN_ENCODING) == 0) continue;
+    if (!IsWindowsRootCertTrustedForServerAuth(cert_ctx)) continue;
     const unsigned char* der = cert_ctx->pbCertEncoded;
     X509* x509 =
         d2i_X509(nullptr, &der, static_cast<long>(cert_ctx->cbCertEncoded));

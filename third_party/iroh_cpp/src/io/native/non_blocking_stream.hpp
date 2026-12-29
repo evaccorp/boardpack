@@ -90,6 +90,7 @@ class NonBlockingStream
   size_t write_offset_ = 0;
   bool want_write_for_read_ = false;
   bool want_read_for_write_ = false;
+  bool read_continue_posted_ = false;
 };
 
 }  // namespace iroh::io::native_detail

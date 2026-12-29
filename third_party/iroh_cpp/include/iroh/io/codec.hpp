@@ -23,6 +23,12 @@ std::string PercentEncodeQueryValue(std::string_view value);
 std::string AppendQueryParam(std::string_view url, std::string_view key,
                              std::string_view value);
 
+// RFC 9110 / RFC 6455 HTTP field-name token and field-value validation helpers.
+bool IsValidHttpToken(std::string_view token);
+bool IsValidHttpHeaderValue(std::string_view value);
+bool ValidateHttpHeaders(std::span<const HttpHeader> headers,
+                         std::string* err = nullptr);
+
 // Minimal RFC 3986 URL parser for http/https/ws/wss transport URLs.
 struct ParsedUrl {
   std::string scheme;         // lowercase: http, https, ws, wss
@@ -40,6 +46,9 @@ struct ParsedUrl {
 
   // HTTP Host header value (brackets for IPv6, omits default port).
   std::string host_header() const;
+
+  // Normalized URL string without userinfo or fragment.
+  std::string canonical_url(bool strip_trailing_dot = false) const;
 };
 
 std::optional<ParsedUrl> ParseUrl(std::string_view url,
@@ -117,6 +126,7 @@ class HttpResponseParser {
   };
   ChunkState chunk_state_ = ChunkState::kSizeLine;
   size_t current_chunk_remaining_ = 0;
+  size_t chunk_framing_bytes_ = 0;
 };
 
 // RFC 6455 helpers (self-contained Base64 + SHA-1 + frame codec).

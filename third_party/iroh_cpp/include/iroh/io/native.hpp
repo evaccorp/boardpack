@@ -4,10 +4,9 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
-#include <queue>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "iroh/io/event_loop.hpp"
@@ -56,33 +55,32 @@ class NativeEventLoop final : public EventLoop {
   void unwatch_socket(SocketFd fd);
 
   size_t active_socket_count() const { return watchers_.size(); }
+  size_t pending_timers() const { return timers_.size(); }
 
  private:
-  struct TimerEntry {
+  struct TimerKey {
     int64_t due_us = 0;
     TimerId id = 0;
-    std::function<void()> cb;
-  };
-  struct TimerGreater {
-    bool operator()(const TimerEntry& a, const TimerEntry& b) const {
-      if (a.due_us != b.due_us) return a.due_us > b.due_us;
-      return a.id > b.id;
+    bool operator<(const TimerKey& other) const {
+      if (due_us != other.due_us) return due_us < other.due_us;
+      return id < other.id;
     }
   };
   struct SocketWatcher {
     SocketFd fd = kInvalidSocketFd;
     uint32_t events = 0;
+    uint64_t generation = 0;
     SocketCallback cb;
   };
 
   void drain_posts_and_timers();
-  void prune_cancelled_top();
   int compute_wait_ms(int max_timeout_ms);
 
   TimerId next_timer_id_ = 1;
+  uint64_t next_watcher_generation_ = 1;
   bool stopped_ = false;
-  std::priority_queue<TimerEntry, std::vector<TimerEntry>, TimerGreater> timers_;
-  std::unordered_set<TimerId> cancelled_;
+  std::map<TimerKey, std::function<void()>> timers_;
+  std::unordered_map<TimerId, int64_t> timer_due_by_id_;
   std::deque<std::function<void()>> posts_;
   std::unordered_map<SocketFd, SocketWatcher> watchers_;
 };

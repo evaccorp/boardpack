@@ -2,9 +2,27 @@
 
 #include <array>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#else
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
+#endif
 
 #include "iroh/io/codec.hpp"
 #include "iroh/io/event_loop.hpp"
@@ -340,6 +358,552 @@ TEST(WsCodecTest, RejectsProtocolViolationsAndOversizedMessages) {
     EXPECT_FALSE(d.feed(bad, &out));
     EXPECT_EQ(d.error().code, IoErrorCode::kFrameTooLarge);
   }
+}
+
+// ============================================================================
+// Phase 2 Security Regression Tests (IO-1 .. IO-11)
+// ============================================================================
+
+TEST(UrlCodecSecurityTest, RejectsEmptySniHostDotsBackslashUserinfoNulAndFakeIpv6) {
+  // IO-2: Hostnames that collapse to empty string or malformed dot labels.
+  EXPECT_FALSE(ParseUrl("https://./").has_value());
+  EXPECT_FALSE(ParseUrl("wss://./relay").has_value());
+  EXPECT_FALSE(ParseUrl("https://../").has_value());
+  EXPECT_FALSE(ParseUrl("https://example.com../").has_value());
+  EXPECT_FALSE(ParseUrl("https://.example.com/").has_value());
+  EXPECT_FALSE(ParseUrl("https://a..b.example.com/").has_value());
+
+  // IO-7: Embedded NUL, backslash authority confusion, userinfo, and percent host.
+  const std::string nul_url("https://attacker.example\0@trusted.example/ping", 46);
+  EXPECT_FALSE(ParseUrl(nul_url).has_value());
+  EXPECT_FALSE(ParseUrl("https://trusted.example\\@attacker.example/").has_value());
+  EXPECT_FALSE(ParseUrl("https://example.com/path\\evil").has_value());
+  EXPECT_FALSE(ParseUrl("https://user:pass@example.com/").has_value());
+  EXPECT_FALSE(ParseUrl("wss://attacker@trusted.example/relay").has_value());
+  EXPECT_FALSE(ParseUrl("https://%31%32%37.0.0.1/").has_value());
+
+  // IO-7: Non-IPv6 / zone-ID / malformed bracketed literals must fail.
+  EXPECT_FALSE(ParseUrl("https://[attacker.example.com]/").has_value());
+  EXPECT_FALSE(ParseUrl("http://[127.0.0.1]/").has_value());
+  EXPECT_FALSE(ParseUrl("https://[fe80::1%25eth0]/").has_value());
+  EXPECT_FALSE(ParseUrl("https://[1:::2]/").has_value());
+  EXPECT_FALSE(ParseUrl("https://[1:2:3:4:5:6:7::8]/").has_value());
+  EXPECT_FALSE(ParseUrl("https://[::gggg]/").has_value());
+
+  // Valid IPv6 literals and canonical_url normalization.
+  auto v6_loopback = ParseUrl("https://[::1]:8443/ping#frag");
+  ASSERT_TRUE(v6_loopback.has_value());
+  EXPECT_TRUE(v6_loopback->is_ipv6);
+  EXPECT_EQ(v6_loopback->canonical_url(true), "https://[::1]:8443/ping");
+
+  auto v6_mapped = ParseUrl("https://[::ffff:127.0.0.1]/ping");
+  ASSERT_TRUE(v6_mapped.has_value());
+  EXPECT_TRUE(v6_mapped->is_ipv6);
+
+  auto v6_full = ParseUrl("wss://[2001:db8:0:0:0:0:2:1]:443/relay");
+  ASSERT_TRUE(v6_full.has_value());
+  EXPECT_EQ(v6_full->canonical_url(true),
+            "wss://[2001:db8:0:0:0:0:2:1]/relay");
+
+  auto fqdn = ParseUrl("https://use1-1.relay.n0.iroh.link.:443/ping#frag");
+  ASSERT_TRUE(fqdn.has_value());
+  EXPECT_EQ(fqdn->canonical_url(/*strip_trailing_dot=*/true),
+            "https://use1-1.relay.n0.iroh.link/ping");
+}
+
+TEST(HeaderValidationSecurityTest, RejectsCrlfNulDelimitersAndInvalidTokens) {
+  // IO-6: RFC 9110 tchar & field-value enforcement.
+  EXPECT_TRUE(IsValidHttpToken("X-Iroh-Challenge"));
+  EXPECT_TRUE(IsValidHttpToken("iroh-relay-v3"));
+  EXPECT_FALSE(IsValidHttpToken(""));
+  EXPECT_FALSE(IsValidHttpToken("Bad Header"));
+  EXPECT_FALSE(IsValidHttpToken("Bad:Header"));
+  EXPECT_FALSE(IsValidHttpToken("proto,injected"));
+  EXPECT_FALSE(IsValidHttpToken(std::string_view("a\0b", 3)));
+  EXPECT_FALSE(IsValidHttpToken("proto\x1eproto2"));
+
+  EXPECT_TRUE(IsValidHttpHeaderValue("Bearer token_123\tval"));
+  EXPECT_FALSE(IsValidHttpHeaderValue("val\r\nInjected: 1"));
+  EXPECT_FALSE(IsValidHttpHeaderValue("val\nInjected: 1"));
+  EXPECT_FALSE(IsValidHttpHeaderValue("val\rInjected: 1"));
+  EXPECT_FALSE(IsValidHttpHeaderValue(std::string_view("val\0ue", 6)));
+  EXPECT_FALSE(IsValidHttpHeaderValue("val\x1eInjected\x1f" "1"));
+  EXPECT_FALSE(IsValidHttpHeaderValue("val\x7f"));
+
+  std::string err;
+  EXPECT_FALSE(ValidateHttpHeaders(
+      std::vector<HttpHeader>{{"Authorization", "Bearer ok\r\nX-Evil: 1"}},
+      &err));
+}
+
+TEST(HttpParserSecurityTest, RejectsChunkedOverflowAndAmbiguousFraming) {
+  // IO-5: size_t wraparound on body_.size() + chunk_len > max_body_bytes_.
+  {
+    char max_hex[32];
+    std::snprintf(max_hex, sizeof(max_hex), "%zx",
+                  std::numeric_limits<size_t>::max());
+    const std::string payload =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n"
+        "4\r\nabcd\r\n" +
+        std::string(max_hex) + "\r\nA";
+
+    HttpResponseParser parser(/*is_head_request=*/false, 64 * 1024, 1024);
+    EXPECT_FALSE(parser.feed(AsBytes(payload)));
+    EXPECT_EQ(parser.error().code, IoErrorCode::kFrameTooLarge);
+  }
+
+  // IO-5: Reject Transfer-Encoding combined with Content-Length (smuggling).
+  {
+    HttpResponseParser parser;
+    EXPECT_FALSE(parser.feed(AsBytes(
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Content-Length: 5\r\n\r\n"
+        "0\r\n\r\n")));
+    EXPECT_EQ(parser.error().code, IoErrorCode::kProtocolError);
+  }
+
+  // IO-5: Reject non-chunked final Transfer-Encoding.
+  {
+    HttpResponseParser parser;
+    EXPECT_FALSE(parser.feed(AsBytes(
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked, gzip\r\n\r\n")));
+    EXPECT_EQ(parser.error().code, IoErrorCode::kProtocolError);
+  }
+
+  // IO-5: Reject conflicting duplicate Content-Length headers.
+  {
+    HttpResponseParser parser;
+    EXPECT_FALSE(parser.feed(AsBytes(
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 4\r\n"
+        "Content-Length: 8\r\n\r\n"
+        "abcd")));
+    EXPECT_EQ(parser.error().code, IoErrorCode::kProtocolError);
+  }
+}
+
+TEST(EventLoopSecurityTest, SaturatingDelayAndImmediateCancelDestroysClosure) {
+  // IO-8: INT64_MAX delay_ms must saturate instead of wrapping negative and firing.
+  {
+    MockEventLoop loop(5'000'000);
+    bool fired = false;
+    auto sentinel = std::make_shared<int>(42);
+    std::weak_ptr<int> weak_sentinel = sentinel;
+    const TimerId id = loop.schedule_after(
+        std::numeric_limits<int64_t>::max(),
+        [&fired, captured = std::move(sentinel)]() {
+          (void)captured;
+          fired = true;
+        });
+    loop.advance_ms(60'000);
+    EXPECT_FALSE(fired);
+    EXPECT_FALSE(weak_sentinel.expired());
+
+    // Cancelling immediately frees the closure rather than leaving it in a heap.
+    loop.cancel_timer(id);
+    EXPECT_TRUE(weak_sentinel.expired());
+    EXPECT_EQ(loop.pending_timers(), 0u);
+  }
+
+  // IO-8: Same verification on NativeEventLoop.
+  {
+    NativeEventLoop loop;
+    bool huge_fired = false;
+    auto sentinel = std::make_shared<int>(99);
+    std::weak_ptr<int> weak_sentinel = sentinel;
+    const TimerId huge = loop.schedule_after(
+        std::numeric_limits<int64_t>::max(),
+        [&huge_fired, captured = std::move(sentinel)]() {
+          (void)captured;
+          huge_fired = true;
+        });
+    loop.poll_once(0);
+    EXPECT_FALSE(huge_fired);
+    EXPECT_EQ(loop.pending_timers(), 1u);
+
+    loop.cancel_timer(huge);
+    EXPECT_TRUE(weak_sentinel.expired());
+    EXPECT_EQ(loop.pending_timers(), 0u);
+  }
+}
+
+namespace {
+
+#ifdef _WIN32
+using TestRawSocket = SOCKET;
+constexpr TestRawSocket kBadRawSocket = INVALID_SOCKET;
+void CloseRawSocket(TestRawSocket s) {
+  if (s != INVALID_SOCKET) closesocket(s);
+}
+#else
+using TestRawSocket = int;
+constexpr TestRawSocket kBadRawSocket = -1;
+void CloseRawSocket(TestRawSocket s) {
+  if (s >= 0) ::close(s);
+}
+#endif
+
+struct LoopbackListener {
+  TestRawSocket fd = kBadRawSocket;
+  uint16_t port = 0;
+
+  bool start() {
+    fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd == kBadRawSocket) return false;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+      CloseRawSocket(fd);
+      fd = kBadRawSocket;
+      return false;
+    }
+    if (::listen(fd, 8) != 0) {
+      CloseRawSocket(fd);
+      fd = kBadRawSocket;
+      return false;
+    }
+    sockaddr_in bound{};
+#ifdef _WIN32
+    int len = sizeof(bound);
+#else
+    socklen_t len = sizeof(bound);
+#endif
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &len) != 0) {
+      CloseRawSocket(fd);
+      fd = kBadRawSocket;
+      return false;
+    }
+    port = ntohs(bound.sin_port);
+    return true;
+  }
+
+  ~LoopbackListener() { CloseRawSocket(fd); }
+};
+
+}  // namespace
+
+TEST(NativeEventLoopSecurityTest, FdReuseAbaSuppressesStaleReadinessEvents) {
+  // IO-8: Create two connected TCP socket pairs so both client sockets are
+  // simultaneously writable in a single poll_once() turn. When the first ready
+  // callback unwatches and re-watches the other SocketFd, the new watcher
+  // generation must NOT receive the stale revents from the same poll_once batch.
+  NativeEventLoop loop;
+  LoopbackListener listener;
+  ASSERT_TRUE(listener.start());
+
+  auto make_connected_pair = [&](TestRawSocket* c_out, TestRawSocket* s_out) {
+    *c_out = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    ASSERT_NE(*c_out, kBadRawSocket);
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst.sin_port = htons(listener.port);
+    ASSERT_EQ(::connect(*c_out, reinterpret_cast<const sockaddr*>(&dst),
+                        sizeof(dst)),
+              0);
+    *s_out = ::accept(listener.fd, nullptr, nullptr);
+    ASSERT_NE(*s_out, kBadRawSocket);
+  };
+
+  TestRawSocket c1 = kBadRawSocket, s1 = kBadRawSocket;
+  TestRawSocket c2 = kBadRawSocket, s2 = kBadRawSocket;
+  make_connected_pair(&c1, &s1);
+  make_connected_pair(&c2, &s2);
+
+  const SocketFd fd1 = static_cast<SocketFd>(c1);
+  const SocketFd fd2 = static_cast<SocketFd>(c2);
+
+  bool first_fired = false;
+  bool stale_delivered_to_new_watcher = false;
+
+  auto install_rebound = [&](SocketFd other_fd) {
+    loop.unwatch_socket(other_fd);
+    loop.watch_socket(other_fd, kPollRead, [&](uint32_t) {
+      stale_delivered_to_new_watcher = true;
+    });
+  };
+
+  loop.watch_socket(fd1, kPollWrite, [&](uint32_t) {
+    if (!first_fired) {
+      first_fired = true;
+      install_rebound(fd2);
+    }
+  });
+  loop.watch_socket(fd2, kPollWrite, [&](uint32_t) {
+    if (!first_fired) {
+      first_fired = true;
+      install_rebound(fd1);
+    }
+  });
+
+  loop.poll_once(50);
+  EXPECT_TRUE(first_fired);
+  EXPECT_FALSE(stale_delivered_to_new_watcher);
+
+  loop.unwatch_socket(fd1);
+  loop.unwatch_socket(fd2);
+  CloseRawSocket(c1);
+  CloseRawSocket(s1);
+  CloseRawSocket(c2);
+  CloseRawSocket(s2);
+}
+
+TEST(NativeClientSecurityTest, RejectsHeaderInjectionAndEnforcesMaxResponseBytes) {
+  NativeEventLoop loop;
+  NativeHttpClient http(&loop);
+  NativeWebSocketClient ws(&loop);
+
+  // IO-6: HTTP CRLF header injection rejected before network connect.
+  {
+    HttpRequest req;
+    req.url = "http://127.0.0.1:9/test";
+    req.headers.push_back({"X-Test", "ok\r\nX-Injected: pwn"});
+    HttpResponse got;
+    bool done = false;
+    http.send(std::move(req), [&](HttpResponse r) {
+      got = std::move(r);
+      done = true;
+      loop.stop();
+    });
+    loop.run();
+    ASSERT_TRUE(done);
+    EXPECT_EQ(got.error.code, IoErrorCode::kProtocolError);
+  }
+
+  // IO-6: WebSocket extra_headers & subprotocol injection rejected.
+  {
+    WsConnectOptions opts;
+    opts.url = "ws://127.0.0.1:9/relay";
+    opts.extra_headers.push_back({"Authorization", "Bearer tok\r\nEvil: 1"});
+    bool got_err = false;
+    WsCallbacks cbs;
+    cbs.on_error = [&](std::string_view) {
+      got_err = true;
+      loop.stop();
+    };
+    auto conn = ws.connect(std::move(opts), std::move(cbs));
+    loop.run();
+    EXPECT_TRUE(got_err);
+  }
+  {
+    WsConnectOptions opts;
+    opts.url = "ws://127.0.0.1:9/relay";
+    opts.subprotocols = {"iroh-relay-v3\r\nEvil: 1"};
+    bool got_err = false;
+    WsCallbacks cbs;
+    cbs.on_error = [&](std::string_view) {
+      got_err = true;
+      loop.stop();
+    };
+    auto conn = ws.connect(std::move(opts), std::move(cbs));
+    loop.run();
+    EXPECT_TRUE(got_err);
+  }
+
+  // IO-5 / DISC-4: HttpRequest::max_response_bytes strictly enforced.
+  {
+    LoopbackListener server;
+    ASSERT_TRUE(server.start());
+    std::thread srv([&]() {
+      TestRawSocket peer = ::accept(server.fd, nullptr, nullptr);
+      if (peer == kBadRawSocket) return;
+      char req_buf[512];
+      (void)::recv(peer, req_buf, sizeof(req_buf), 0);
+      const std::string body(2048, 'Z');
+      const std::string resp =
+          "HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n" +
+          body;
+      (void)::send(peer, resp.data(), static_cast<int>(resp.size()), 0);
+      CloseRawSocket(peer);
+    });
+
+    HttpRequest req;
+    req.url = "http://127.0.0.1:" + std::to_string(server.port) + "/pkarr";
+    req.max_response_bytes = 1072;
+    HttpResponse got;
+    bool done = false;
+    http.send(std::move(req), [&](HttpResponse r) {
+      got = std::move(r);
+      done = true;
+      loop.stop();
+    });
+    loop.run();
+    srv.join();
+    ASSERT_TRUE(done);
+    EXPECT_EQ(got.error.code, IoErrorCode::kFrameTooLarge);
+  }
+}
+
+TEST(NativeClientSecurityTest, WsRejectsUnrequestedSubprotocolAndWriteResetNoUaf) {
+  NativeEventLoop loop;
+  NativeWebSocketClient ws(&loop);
+
+  auto parse_ws_key = [](std::string_view req) -> std::string {
+    const std::string_view needle = "Sec-WebSocket-Key: ";
+    const size_t pos = req.find(needle);
+    if (pos == std::string_view::npos) return {};
+    const size_t start = pos + needle.size();
+    const size_t end = req.find("\r\n", start);
+    return std::string(req.substr(start, end - start));
+  };
+
+  // IO-11: Server returning unrequested Sec-WebSocket-Protocol must fail.
+  {
+    LoopbackListener server;
+    ASSERT_TRUE(server.start());
+    std::thread srv([&]() {
+      TestRawSocket peer = ::accept(server.fd, nullptr, nullptr);
+      if (peer == kBadRawSocket) return;
+      char req_buf[1024]{};
+      const int n = ::recv(peer, req_buf, sizeof(req_buf) - 1, 0);
+      if (n > 0) {
+        const std::string key = parse_ws_key(std::string_view(req_buf, n));
+        const std::string accept = ComputeWebSocketAccept(key);
+        const std::string resp =
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: " + accept + "\r\n"
+            "Sec-WebSocket-Protocol: unrequested-proto\r\n\r\n";
+        (void)::send(peer, resp.data(), static_cast<int>(resp.size()), 0);
+      }
+      CloseRawSocket(peer);
+    });
+
+    WsConnectOptions opts;
+    opts.url = "ws://127.0.0.1:" + std::to_string(server.port) + "/relay";
+    opts.subprotocols = {"iroh-relay-v3"};
+    bool opened = false;
+    bool errored = false;
+    WsCallbacks cbs;
+    cbs.on_open = [&](std::string_view) { opened = true; };
+    cbs.on_error = [&](std::string_view) {
+      errored = true;
+      loop.stop();
+    };
+    auto conn = ws.connect(std::move(opts), std::move(cbs));
+    loop.run();
+    srv.join();
+    EXPECT_FALSE(opened);
+    EXPECT_TRUE(errored);
+  }
+
+  // IO-4: Synchronous write failure after server TCP RST (when stream_ has
+  // use_count() == 1 outside on_socket_event) must cleanly fail without UAF.
+  {
+    LoopbackListener server;
+    ASSERT_TRUE(server.start());
+    std::thread srv([&]() {
+      TestRawSocket peer = ::accept(server.fd, nullptr, nullptr);
+      if (peer == kBadRawSocket) return;
+      char req_buf[1024]{};
+      const int n = ::recv(peer, req_buf, sizeof(req_buf) - 1, 0);
+      if (n > 0) {
+        const std::string key = parse_ws_key(std::string_view(req_buf, n));
+        const std::string accept = ComputeWebSocketAccept(key);
+        const std::string resp =
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: " + accept + "\r\n"
+            "Sec-WebSocket-Protocol: iroh-relay-v3\r\n\r\n";
+        (void)::send(peer, resp.data(), static_cast<int>(resp.size()), 0);
+      }
+      // Force immediate TCP RST on close.
+      linger lg{};
+      lg.l_onoff = 1;
+      lg.l_linger = 0;
+#ifdef _WIN32
+      setsockopt(peer, SOL_SOCKET, SO_LINGER,
+                 reinterpret_cast<const char*>(&lg), sizeof(lg));
+#else
+      setsockopt(peer, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+#endif
+      CloseRawSocket(peer);
+    });
+
+    std::shared_ptr<WebSocketConnection> conn;
+    WsConnectOptions opts;
+    opts.url = "ws://127.0.0.1:" + std::to_string(server.port) + "/relay";
+    opts.subprotocols = {"iroh-relay-v3"};
+    bool closed_or_errored = false;
+    WsCallbacks cbs;
+    cbs.on_open = [&](std::string_view proto) {
+      EXPECT_EQ(proto, "iroh-relay-v3");
+      // Schedule writes from a timer callback (outside on_socket_event) after
+      // the server sends RST, exercising NonBlockingStream::write() self-pinning.
+      loop.schedule_after(15, [&]() {
+        const std::vector<uint8_t> chunk(32768, 0xAB);
+        for (int i = 0; i < 8 && conn; ++i) {
+          if (!conn->send_binary(chunk)) break;
+        }
+      });
+    };
+    cbs.on_error = [&](std::string_view) {
+      closed_or_errored = true;
+      conn.reset();
+      loop.stop();
+    };
+    cbs.on_close = [&](uint16_t, std::string_view) {
+      closed_or_errored = true;
+      conn.reset();
+      loop.stop();
+    };
+    conn = ws.connect(std::move(opts), std::move(cbs));
+    loop.schedule_after(1000, [&]() { loop.stop(); });
+    loop.run();
+    srv.join();
+    EXPECT_TRUE(closed_or_errored);
+  }
+}
+
+TEST(NativeTlsSecurityTest, FilteredSystemTrustStoreInitializesAndStartsHandshake) {
+  // IO-3: Verify CreateNativeTlsClientContext(insecure_skip_verify=false)
+  // successfully loads Server-Auth trusted root CAs and initiates a TLS
+  // client handshake (failing cleanly against a non-TLS loopback peer).
+  NativeEventLoop loop;
+  NativeHttpClient http(&loop);
+  LoopbackListener server;
+  ASSERT_TRUE(server.start());
+
+  std::thread srv([&]() {
+    TestRawSocket peer = ::accept(server.fd, nullptr, nullptr);
+    if (peer == kBadRawSocket) return;
+    char client_hello[256];
+    const int n = ::recv(peer, client_hello, sizeof(client_hello), 0);
+    if (n > 0) {
+      const char plain[] = "NOT_TLS\r\n";
+      (void)::send(peer, plain, sizeof(plain) - 1, 0);
+    }
+    CloseRawSocket(peer);
+  });
+
+  HttpRequest req;
+  req.url = "https://127.0.0.1:" + std::to_string(server.port) + "/ping";
+  req.insecure_skip_verify = false;
+  req.timeout_ms = 3000;
+
+  HttpResponse got;
+  bool done = false;
+  http.send(std::move(req), [&](HttpResponse r) {
+    got = std::move(r);
+    done = true;
+    loop.stop();
+  });
+  loop.run();
+  srv.join();
+
+  ASSERT_TRUE(done);
+  EXPECT_EQ(got.error.code, IoErrorCode::kTlsHandshakeFailed);
+  EXPECT_EQ(got.error.message.find("No root CA certificates loaded"),
+            std::string::npos);
+  EXPECT_EQ(got.error.message.find("CertOpenSystemStoreA"),
+            std::string::npos);
 }
 
 }  // namespace

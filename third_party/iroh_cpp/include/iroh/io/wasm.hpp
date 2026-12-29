@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <unordered_set>
 
 #include "iroh/io/event_loop.hpp"
 #include "iroh/io/http_client.hpp"
@@ -28,27 +29,36 @@ class WasmEventLoop final : public EventLoop {
   void poll_once(int timeout_ms) override;
   void run() override;
   void stop() override;
+
+ private:
+  std::shared_ptr<std::unordered_set<uint32_t>> owned_timers_;
 };
 
 // HttpClient backed by JS fetch() + AbortController timeout (browser & Node 22+).
 class WasmHttpClient final : public HttpClient {
  public:
-  WasmHttpClient() = default;
-  ~WasmHttpClient() override = default;
+  WasmHttpClient();
+  ~WasmHttpClient() override;
 
   RequestHandle send(HttpRequest request,
                      std::function<void(HttpResponse)> callback) override;
+
+ private:
+  std::shared_ptr<std::unordered_set<uint32_t>> owned_requests_;
 };
 
 // WebSocketClient backed by JS WebSocket (browser & Node 22+), binaryType="arraybuffer",
 // appending ?token=<percent_encoded> when auth_token is set.
 class WasmWebSocketClient final : public WebSocketClient {
  public:
-  WasmWebSocketClient() = default;
-  ~WasmWebSocketClient() override = default;
+  WasmWebSocketClient();
+  ~WasmWebSocketClient() override;
 
   std::shared_ptr<WebSocketConnection> connect(WsConnectOptions options,
                                                WsCallbacks callbacks) override;
+
+ private:
+  std::shared_ptr<std::unordered_set<uint32_t>> owned_sockets_;
 };
 
 }  // namespace iroh::io
