@@ -10,6 +10,9 @@ namespace detail {
 
 namespace {
 
+constexpr size_t kMaxCachedStoppedStreams = 256;
+constexpr size_t kMaxInitialReadExactReserve = 65536;
+
 quic::StreamError make_closed_stream_error(const ConnectionShared& shared) {
     return quic::StreamError{
         quic::StreamErrorKind::ConnectionClosed,
@@ -116,8 +119,23 @@ void ConnectionShared::attach_quic_callbacks(quic::QuicConnection* qc) {
     qc->set_on_stream_stopped([weak_self](quic::StreamId sid, uint64_t code) {
         if (auto self = weak_self.lock()) {
             auto& st = self->streams[sid];
+            const bool newly_stopped = !st.peer_stop_code.has_value();
             st.peer_stop_code = code;
             st.stopped_notified = true;
+            if (newly_stopped) {
+                self->stopped_stream_order.push_back(sid);
+                while (self->stopped_stream_order.size() > kMaxCachedStoppedStreams) {
+                    const quic::StreamId oldest = self->stopped_stream_order.front();
+                    self->stopped_stream_order.pop_front();
+                    auto oit = self->streams.find(oldest);
+                    if (oit != self->streams.end() &&
+                        oit->second.reads.empty() && oit->second.writes.empty() &&
+                        oit->second.stopped_waiters.empty() &&
+                        !oit->second.pumping_reads && !oit->second.pumping_writes) {
+                        self->streams.erase(oit);
+                    }
+                }
+            }
             auto waiters = std::move(st.stopped_waiters);
             st.stopped_waiters.clear();
             if (auto c = self->core.lock(); c && c->loop && !waiters.empty()) {
@@ -146,7 +164,64 @@ void ConnectionShared::attach_quic_callbacks(quic::QuicConnection* qc) {
     });
 }
 
+bool ConnectionShared::run_after_handshake_hooks(const std::shared_ptr<EndpointCore>& c,
+                                                 quic::QuicConnection* live_qc) {
+    auto self = shared_from_this();
+    if (hook_rejected || closed) {
+        return false;
+    }
+    if (after_handshake_hooks_passed) {
+        return true;
+    }
+    if (c && !c->hooks.empty()) {
+        Connection view(self);
+        auto hooks_copy = c->hooks;
+        for (const auto& hook : hooks_copy) {
+            if (!hook) {
+                continue;
+            }
+            AfterHandshakeOutcome outcome = hook->after_handshake(view);
+            if (outcome.is_rejected()) {
+                c->metrics.connections_rejected_by_hook++;
+                if (!self->closed) {
+                    c->metrics.connections_closed++;
+                }
+                self->hook_rejected = true;
+                self->hook_reject_message =
+                    outcome.reason.empty()
+                        ? "Connection rejected by after_handshake hook"
+                        : std::string(outcome.reason.begin(), outcome.reason.end());
+                self->closed = true;
+                self->close_reason = quic::CloseReason{
+                    quic::CloseKind::LocallyClosed,
+                    outcome.error_code,
+                    0,
+                    self->hook_reject_message,
+                    true,
+                };
+                if (live_qc) {
+                    // Detach on_closed so qc->close() does not fire user callbacks before
+                    // pump_tx() transmits APPLICATION_CLOSE.
+                    live_qc->set_on_closed(nullptr);
+                    live_qc->close(outcome.error_code, self->close_reason.reason);
+                }
+                c->pump_tx();
+                c->reschedule_quic_timer();
+                self->deliver_close_notifications();
+                return false;
+            }
+            // Re-check closed in case the hook closed the connection or endpoint directly.
+            if (self->closed || self->hook_rejected) {
+                return false;
+            }
+        }
+    }
+    after_handshake_hooks_passed = true;
+    return true;
+}
+
 void ConnectionShared::on_handshake_completed() {
+    auto self_pin = shared_from_this();
     if (handshake_completed_seen || established || closed) {
         return;
     }
@@ -158,7 +233,7 @@ void ConnectionShared::on_handshake_completed() {
     // Defer after_handshake hooks and handshake_waiters onto the EventLoop so callers never
     // re-enter ngtcp2 from inside ngtcp2_conn_read_pkt() and immediate close() emits a proper
     // 1-RTT APPLICATION_CLOSE (RFC 9000 §10.2.3) after server HANDSHAKE_DONE is sent.
-    auto run_post_handshake = [self = shared_from_this()]() {
+    auto run_post_handshake = [self = std::move(self_pin)]() {
         if (self->closed || self->established) {
             return;
         }
@@ -166,64 +241,11 @@ void ConnectionShared::on_handshake_completed() {
         quic::QuicConnection* live_qc = self->find_quic_conn(c);
         self->refresh_cached_info(live_qc);
 
-        // Run EndpointHooks::after_handshake in registration order.
-        if (c && !c->hooks.empty()) {
-            Connection view(self);
-            auto hooks_copy = c->hooks;
-            for (const auto& hook : hooks_copy) {
-                if (!hook) {
-                    continue;
-                }
-                AfterHandshakeOutcome outcome = hook->after_handshake(view);
-                if (outcome.is_rejected()) {
-                    c->metrics.connections_rejected_by_hook++;
-                    c->metrics.connections_closed++;
-                    self->hook_rejected = true;
-                    self->hook_reject_message =
-                        outcome.reason.empty()
-                            ? "Connection rejected by after_handshake hook"
-                            : std::string(outcome.reason.begin(), outcome.reason.end());
-                    self->closed = true;
-                    self->close_reason = quic::CloseReason{
-                        quic::CloseKind::LocallyClosed,
-                        outcome.error_code,
-                        0,
-                        self->hook_reject_message,
-                        true,
-                    };
-                    if (live_qc) {
-                        // Detach on_closed so qc->close() does not fire user callbacks before
-                        // pump_tx() transmits APPLICATION_CLOSE.
-                        live_qc->set_on_closed(nullptr);
-                        live_qc->close(outcome.error_code, self->close_reason.reason);
-                    }
-                    c->pump_tx();
-                    c->reschedule_quic_timer();
-
-                    auto h_waiters = std::move(self->handshake_waiters);
-                    self->handshake_waiters.clear();
-                    auto z_waiters = std::move(self->zero_rtt_waiters);
-                    self->zero_rtt_waiters.clear();
-
-                    ConnectError err{
-                        ConnectErrorKind::HookRejected,
-                        self->hook_reject_message,
-                        self->close_reason,
-                    };
-                    for (auto& fn : h_waiters) {
-                        if (fn) {
-                            fn(Result<Connection, ConnectError>::err(err));
-                        }
-                    }
-                    for (auto& fn : z_waiters) {
-                        if (fn) {
-                            fn(Result<Connection, ConnectError>::err(err));
-                        }
-                    }
-                    self->fail_all_pending_on_close();
-                    return;
-                }
-            }
+        if (!self->run_after_handshake_hooks(c, live_qc)) {
+            return;
+        }
+        if (self->closed || self->hook_rejected) {
+            return;
         }
 
         self->established = true;
@@ -253,6 +275,7 @@ void ConnectionShared::on_handshake_completed() {
 }
 
 void ConnectionShared::on_closed(const quic::CloseReason& reason) {
+    auto self = shared_from_this();
     std::shared_ptr<EndpointCore> locked_core;
     quic::QuicConnection* qc = find_quic_conn(locked_core);
     refresh_cached_info(qc);
@@ -267,6 +290,20 @@ void ConnectionShared::on_closed(const quic::CloseReason& reason) {
         locked_core->metrics.connections_closed++;
     }
 
+    // Defer user callback fanout onto the EventLoop so callbacks never re-enter
+    // ngtcp2_conn_read_pkt / poll_transmit / handle_expiry or mutate stream deques mid-pump.
+    if (locked_core && locked_core->loop) {
+        locked_core->loop->post([self = std::move(self)]() {
+            self->deliver_close_notifications();
+        });
+    } else {
+        deliver_close_notifications();
+    }
+}
+
+void ConnectionShared::deliver_close_notifications() {
+    auto self = shared_from_this();
+
     auto h_waiters = std::move(handshake_waiters);
     handshake_waiters.clear();
     auto z_waiters = std::move(zero_rtt_waiters);
@@ -275,8 +312,10 @@ void ConnectionShared::on_closed(const quic::CloseReason& reason) {
     if (!h_waiters.empty() || !z_waiters.empty()) {
         ConnectError err{
             hook_rejected ? ConnectErrorKind::HookRejected : ConnectErrorKind::ConnectionFailed,
-            close_reason.reason.empty() ? "Connection closed before handshake completed"
-                                        : close_reason.reason,
+            hook_rejected
+                ? hook_reject_message
+                : (close_reason.reason.empty() ? "Connection closed before handshake completed"
+                                               : close_reason.reason),
             close_reason,
         };
         for (auto& fn : h_waiters) {
@@ -294,7 +333,23 @@ void ConnectionShared::on_closed(const quic::CloseReason& reason) {
     fail_all_pending_on_close();
 }
 
+void ConnectionShared::maybe_erase_stream_state(quic::StreamId id) {
+    auto it = streams.find(id);
+    if (it == streams.end()) {
+        return;
+    }
+    const auto& st = it->second;
+    if (st.pumping_reads || st.pumping_writes || !st.reads.empty() || !st.writes.empty() ||
+        !st.stopped_waiters.empty()) {
+        return;
+    }
+    if (!st.peer_stop_code.has_value()) {
+        streams.erase(it);
+    }
+}
+
 void ConnectionShared::fail_all_pending_on_close() {
+    auto self = shared_from_this();
     const auto stream_err = make_closed_stream_error(*this);
 
     // Notify accept_bi / accept_uni waiters.
@@ -359,6 +414,7 @@ void ConnectionShared::fail_all_pending_on_close() {
                 fn(stop_code);
             }
         }
+        maybe_erase_stream_state(sid);
     }
 
     // Notify connection closed waiters.
@@ -399,6 +455,38 @@ void ConnectionShared::post_pump_writes(quic::StreamId id) {
 }
 
 void ConnectionShared::pump_stream_reads(quic::StreamId id) {
+    auto self = shared_from_this();
+    {
+        auto it = streams.find(id);
+        if (it == streams.end() || it->second.reads.empty()) {
+            maybe_erase_stream_state(id);
+            return;
+        }
+        if (it->second.pumping_reads) {
+            it->second.reads_dirty = true;
+            return;
+        }
+        it->second.pumping_reads = true;
+    }
+
+    struct ReadPumpGuard {
+        ConnectionShared* self;
+        quic::StreamId sid;
+        ~ReadPumpGuard() {
+            auto it = self->streams.find(sid);
+            if (it != self->streams.end()) {
+                it->second.pumping_reads = false;
+                const bool dirty = it->second.reads_dirty;
+                it->second.reads_dirty = false;
+                if (dirty && !it->second.reads.empty()) {
+                    self->post_pump_reads(sid);
+                } else {
+                    self->maybe_erase_stream_state(sid);
+                }
+            }
+        }
+    } guard{this, id};
+
     for (;;) {
         auto it = streams.find(id);
         if (it == streams.end() || it->second.reads.empty()) {
@@ -408,10 +496,8 @@ void ConnectionShared::pump_stream_reads(quic::StreamId id) {
         std::shared_ptr<EndpointCore> locked_core;
         quic::QuicConnection* qc = find_quic_conn(locked_core);
 
-        PendingReadOp& op = it->second.reads.front();
-
         if (!qc) {
-            auto completed = std::move(op);
+            auto completed = std::move(it->second.reads.front());
             it->second.reads.pop_front();
             const auto err = make_closed_stream_error(*this);
             if (completed.mode == PendingReadOp::Mode::Once) {
@@ -427,25 +513,30 @@ void ConnectionShared::pump_stream_reads(quic::StreamId id) {
         }
 
         size_t chunk_max = 65536;
-        if (op.mode == PendingReadOp::Mode::Once) {
-            chunk_max = op.limit;
-        } else if (op.mode == PendingReadOp::Mode::Exact) {
-            if (op.accumulated.size() >= op.limit) {
-                auto completed = std::move(op);
-                it->second.reads.pop_front();
-                if (completed.cb_vec) {
-                    completed.cb_vec(
-                        Result<std::vector<uint8_t>, quic::StreamError>::ok(
-                            std::move(completed.accumulated)));
+        {
+            const PendingReadOp& front = it->second.reads.front();
+            if (front.mode == PendingReadOp::Mode::Once) {
+                chunk_max = front.limit;
+            } else if (front.mode == PendingReadOp::Mode::Exact) {
+                if (front.accumulated.size() >= front.limit) {
+                    auto completed = std::move(it->second.reads.front());
+                    it->second.reads.pop_front();
+                    if (completed.cb_vec) {
+                        completed.cb_vec(
+                            Result<std::vector<uint8_t>, quic::StreamError>::ok(
+                                std::move(completed.accumulated)));
+                    }
+                    continue;
                 }
-                continue;
+                chunk_max = front.limit - front.accumulated.size();
+            } else {
+                // Mode::ToEnd: read up to remaining + 1 byte without overflowing when limit == SIZE_MAX.
+                const size_t rem =
+                    front.limit >= front.accumulated.size()
+                        ? (front.limit - front.accumulated.size())
+                        : 0;
+                chunk_max = (rem >= 65536) ? 65536 : (rem + 1);
             }
-            chunk_max = op.limit - op.accumulated.size();
-        } else {
-            // Mode::ToEnd: read up to remaining + 1 byte without overflowing when limit == SIZE_MAX.
-            const size_t rem =
-                op.limit >= op.accumulated.size() ? (op.limit - op.accumulated.size()) : 0;
-            chunk_max = (rem >= 65536) ? 65536 : (rem + 1);
         }
 
         auto res = qc->stream_read(id, chunk_max);
@@ -454,8 +545,14 @@ void ConnectionShared::pump_stream_reads(quic::StreamId id) {
             locked_core->reschedule_quic_timer();
         }
 
+        // Re-lookup stream/queue after pump_tx() so no reference into reads is ever held across TX.
+        it = streams.find(id);
+        if (it == streams.end() || it->second.reads.empty()) {
+            return;
+        }
+
         if (res.is_err()) {
-            auto completed = std::move(op);
+            auto completed = std::move(it->second.reads.front());
             it->second.reads.pop_front();
             if (completed.mode == PendingReadOp::Mode::Once) {
                 if (completed.cb_once) {
@@ -472,11 +569,13 @@ void ConnectionShared::pump_stream_reads(quic::StreamId id) {
         }
 
         auto chunk = std::move(res.value());
-        const bool conn_dead = closed || is_quic_conn_closing_or_closed(qc);
+        std::shared_ptr<EndpointCore> post_core;
+        quic::QuicConnection* post_qc = find_quic_conn(post_core);
+        const bool conn_dead = closed || is_quic_conn_closing_or_closed(post_qc);
 
         if (chunk.data.empty() && !chunk.fin) {
             if (conn_dead) {
-                auto completed = std::move(op);
+                auto completed = std::move(it->second.reads.front());
                 it->second.reads.pop_front();
                 const auto err = make_closed_stream_error(*this);
                 if (completed.mode == PendingReadOp::Mode::Once) {
@@ -496,6 +595,7 @@ void ConnectionShared::pump_stream_reads(quic::StreamId id) {
             return;
         }
 
+        PendingReadOp& op = it->second.reads.front();
         if (op.mode == PendingReadOp::Mode::Once) {
             auto completed = std::move(op);
             it->second.reads.pop_front();
@@ -566,6 +666,38 @@ void ConnectionShared::pump_stream_reads(quic::StreamId id) {
 }
 
 void ConnectionShared::pump_stream_writes(quic::StreamId id) {
+    auto self = shared_from_this();
+    {
+        auto it = streams.find(id);
+        if (it == streams.end() || it->second.writes.empty()) {
+            maybe_erase_stream_state(id);
+            return;
+        }
+        if (it->second.pumping_writes) {
+            it->second.writes_dirty = true;
+            return;
+        }
+        it->second.pumping_writes = true;
+    }
+
+    struct WritePumpGuard {
+        ConnectionShared* self;
+        quic::StreamId sid;
+        ~WritePumpGuard() {
+            auto it = self->streams.find(sid);
+            if (it != self->streams.end()) {
+                it->second.pumping_writes = false;
+                const bool dirty = it->second.writes_dirty;
+                it->second.writes_dirty = false;
+                if (dirty && !it->second.writes.empty()) {
+                    self->post_pump_writes(sid);
+                } else {
+                    self->maybe_erase_stream_state(sid);
+                }
+            }
+        }
+    } guard{this, id};
+
     for (;;) {
         auto it = streams.find(id);
         if (it == streams.end() || it->second.writes.empty()) {
@@ -575,10 +707,8 @@ void ConnectionShared::pump_stream_writes(quic::StreamId id) {
         std::shared_ptr<EndpointCore> locked_core;
         quic::QuicConnection* qc = find_quic_conn(locked_core);
 
-        PendingWriteOp& op = it->second.writes.front();
-
         if (!qc || closed || is_quic_conn_closing_or_closed(qc)) {
-            auto completed = std::move(op);
+            auto completed = std::move(it->second.writes.front());
             it->second.writes.pop_front();
             if (completed.cb) {
                 completed.cb(Result<void, quic::StreamError>::err(
@@ -587,8 +717,8 @@ void ConnectionShared::pump_stream_writes(quic::StreamId id) {
             continue;
         }
 
-        if (op.offset >= op.data.size()) {
-            auto completed = std::move(op);
+        if (it->second.writes.front().offset >= it->second.writes.front().data.size()) {
+            auto completed = std::move(it->second.writes.front());
             it->second.writes.pop_front();
             if (completed.cb) {
                 completed.cb(Result<void, quic::StreamError>::ok());
@@ -596,15 +726,22 @@ void ConnectionShared::pump_stream_writes(quic::StreamId id) {
             continue;
         }
 
-        const auto remaining = std::span<const uint8_t>(op.data).subspan(op.offset);
+        const auto remaining = std::span<const uint8_t>(it->second.writes.front().data)
+                                   .subspan(it->second.writes.front().offset);
         auto res = qc->stream_write(id, remaining);
         if (locked_core) {
             locked_core->pump_tx();
             locked_core->reschedule_quic_timer();
         }
 
+        // Re-lookup stream/queue after pump_tx() so no reference into writes is held across TX.
+        it = streams.find(id);
+        if (it == streams.end() || it->second.writes.empty()) {
+            return;
+        }
+
         if (res.is_err()) {
-            auto completed = std::move(op);
+            auto completed = std::move(it->second.writes.front());
             it->second.writes.pop_front();
             if (completed.cb) {
                 completed.cb(Result<void, quic::StreamError>::err(res.error()));
@@ -618,6 +755,7 @@ void ConnectionShared::pump_stream_writes(quic::StreamId id) {
             return;
         }
 
+        PendingWriteOp& op = it->second.writes.front();
         op.offset += written;
         if (op.offset >= op.data.size()) {
             auto completed = std::move(op);
@@ -630,6 +768,7 @@ void ConnectionShared::pump_stream_writes(quic::StreamId id) {
 }
 
 void ConnectionShared::pump_accept_bi() {
+    auto self = shared_from_this();
     while (!accept_bi_waiters.empty()) {
         std::shared_ptr<EndpointCore> locked_core;
         quic::QuicConnection* qc = find_quic_conn(locked_core);
@@ -650,13 +789,14 @@ void ConnectionShared::pump_accept_bi() {
         accept_bi_waiters.pop_front();
         if (fn) {
             fn(Result<std::pair<SendStream, RecvStream>, quic::StreamError>::ok(
-                std::make_pair(SendStream(shared_from_this(), *sid),
-                               RecvStream(shared_from_this(), *sid))));
+                std::make_pair(SendStream(self, *sid),
+                               RecvStream(self, *sid))));
         }
     }
 }
 
 void ConnectionShared::pump_accept_uni() {
+    auto self = shared_from_this();
     while (!accept_uni_waiters.empty()) {
         std::shared_ptr<EndpointCore> locked_core;
         quic::QuicConnection* qc = find_quic_conn(locked_core);
@@ -675,12 +815,13 @@ void ConnectionShared::pump_accept_uni() {
         auto fn = std::move(accept_uni_waiters.front());
         accept_uni_waiters.pop_front();
         if (fn) {
-            fn(Result<RecvStream, quic::StreamError>::ok(RecvStream(shared_from_this(), *sid)));
+            fn(Result<RecvStream, quic::StreamError>::ok(RecvStream(self, *sid)));
         }
     }
 }
 
 void ConnectionShared::pump_datagrams() {
+    auto self = shared_from_this();
     while (!datagram_waiters.empty()) {
         std::shared_ptr<EndpointCore> locked_core;
         quic::QuicConnection* qc = find_quic_conn(locked_core);
@@ -737,19 +878,21 @@ Result<size_t, quic::StreamError> SendStream::write(std::span<const uint8_t> dat
 
 void SendStream::write_all(std::vector<uint8_t> data,
                            std::function<void(Result<void, quic::StreamError>)> cb) {
-    if (!conn_ || id_ < 0) {
+    auto conn = conn_;
+    const quic::StreamId sid = id_;
+    if (!conn || sid < 0) {
         if (cb) {
             cb(Result<void, quic::StreamError>::err(
                 quic::StreamError{quic::StreamErrorKind::NotFound, 0, "Invalid stream"}));
         }
         return;
     }
-    conn_->streams[id_].writes.push_back(detail::PendingWriteOp{
+    conn->streams[sid].writes.push_back(detail::PendingWriteOp{
         std::move(data),
         0,
         std::move(cb),
     });
-    conn_->post_pump_writes(id_);
+    conn->post_pump_writes(sid);
 }
 
 void SendStream::write_all(std::string_view data,
@@ -800,21 +943,24 @@ void SendStream::on_stopped(std::function<void(std::optional<uint64_t>)> cb) {
     if (!cb) {
         return;
     }
-    if (!conn_ || id_ < 0) {
+    auto conn = conn_;
+    const quic::StreamId sid = id_;
+    if (!conn || sid < 0) {
         cb(std::nullopt);
         return;
     }
-    auto& st = conn_->streams[id_];
-    if (st.peer_stop_code.has_value() || conn_->closed) {
-        const auto code = st.peer_stop_code;
-        if (auto c = conn_->core.lock(); c && c->loop) {
-            c->loop->post([cb = std::move(cb), code]() mutable { cb(code); });
+    auto it = conn->streams.find(sid);
+    const std::optional<uint64_t> existing_code =
+        (it != conn->streams.end()) ? it->second.peer_stop_code : std::nullopt;
+    if (existing_code.has_value() || conn->closed) {
+        if (auto c = conn->core.lock(); c && c->loop) {
+            c->loop->post([cb = std::move(cb), existing_code]() mutable { cb(existing_code); });
         } else {
-            cb(code);
+            cb(existing_code);
         }
         return;
     }
-    st.stopped_waiters.push_back(std::move(cb));
+    conn->streams[sid].stopped_waiters.push_back(std::move(cb));
 }
 
 // --- RecvStream ---
@@ -824,7 +970,9 @@ RecvStream::RecvStream(std::shared_ptr<detail::ConnectionShared> conn, quic::Str
 
 void RecvStream::read(size_t max_bytes,
                       std::function<void(Result<quic::StreamReadResult, quic::StreamError>)> cb) {
-    if (!conn_ || id_ < 0) {
+    auto conn = conn_;
+    const quic::StreamId sid = id_;
+    if (!conn || sid < 0) {
         if (cb) {
             cb(Result<quic::StreamReadResult, quic::StreamError>::err(
                 quic::StreamError{quic::StreamErrorKind::NotFound, 0, "Invalid stream"}));
@@ -835,13 +983,15 @@ void RecvStream::read(size_t max_bytes,
     op.mode = detail::PendingReadOp::Mode::Once;
     op.limit = max_bytes;
     op.cb_once = std::move(cb);
-    conn_->streams[id_].reads.push_back(std::move(op));
-    conn_->post_pump_reads(id_);
+    conn->streams[sid].reads.push_back(std::move(op));
+    conn->post_pump_reads(sid);
 }
 
 void RecvStream::read_exact(size_t num_bytes,
                             std::function<void(Result<std::vector<uint8_t>, quic::StreamError>)> cb) {
-    if (!conn_ || id_ < 0) {
+    auto conn = conn_;
+    const quic::StreamId sid = id_;
+    if (!conn || sid < 0) {
         if (cb) {
             cb(Result<std::vector<uint8_t>, quic::StreamError>::err(
                 quic::StreamError{quic::StreamErrorKind::NotFound, 0, "Invalid stream"}));
@@ -851,15 +1001,18 @@ void RecvStream::read_exact(size_t num_bytes,
     detail::PendingReadOp op;
     op.mode = detail::PendingReadOp::Mode::Exact;
     op.limit = num_bytes;
-    op.accumulated.reserve(num_bytes);
+    // Cap upfront allocation to prevent OOM amplification before payload bytes arrive (EP-6).
+    op.accumulated.reserve(std::min<size_t>(num_bytes, detail::kMaxInitialReadExactReserve));
     op.cb_vec = std::move(cb);
-    conn_->streams[id_].reads.push_back(std::move(op));
-    conn_->post_pump_reads(id_);
+    conn->streams[sid].reads.push_back(std::move(op));
+    conn->post_pump_reads(sid);
 }
 
 void RecvStream::read_to_end(size_t max_len,
                              std::function<void(Result<std::vector<uint8_t>, quic::StreamError>)> cb) {
-    if (!conn_ || id_ < 0) {
+    auto conn = conn_;
+    const quic::StreamId sid = id_;
+    if (!conn || sid < 0) {
         if (cb) {
             cb(Result<std::vector<uint8_t>, quic::StreamError>::err(
                 quic::StreamError{quic::StreamErrorKind::NotFound, 0, "Invalid stream"}));
@@ -870,8 +1023,8 @@ void RecvStream::read_to_end(size_t max_len,
     op.mode = detail::PendingReadOp::Mode::ToEnd;
     op.limit = max_len;
     op.cb_vec = std::move(cb);
-    conn_->streams[id_].reads.push_back(std::move(op));
-    conn_->post_pump_reads(id_);
+    conn->streams[sid].reads.push_back(std::move(op));
+    conn->post_pump_reads(sid);
 }
 
 Result<void, quic::StreamError> RecvStream::stop(uint64_t app_error_code) {
@@ -1126,21 +1279,22 @@ void Connection::accept_bi(
     if (!cb) {
         return;
     }
-    if (!shared_) {
+    auto shared = shared_;
+    if (!shared) {
         cb(Result<std::pair<SendStream, RecvStream>, quic::StreamError>::err(
             quic::StreamError{quic::StreamErrorKind::ConnectionClosed, 0, "Invalid connection"}));
         return;
     }
-    shared_->accept_bi_waiters.push_back(std::move(cb));
-    std::weak_ptr<detail::ConnectionShared> weak_self = shared_;
-    if (auto c = shared_->core.lock(); c && c->loop) {
+    shared->accept_bi_waiters.push_back(std::move(cb));
+    std::weak_ptr<detail::ConnectionShared> weak_self = shared;
+    if (auto c = shared->core.lock(); c && c->loop) {
         c->loop->post([weak_self]() {
             if (auto s = weak_self.lock()) {
                 s->pump_accept_bi();
             }
         });
     } else {
-        shared_->pump_accept_bi();
+        shared->pump_accept_bi();
     }
 }
 
@@ -1174,21 +1328,22 @@ void Connection::accept_uni(std::function<void(Result<RecvStream, quic::StreamEr
     if (!cb) {
         return;
     }
-    if (!shared_) {
+    auto shared = shared_;
+    if (!shared) {
         cb(Result<RecvStream, quic::StreamError>::err(
             quic::StreamError{quic::StreamErrorKind::ConnectionClosed, 0, "Invalid connection"}));
         return;
     }
-    shared_->accept_uni_waiters.push_back(std::move(cb));
-    std::weak_ptr<detail::ConnectionShared> weak_self = shared_;
-    if (auto c = shared_->core.lock(); c && c->loop) {
+    shared->accept_uni_waiters.push_back(std::move(cb));
+    std::weak_ptr<detail::ConnectionShared> weak_self = shared;
+    if (auto c = shared->core.lock(); c && c->loop) {
         c->loop->post([weak_self]() {
             if (auto s = weak_self.lock()) {
                 s->pump_accept_uni();
             }
         });
     } else {
-        shared_->pump_accept_uni();
+        shared->pump_accept_uni();
     }
 }
 
@@ -1216,21 +1371,22 @@ void Connection::read_datagram(
     if (!cb) {
         return;
     }
-    if (!shared_) {
+    auto shared = shared_;
+    if (!shared) {
         cb(Result<std::vector<uint8_t>, quic::DatagramError>::err(
             quic::DatagramError{quic::DatagramErrorKind::ConnectionClosed, "Invalid connection"}));
         return;
     }
-    shared_->datagram_waiters.push_back(std::move(cb));
-    std::weak_ptr<detail::ConnectionShared> weak_self = shared_;
-    if (auto c = shared_->core.lock(); c && c->loop) {
+    shared->datagram_waiters.push_back(std::move(cb));
+    std::weak_ptr<detail::ConnectionShared> weak_self = shared;
+    if (auto c = shared->core.lock(); c && c->loop) {
         c->loop->post([weak_self]() {
             if (auto s = weak_self.lock()) {
                 s->pump_datagrams();
             }
         });
     } else {
-        shared_->pump_datagrams();
+        shared->pump_datagrams();
     }
 }
 
@@ -1246,11 +1402,12 @@ std::optional<size_t> Connection::max_datagram_size() const noexcept {
 }
 
 void Connection::close(uint64_t app_error_code, std::string_view reason) {
-    if (!shared_ || shared_->closed) {
+    auto shared = shared_;
+    if (!shared || shared->closed) {
         return;
     }
-    shared_->closed = true;
-    shared_->close_reason = quic::CloseReason{
+    shared->closed = true;
+    shared->close_reason = quic::CloseReason{
         quic::CloseKind::LocallyClosed,
         app_error_code,
         0,
@@ -1259,7 +1416,7 @@ void Connection::close(uint64_t app_error_code, std::string_view reason) {
     };
 
     std::shared_ptr<detail::EndpointCore> locked_core;
-    auto* qc = shared_->find_quic_conn(locked_core);
+    auto* qc = shared->find_quic_conn(locked_core);
     if (locked_core) {
         locked_core->metrics.connections_closed++;
     }
@@ -1267,33 +1424,34 @@ void Connection::close(uint64_t app_error_code, std::string_view reason) {
         // Detach on_closed so qc->close() does not fire user callbacks before pump_tx()
         // transmits APPLICATION_CLOSE; pass owned std::string storage in close_reason.reason.
         qc->set_on_closed(nullptr);
-        qc->close(app_error_code, shared_->close_reason.reason);
+        qc->close(app_error_code, shared->close_reason.reason);
     }
     if (locked_core) {
         locked_core->pump_tx();
         locked_core->reschedule_quic_timer();
     }
-    shared_->fail_all_pending_on_close();
+    shared->deliver_close_notifications();
 }
 
 void Connection::on_closed(std::function<void(const quic::CloseReason&)> cb) {
     if (!cb) {
         return;
     }
-    if (!shared_) {
+    auto shared = shared_;
+    if (!shared) {
         cb(quic::CloseReason{quic::CloseKind::LocallyClosed, 0, 0, "Invalid connection", true});
         return;
     }
-    if (shared_->closed) {
-        const auto reason = shared_->close_reason;
-        if (auto c = shared_->core.lock(); c && c->loop) {
+    if (shared->closed) {
+        const auto reason = shared->close_reason;
+        if (auto c = shared->core.lock(); c && c->loop) {
             c->loop->post([cb = std::move(cb), reason]() mutable { cb(reason); });
         } else {
             cb(reason);
         }
         return;
     }
-    shared_->close_waiters.push_back(std::move(cb));
+    shared->close_waiters.push_back(std::move(cb));
 }
 
 // --- Incoming ---
@@ -1371,34 +1529,111 @@ void Incoming::accept_0rtt(std::function<void(Result<Connection, ConnectError>)>
             ConnectError{ConnectErrorKind::ConnectionFailed, "Invalid incoming connection", {}}));
         return;
     }
-    std::shared_ptr<detail::EndpointCore> locked_core;
-    auto* qc = shared_->find_quic_conn(locked_core);
-    if (!shared_->closed &&
-        (shared_->established || (qc && qc->state() == quic::ConnectionState::ZeroRtt))) {
-        if (locked_core && locked_core->loop) {
-            locked_core->loop->post([cb = std::move(cb), s = shared_]() mutable {
-                cb(Result<Connection, ConnectError>::ok(Connection(std::move(s))));
+    auto deliver_async = [shared = shared_](
+                             std::function<void(Result<Connection, ConnectError>)> fn,
+                             Result<Connection, ConnectError> res) {
+        if (!fn) {
+            return;
+        }
+        if (auto c = shared->core.lock(); c && c->loop) {
+            c->loop->post([fn = std::move(fn), res = std::move(res)]() mutable {
+                fn(std::move(res));
             });
         } else {
-            cb(Result<Connection, ConnectError>::ok(Connection(shared_)));
+            fn(std::move(res));
         }
+    };
+
+    if (shared_->hook_rejected) {
+        deliver_async(std::move(cb), Result<Connection, ConnectError>::err(ConnectError{
+                                         ConnectErrorKind::HookRejected,
+                                         shared_->hook_reject_message,
+                                         shared_->close_reason,
+                                     }));
         return;
     }
     if (shared_->closed) {
-        if (locked_core && locked_core->loop) {
-            locked_core->loop->post([cb = std::move(cb), r = shared_->close_reason]() mutable {
+        deliver_async(std::move(cb),
+                      Result<Connection, ConnectError>::err(ConnectError{
+                          ConnectErrorKind::ConnectionFailed,
+                          shared_->close_reason.reason.empty() ? "Incoming connection closed"
+                                                               : shared_->close_reason.reason,
+                          shared_->close_reason,
+                      }));
+        return;
+    }
+
+    std::shared_ptr<detail::EndpointCore> locked_core;
+    auto* qc = shared_->find_quic_conn(locked_core);
+    // Only allow 0-RTT early acceptance when the peer was cryptographically authenticated via a
+    // verified, single-use PSK session ticket (`is_session_resumed() && remote_id().has_value()`).
+    const bool ready_for_0rtt =
+        shared_->established ||
+        (qc && qc->state() == quic::ConnectionState::ZeroRtt && qc->is_session_resumed() &&
+         qc->remote_id().has_value());
+
+    if (ready_for_0rtt) {
+        auto complete_0rtt = [cb = std::move(cb), s = shared_]() mutable {
+            if (s->hook_rejected) {
+                cb(Result<Connection, ConnectError>::err(ConnectError{
+                    ConnectErrorKind::HookRejected,
+                    s->hook_reject_message,
+                    s->close_reason,
+                }));
+                return;
+            }
+            if (s->closed) {
                 cb(Result<Connection, ConnectError>::err(ConnectError{
                     ConnectErrorKind::ConnectionFailed,
-                    r.reason.empty() ? "Incoming connection closed" : r.reason,
-                    r,
+                    s->close_reason.reason.empty() ? "Incoming connection closed"
+                                                   : s->close_reason.reason,
+                    s->close_reason,
                 }));
-            });
+                return;
+            }
+            std::shared_ptr<detail::EndpointCore> c;
+            quic::QuicConnection* live_qc = s->find_quic_conn(c);
+            s->refresh_cached_info(live_qc);
+
+            const bool still_ready =
+                s->established ||
+                (live_qc && live_qc->state() == quic::ConnectionState::ZeroRtt &&
+                 live_qc->is_session_resumed() && live_qc->remote_id().has_value());
+            if (!still_ready) {
+                // Demoted from ZeroRtt to Connecting (e.g. non-resumed or rejected ticket):
+                // wait for full 1-RTT handshake completion and after_handshake hooks.
+                s->zero_rtt_waiters.push_back(std::move(cb));
+                return;
+            }
+            if (!s->run_after_handshake_hooks(c, live_qc)) {
+                cb(Result<Connection, ConnectError>::err(ConnectError{
+                    s->hook_rejected ? ConnectErrorKind::HookRejected
+                                     : ConnectErrorKind::ConnectionFailed,
+                    s->hook_rejected
+                        ? s->hook_reject_message
+                        : (s->close_reason.reason.empty() ? "Incoming connection closed"
+                                                          : s->close_reason.reason),
+                    s->close_reason,
+                }));
+                return;
+            }
+            if (s->closed || s->hook_rejected) {
+                cb(Result<Connection, ConnectError>::err(ConnectError{
+                    s->hook_rejected ? ConnectErrorKind::HookRejected
+                                     : ConnectErrorKind::ConnectionFailed,
+                    s->close_reason.reason.empty() ? "Incoming connection closed"
+                                                   : s->close_reason.reason,
+                    s->close_reason,
+                }));
+                return;
+            }
+            cb(Result<Connection, ConnectError>::ok(Connection(std::move(s))));
+        };
+
+        if (locked_core && locked_core->loop) {
+            locked_core->loop->post(std::move(complete_0rtt));
         } else {
-            cb(Result<Connection, ConnectError>::err(ConnectError{
-                ConnectErrorKind::ConnectionFailed,
-                "Incoming connection closed",
-                shared_->close_reason,
-            }));
+            complete_0rtt();
         }
         return;
     }

@@ -1,8 +1,12 @@
 #include "iroh/wasm/browser_api.hpp"
 
 #include <emscripten.h>
+#include <openssl/crypto.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <deque>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -24,6 +28,89 @@
 
 namespace {
 
+constexpr int kMaxWasmWriteBytes = 64 * 1024 * 1024;
+constexpr uint32_t kMaxWasmReadToEndBytes = 64U * 1024U * 1024U;
+constexpr int kMaxWasmDatagramBytes = 65535;
+constexpr size_t kMaxPendingAcceptHandshakes = 32;
+constexpr size_t kMaxReadyAcceptConns = 64;
+
+enum class OfficialN0Tier {
+  kNone,
+  kProd,
+  kStaging,
+};
+
+OfficialN0Tier ClassifyOfficialN0Relay(const iroh::base::RelayUrl& url) {
+  if (url.scheme() != "https" && url.scheme() != "wss") {
+    return OfficialN0Tier::kNone;
+  }
+  const std::string_view serialized = url.as_str();
+  const size_t auth_start = url.scheme().size() + 3;
+  const size_t path_slash = serialized.find('/', auth_start);
+  const std::string_view authority =
+      (path_slash == std::string_view::npos)
+          ? serialized.substr(auth_start)
+          : serialized.substr(auth_start, path_slash - auth_start);
+  if (authority.find('@') != std::string_view::npos ||
+      url.query().has_value() || url.fragment().has_value()) {
+    return OfficialN0Tier::kNone;
+  }
+  const auto eff_port = url.port_or_known_default();
+  if (!eff_port.has_value() || *eff_port != 443) {
+    return OfficialN0Tier::kNone;
+  }
+  if (url.path() != "/") {
+    return OfficialN0Tier::kNone;
+  }
+  auto dom_opt = url.domain();
+  if (!dom_opt.has_value()) {
+    return OfficialN0Tier::kNone;
+  }
+  std::string_view host = *dom_opt;
+  if (!host.empty() && host.back() == '.') {
+    host.remove_suffix(1);
+  }
+  if (host.empty() || host.back() == '.') {
+    return OfficialN0Tier::kNone;
+  }
+
+  constexpr std::string_view kProdSuffix = ".relay.n0.iroh.link";
+  constexpr std::string_view kStagingSuffix = ".staging-relay.n0.iroh.link";
+  OfficialN0Tier tier = OfficialN0Tier::kNone;
+  std::string_view prefix;
+  if (host.size() > kStagingSuffix.size() &&
+      host.substr(host.size() - kStagingSuffix.size()) == kStagingSuffix) {
+    tier = OfficialN0Tier::kStaging;
+    prefix = host.substr(0, host.size() - kStagingSuffix.size());
+  } else if (host.size() > kProdSuffix.size() &&
+             host.substr(host.size() - kProdSuffix.size()) == kProdSuffix) {
+    tier = OfficialN0Tier::kProd;
+    prefix = host.substr(0, host.size() - kProdSuffix.size());
+  } else {
+    return OfficialN0Tier::kNone;
+  }
+
+  // Require single-label `<region>-<num>` prefix (no nested subdomain spoofing).
+  const size_t dash = prefix.find('-');
+  if (dash == std::string_view::npos || dash < 2 || dash > 16 ||
+      dash + 1 >= prefix.size() || (prefix.size() - dash - 1) > 4) {
+    return OfficialN0Tier::kNone;
+  }
+  for (size_t i = 0; i < dash; ++i) {
+    const unsigned char c = static_cast<unsigned char>(prefix[i]);
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) {
+      return OfficialN0Tier::kNone;
+    }
+  }
+  for (size_t i = dash + 1; i < prefix.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(prefix[i]);
+    if (!(c >= '0' && c <= '9')) {
+      return OfficialN0Tier::kNone;
+    }
+  }
+  return tier;
+}
+
 // Global single-threaded WASM runtime backing all browser endpoints.
 struct WasmRuntime {
   iroh::io::WasmEventLoop loop;
@@ -37,21 +124,41 @@ struct WasmRuntime {
   struct EndpointSlot {
     iroh::endpoint::Endpoint endpoint;
     std::shared_ptr<iroh::net::PkarrPublisher> pkarr_publisher;
+    bool closing = false;
+    bool accept_pump_running = false;
+    size_t pending_handshakes = 0;
+    std::deque<uint32_t> ready_conns;
+    std::deque<uint32_t> accept_promise_ids;
+    std::vector<uint32_t> online_promise_ids;
+  };
+
+  struct ConnSlot {
+    uint32_t ep_id = 0;
+    iroh::endpoint::Connection conn;
   };
 
   struct BiStreamSlot {
+    uint32_t ep_id = 0;
+    uint32_t conn_id = 0;
     iroh::endpoint::SendStream send;
     iroh::endpoint::RecvStream recv;
   };
 
   std::unordered_map<uint32_t, std::shared_ptr<EndpointSlot>> endpoints;
-  std::unordered_map<uint32_t, iroh::endpoint::Connection> connections;
+  std::unordered_map<uint32_t, ConnSlot> connections;
   std::unordered_map<uint32_t, std::shared_ptr<BiStreamSlot>> bistreams;
 
+  bool handle_in_use(uint32_t id) const {
+    return id == 0 || endpoints.count(id) != 0 || connections.count(id) != 0 ||
+           bistreams.count(id) != 0;
+  }
+
   uint32_t alloc_handle() {
-    uint32_t id = next_handle++;
-    if (id == 0) id = next_handle++;
-    return id;
+    for (uint32_t attempt = 0; attempt < 65536; ++attempt) {
+      uint32_t id = next_handle++;
+      if (!handle_in_use(id)) return id;
+    }
+    return 0;
   }
 };
 
@@ -70,15 +177,17 @@ const char* ReturnScratch(std::string value) {
 // kind: 0 = void, 1 = u32 handle, 2 = bytes (Uint8Array copy), 3 = utf8 string
 EM_JS(void, iroh_wasm_settle_promise,
       (uint32_t promise_id, int ok, int kind, uint32_t val_u32,
-       const char* str_ptr, const uint8_t* bytes_ptr, int bytes_len),
+       const char* str_ptr, const uint8_t* bytes_ptr, uint32_t bytes_len),
       {
         const map = globalThis.__irohWasmPromises;
         if (!map) return;
-        const p = map.get(promise_id);
+        const pid = promise_id >>> 0;
+        const p = map.get(pid);
         if (!p) return;
-        map.delete(promise_id);
+        map.delete(pid);
+        const sptr = str_ptr >>> 0;
         if (!ok) {
-          const msg = str_ptr ? UTF8ToString(str_ptr) : "iroh-wasm error";
+          const msg = sptr ? UTF8ToString(sptr) : "iroh-wasm error";
           p.reject(new Error(msg));
           return;
         }
@@ -87,12 +196,14 @@ EM_JS(void, iroh_wasm_settle_promise,
         } else if (kind === 1) {
           p.resolve(val_u32 >>> 0);
         } else if (kind === 2) {
-          const copy = bytes_len > 0
-                           ? HEAPU8.slice(bytes_ptr, bytes_ptr + bytes_len)
+          const bptr = bytes_ptr >>> 0;
+          const blen = bytes_len >>> 0;
+          const copy = blen > 0
+                           ? HEAPU8.slice(bptr, bptr + blen)
                            : new Uint8Array(0);
           p.resolve(copy);
         } else if (kind === 3) {
-          p.resolve(str_ptr ? UTF8ToString(str_ptr) : "");
+          p.resolve(sptr ? UTF8ToString(sptr) : "");
         } else {
           p.resolve(undefined);
         }
@@ -106,14 +217,131 @@ void ResolveHandle(uint32_t promise_id, uint32_t handle) {
   iroh_wasm_settle_promise(promise_id, 1, 1, handle, nullptr, nullptr, 0);
 }
 
-void ResolveBytes(uint32_t promise_id, std::span<const uint8_t> bytes) {
-  iroh_wasm_settle_promise(promise_id, 1, 2, 0, nullptr,
-                           bytes.empty() ? nullptr : bytes.data(),
-                           static_cast<int>(bytes.size()));
-}
-
 void RejectPromise(uint32_t promise_id, const std::string& msg) {
   iroh_wasm_settle_promise(promise_id, 0, 3, 0, msg.c_str(), nullptr, 0);
+}
+
+void ResolveBytes(uint32_t promise_id, std::span<const uint8_t> bytes) {
+  if (bytes.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    RejectPromise(promise_id, "Payload exceeds maximum WASM byte buffer size");
+    return;
+  }
+  iroh_wasm_settle_promise(promise_id, 1, 2, 0, nullptr,
+                           bytes.empty() ? nullptr : bytes.data(),
+                           static_cast<uint32_t>(bytes.size()));
+}
+
+void SweepEndpointHandles(WasmRuntime& rt, uint32_t ep_id,
+                          const std::shared_ptr<WasmRuntime::EndpointSlot>& slot) {
+  if (slot) {
+    auto online_pids = std::move(slot->online_promise_ids);
+    slot->online_promise_ids.clear();
+    for (uint32_t pid : online_pids) {
+      RejectPromise(pid, "Endpoint closed before coming online");
+    }
+
+    auto accept_pids = std::move(slot->accept_promise_ids);
+    slot->accept_promise_ids.clear();
+    for (uint32_t pid : accept_pids) {
+      RejectPromise(pid, "Endpoint closed while accepting");
+    }
+    slot->ready_conns.clear();
+    slot->accept_pump_running = false;
+  }
+
+  for (auto it = rt.bistreams.begin(); it != rt.bistreams.end();) {
+    if (it->second && it->second->ep_id == ep_id) {
+      it = rt.bistreams.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = rt.connections.begin(); it != rt.connections.end();) {
+    if (it->second.ep_id == ep_id) {
+      if (!it->second.conn.is_closed()) {
+        it->second.conn.close(0, "endpoint_closed");
+      }
+      it = rt.connections.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void PumpEndpointAccept(uint32_t ep_id,
+                        std::weak_ptr<WasmRuntime::EndpointSlot> weak_slot) {
+  auto slot = weak_slot.lock();
+  if (!slot || slot->closing || slot->endpoint.is_closed()) {
+    if (slot) slot->accept_pump_running = false;
+    return;
+  }
+  slot->accept_pump_running = true;
+  slot->endpoint.accept(
+      [ep_id, weak_slot](std::optional<iroh::endpoint::Incoming> incoming) {
+        auto s = weak_slot.lock();
+        if (!s) return;
+        if (!incoming.has_value() || s->closing) {
+          s->accept_pump_running = false;
+          auto pids = std::move(s->accept_promise_ids);
+          s->accept_promise_ids.clear();
+          for (uint32_t pid : pids) {
+            RejectPromise(pid, "Endpoint closed while accepting");
+          }
+          return;
+        }
+
+        // Re-arm immediately so a stalled peer handshake never HOL-blocks
+        // subsequent legitimate incoming connections.
+        PumpEndpointAccept(ep_id, weak_slot);
+
+        if (s->pending_handshakes >= kMaxPendingAcceptHandshakes ||
+            s->ready_conns.size() >= kMaxReadyAcceptConns) {
+          incoming->refuse(0, "accept backlog full");
+          return;
+        }
+
+        ++s->pending_handshakes;
+        incoming->accept(
+            [ep_id, weak_slot](iroh::Result<iroh::endpoint::Connection,
+                                            iroh::endpoint::ConnectError>
+                                   res) {
+              auto locked = weak_slot.lock();
+              if (locked && locked->pending_handshakes > 0) {
+                --locked->pending_handshakes;
+              }
+              if (res.is_err()) {
+                return;
+              }
+              auto& runtime = Runtime();
+              auto ep_it = runtime.endpoints.find(ep_id);
+              if (!locked || locked->closing ||
+                  ep_it == runtime.endpoints.end() ||
+                  ep_it->second.get() != locked.get()) {
+                res.value().close(0, "endpoint_closed");
+                return;
+              }
+              const uint32_t cid = runtime.alloc_handle();
+              if (cid == 0) {
+                res.value().close(0, "handle table exhausted");
+                return;
+              }
+              runtime.connections.emplace(
+                  cid, WasmRuntime::ConnSlot{ep_id, std::move(res.value())});
+              if (!locked->accept_promise_ids.empty()) {
+                const uint32_t pid = locked->accept_promise_ids.front();
+                locked->accept_promise_ids.pop_front();
+                ResolveHandle(pid, cid);
+              } else if (locked->ready_conns.size() < kMaxReadyAcceptConns) {
+                locked->ready_conns.push_back(cid);
+              } else {
+                auto cit = runtime.connections.find(cid);
+                if (cit != runtime.connections.end()) {
+                  cit->second.conn.close(0, "accept backlog full");
+                  runtime.connections.erase(cit);
+                }
+              }
+            });
+      });
 }
 
 }  // namespace
@@ -137,36 +365,87 @@ EMSCRIPTEN_KEEPALIVE uint32_t iroh_wasm_endpoint_bind(const char* config_json) {
     }
   }
 
-  const std::string relay_mode_str = cfg.value("relayMode", "staging");
-  const bool enable_pkarr = cfg.value("enablePkarr", true);
-  const std::string pkarr_mode = cfg.value("pkarrMode", "auto");
+  std::string relay_mode_str = "staging";
+  if (cfg.contains("relayMode")) {
+    if (!cfg["relayMode"].is_string()) {
+      rt.last_error = "Invalid relayMode: expected string";
+      return 0;
+    }
+    relay_mode_str = cfg["relayMode"].get<std::string>();
+  }
+
+  bool enable_pkarr = true;
+  bool enable_pkarr_explicit = false;
+  if (cfg.contains("enablePkarr")) {
+    if (!cfg["enablePkarr"].is_boolean()) {
+      rt.last_error = "Invalid enablePkarr: expected boolean";
+      return 0;
+    }
+    enable_pkarr = cfg["enablePkarr"].get<bool>();
+    enable_pkarr_explicit = true;
+  }
+
+  std::string pkarr_mode = "auto";
+  if (cfg.contains("pkarrMode")) {
+    if (!cfg["pkarrMode"].is_string()) {
+      rt.last_error = "Invalid pkarrMode: expected string";
+      return 0;
+    }
+    pkarr_mode = cfg["pkarrMode"].get<std::string>();
+  }
+  if (pkarr_mode != "auto" && pkarr_mode != "staging" &&
+      pkarr_mode != "prod" && pkarr_mode != "none") {
+    rt.last_error = "Unknown pkarrMode: " + pkarr_mode;
+    return 0;
+  }
 
   // Build manually from Preset::Empty so staging/prod Pkarr URLs match relayMode
   // cleanly inside browsers (where env vars like IROH_FORCE_STAGING_RELAYS do not exist).
   auto builder = iroh::endpoint::Endpoint::builder(iroh::endpoint::Preset::Empty);
   auto secret_key = iroh::base::SecretKey::generate();
-  if (cfg.contains("secretKeyHex") && cfg["secretKeyHex"].is_string()) {
-    auto sk_res = iroh::base::SecretKey::from_str(cfg["secretKeyHex"].get<std::string>());
+  if (cfg.contains("secretKeyHex")) {
+    if (!cfg["secretKeyHex"].is_string()) {
+      rt.last_error = "Invalid secretKeyHex: expected string";
+      return 0;
+    }
+    auto* sk_str = cfg["secretKeyHex"].get_ptr<std::string*>();
+    struct SecretStringCleanseGuard {
+      std::string* s;
+      ~SecretStringCleanseGuard() {
+        if (s != nullptr && !s->empty()) {
+          OPENSSL_cleanse(s->data(), s->size());
+          s->clear();
+        }
+      }
+    } sk_guard{sk_str};
+    auto sk_res = iroh::base::SecretKey::from_str(*sk_str);
     if (sk_res.is_err()) {
       rt.last_error = "Invalid secretKeyHex: " + sk_res.error().message;
       return 0;
     }
-    secret_key = sk_res.value();
+    secret_key = std::move(sk_res.value());
   }
   builder.secret_key(secret_key);
   builder.use_query_token(true);
 
-  if (cfg.contains("alpns") && cfg["alpns"].is_array()) {
+  if (cfg.contains("alpns")) {
+    if (!cfg["alpns"].is_array()) {
+      rt.last_error = "Invalid alpns: expected array of strings";
+      return 0;
+    }
     std::vector<std::vector<uint8_t>> alpns;
     for (const auto& item : cfg["alpns"]) {
-      if (item.is_string()) {
-        const auto s = item.get<std::string>();
-        alpns.emplace_back(s.begin(), s.end());
+      if (!item.is_string()) {
+        rt.last_error = "Invalid alpn entry: expected string";
+        return 0;
       }
+      const auto s = item.get<std::string>();
+      alpns.emplace_back(s.begin(), s.end());
     }
     builder.alpns(std::move(alpns));
   }
 
+  OfficialN0Tier custom_n0_tier = OfficialN0Tier::kNone;
   if (relay_mode_str == "staging") {
     builder.relay_mode(iroh::endpoint::RelayMode::staging());
   } else if (relay_mode_str == "default" || relay_mode_str == "prod") {
@@ -174,17 +453,33 @@ EMSCRIPTEN_KEEPALIVE uint32_t iroh_wasm_endpoint_bind(const char* config_json) {
   } else if (relay_mode_str == "disabled") {
     builder.relay_mode(iroh::endpoint::RelayMode::disabled());
   } else if (relay_mode_str == "custom") {
+    if (!cfg.contains("customRelayUrls") || !cfg["customRelayUrls"].is_array() ||
+        cfg["customRelayUrls"].empty()) {
+      rt.last_error = "custom relayMode requires non-empty customRelayUrls array";
+      return 0;
+    }
     std::vector<iroh::base::RelayUrl> urls;
-    if (cfg.contains("customRelayUrls") && cfg["customRelayUrls"].is_array()) {
-      for (const auto& u : cfg["customRelayUrls"]) {
-        if (!u.is_string()) continue;
-        auto parsed = iroh::base::RelayUrl::parse(u.get<std::string>());
-        if (parsed.is_err()) {
-          rt.last_error = "Invalid customRelayUrl: " + parsed.error().message;
-          return 0;
-        }
-        urls.push_back(std::move(parsed.value()));
+    bool all_prod_n0 = true;
+    bool all_staging_n0 = true;
+    for (const auto& u : cfg["customRelayUrls"]) {
+      if (!u.is_string()) {
+        rt.last_error = "Invalid customRelayUrl: expected string";
+        return 0;
       }
+      auto parsed = iroh::base::RelayUrl::parse(u.get<std::string>());
+      if (parsed.is_err()) {
+        rt.last_error = "Invalid customRelayUrl: " + parsed.error().message;
+        return 0;
+      }
+      const OfficialN0Tier t = ClassifyOfficialN0Relay(parsed.value());
+      if (t != OfficialN0Tier::kProd) all_prod_n0 = false;
+      if (t != OfficialN0Tier::kStaging) all_staging_n0 = false;
+      urls.push_back(std::move(parsed.value()));
+    }
+    if (all_prod_n0) {
+      custom_n0_tier = OfficialN0Tier::kProd;
+    } else if (all_staging_n0) {
+      custom_n0_tier = OfficialN0Tier::kStaging;
     }
     builder.relay_mode(iroh::endpoint::RelayMode::custom_urls(std::move(urls)));
   } else {
@@ -192,11 +487,22 @@ EMSCRIPTEN_KEEPALIVE uint32_t iroh_wasm_endpoint_bind(const char* config_json) {
     return 0;
   }
 
+  // Never auto-publish private/non-n0 custom relay URLs to public dns.iroh.link/pkarr.
+  // For custom non-n0 relays, require explicit enablePkarr: true AND explicit pkarrMode
+  // ("prod" or "staging"); official n0 custom relays still match their tier under "auto".
+  bool should_enable_pkarr = enable_pkarr && pkarr_mode != "none";
+  if (relay_mode_str == "custom" && custom_n0_tier == OfficialN0Tier::kNone) {
+    should_enable_pkarr = enable_pkarr_explicit && enable_pkarr &&
+                          (pkarr_mode == "prod" || pkarr_mode == "staging");
+  }
+
   std::shared_ptr<iroh::net::PkarrPublisher> pkarr_pub;
-  if (enable_pkarr && pkarr_mode != "none") {
+  if (should_enable_pkarr) {
     const bool use_staging_pkarr =
         (pkarr_mode == "staging") ||
-        (pkarr_mode == "auto" && relay_mode_str == "staging");
+        (pkarr_mode == "auto" &&
+         (relay_mode_str == "staging" ||
+          custom_n0_tier == OfficialN0Tier::kStaging));
     auto pub_opts = use_staging_pkarr
                         ? iroh::net::PkarrPublisherOptions::n0_staging()
                         : iroh::net::PkarrPublisherOptions::n0_prod();
@@ -218,6 +524,12 @@ EMSCRIPTEN_KEEPALIVE uint32_t iroh_wasm_endpoint_bind(const char* config_json) {
   }
 
   const uint32_t handle = rt.alloc_handle();
+  if (handle == 0) {
+    ep_res.value().close();
+    if (pkarr_pub) pkarr_pub->stop();
+    rt.last_error = "WASM handle table exhausted";
+    return 0;
+  }
   auto slot = std::make_shared<WasmRuntime::EndpointSlot>();
   slot->endpoint = std::move(ep_res.value());
   slot->pkarr_publisher = std::move(pkarr_pub);
@@ -268,11 +580,22 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_endpoint_online(uint32_t ep_id,
                                                     uint32_t promise_id) {
   auto& rt = Runtime();
   auto it = rt.endpoints.find(ep_id);
-  if (it == rt.endpoints.end()) {
-    RejectPromise(promise_id, "Invalid endpoint handle");
+  if (it == rt.endpoints.end() || it->second->closing) {
+    RejectPromise(promise_id, "Invalid or closing endpoint handle");
     return;
   }
-  it->second->endpoint.online([promise_id]() { ResolveVoid(promise_id); });
+  auto slot = it->second;
+  slot->online_promise_ids.push_back(promise_id);
+  std::weak_ptr<WasmRuntime::EndpointSlot> weak_slot = slot;
+  slot->endpoint.online([weak_slot, promise_id]() {
+    auto s = weak_slot.lock();
+    if (!s) return;
+    auto pid_it = std::find(s->online_promise_ids.begin(),
+                            s->online_promise_ids.end(), promise_id);
+    if (pid_it == s->online_promise_ids.end()) return;
+    s->online_promise_ids.erase(pid_it);
+    ResolveVoid(promise_id);
+  });
 }
 
 EMSCRIPTEN_KEEPALIVE void iroh_wasm_endpoint_connect(uint32_t ep_id,
@@ -281,8 +604,8 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_endpoint_connect(uint32_t ep_id,
                                                      uint32_t promise_id) {
   auto& rt = Runtime();
   auto it = rt.endpoints.find(ep_id);
-  if (it == rt.endpoints.end()) {
-    RejectPromise(promise_id, "Invalid endpoint handle");
+  if (it == rt.endpoints.end() || it->second->closing) {
+    RejectPromise(promise_id, "Invalid or closing endpoint handle");
     return;
   }
   if (peer_id_or_addr == nullptr || alpn == nullptr) {
@@ -318,7 +641,7 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_endpoint_connect(uint32_t ep_id,
 
   it->second->endpoint.connect(
       target_addr, alpn_sv,
-      [promise_id](
+      [ep_id, promise_id](
           iroh::Result<iroh::endpoint::Connection, iroh::endpoint::ConnectError>
               res) {
         if (res.is_err()) {
@@ -326,8 +649,20 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_endpoint_connect(uint32_t ep_id,
           return;
         }
         auto& runtime = Runtime();
+        auto ep_it = runtime.endpoints.find(ep_id);
+        if (ep_it == runtime.endpoints.end() || ep_it->second->closing) {
+          res.value().close(0, "endpoint_closed");
+          RejectPromise(promise_id, "Endpoint closed while connecting");
+          return;
+        }
         const uint32_t cid = runtime.alloc_handle();
-        runtime.connections.emplace(cid, std::move(res.value()));
+        if (cid == 0) {
+          res.value().close(0, "handle table exhausted");
+          RejectPromise(promise_id, "WASM handle table exhausted");
+          return;
+        }
+        runtime.connections.emplace(
+            cid, WasmRuntime::ConnSlot{ep_id, std::move(res.value())});
         ResolveHandle(promise_id, cid);
       });
 }
@@ -336,32 +671,23 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_endpoint_accept(uint32_t ep_id,
                                                     uint32_t promise_id) {
   auto& rt = Runtime();
   auto it = rt.endpoints.find(ep_id);
-  if (it == rt.endpoints.end()) {
-    RejectPromise(promise_id, "Invalid endpoint handle");
+  if (it == rt.endpoints.end() || it->second->closing) {
+    RejectPromise(promise_id, "Invalid or closing endpoint handle");
     return;
   }
-
-  it->second->endpoint.accept(
-      [promise_id](std::optional<iroh::endpoint::Incoming> incoming) {
-        if (!incoming.has_value()) {
-          RejectPromise(promise_id, "Endpoint closed while accepting");
-          return;
-        }
-        incoming->accept(
-            [promise_id](iroh::Result<iroh::endpoint::Connection,
-                                      iroh::endpoint::ConnectError>
-                             res) {
-              if (res.is_err()) {
-                RejectPromise(promise_id,
-                              "incoming accept failed: " + res.error().message);
-                return;
-              }
-              auto& runtime = Runtime();
-              const uint32_t cid = runtime.alloc_handle();
-              runtime.connections.emplace(cid, std::move(res.value()));
-              ResolveHandle(promise_id, cid);
-            });
-      });
+  auto slot = it->second;
+  while (!slot->ready_conns.empty()) {
+    const uint32_t cid = slot->ready_conns.front();
+    slot->ready_conns.pop_front();
+    if (rt.connections.find(cid) != rt.connections.end()) {
+      ResolveHandle(promise_id, cid);
+      return;
+    }
+  }
+  slot->accept_promise_ids.push_back(promise_id);
+  if (!slot->accept_pump_running) {
+    PumpEndpointAccept(ep_id, slot);
+  }
 }
 
 EMSCRIPTEN_KEEPALIVE void iroh_wasm_endpoint_close(uint32_t ep_id,
@@ -373,11 +699,15 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_endpoint_close(uint32_t ep_id,
     return;
   }
   auto slot = it->second;
+  slot->closing = true;
   if (slot->pkarr_publisher) {
     slot->pkarr_publisher->stop();
   }
-  slot->endpoint.close([ep_id, promise_id]() {
-    Runtime().endpoints.erase(ep_id);
+  SweepEndpointHandles(rt, ep_id, slot);
+  slot->endpoint.close([ep_id, slot, promise_id]() {
+    auto& runtime = Runtime();
+    SweepEndpointHandles(runtime, ep_id, slot);
+    runtime.endpoints.erase(ep_id);
     ResolveVoid(promise_id);
   });
 }
@@ -386,18 +716,21 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_endpoint_destroy(uint32_t ep_id) {
   auto& rt = Runtime();
   auto it = rt.endpoints.find(ep_id);
   if (it == rt.endpoints.end()) return;
-  if (it->second->pkarr_publisher) {
-    it->second->pkarr_publisher->stop();
+  auto slot = it->second;
+  slot->closing = true;
+  if (slot->pkarr_publisher) {
+    slot->pkarr_publisher->stop();
   }
-  it->second->endpoint.close();
-  rt.endpoints.erase(it);
+  SweepEndpointHandles(rt, ep_id, slot);
+  slot->endpoint.close();
+  rt.endpoints.erase(ep_id);
 }
 
 EMSCRIPTEN_KEEPALIVE const char* iroh_wasm_conn_remote_id(uint32_t conn_id) {
   auto& rt = Runtime();
   auto it = rt.connections.find(conn_id);
   if (it == rt.connections.end()) return "";
-  auto rid = it->second.try_remote_id();
+  auto rid = it->second.conn.try_remote_id();
   return rid.has_value() ? ReturnScratch(rid->to_string()) : "";
 }
 
@@ -405,7 +738,7 @@ EMSCRIPTEN_KEEPALIVE const char* iroh_wasm_conn_alpn(uint32_t conn_id) {
   auto& rt = Runtime();
   auto it = rt.connections.find(conn_id);
   if (it == rt.connections.end()) return "";
-  const auto bytes = it->second.alpn();
+  const auto bytes = it->second.conn.alpn();
   return ReturnScratch(std::string(bytes.begin(), bytes.end()));
 }
 
@@ -413,7 +746,7 @@ EMSCRIPTEN_KEEPALIVE const char* iroh_wasm_conn_tls_version(uint32_t conn_id) {
   auto& rt = Runtime();
   auto it = rt.connections.find(conn_id);
   if (it == rt.connections.end()) return "";
-  return ReturnScratch(it->second.tls_version());
+  return ReturnScratch(it->second.conn.tls_version());
 }
 
 EMSCRIPTEN_KEEPALIVE const char* iroh_wasm_conn_negotiated_group(
@@ -421,21 +754,21 @@ EMSCRIPTEN_KEEPALIVE const char* iroh_wasm_conn_negotiated_group(
   auto& rt = Runtime();
   auto it = rt.connections.find(conn_id);
   if (it == rt.connections.end()) return "";
-  return ReturnScratch(it->second.negotiated_group());
+  return ReturnScratch(it->second.conn.negotiated_group());
 }
 
 EMSCRIPTEN_KEEPALIVE const char* iroh_wasm_conn_cipher_name(uint32_t conn_id) {
   auto& rt = Runtime();
   auto it = rt.connections.find(conn_id);
   if (it == rt.connections.end()) return "";
-  return ReturnScratch(it->second.cipher_name());
+  return ReturnScratch(it->second.conn.cipher_name());
 }
 
 EMSCRIPTEN_KEEPALIVE int iroh_wasm_conn_is_0rtt_accepted(uint32_t conn_id) {
   auto& rt = Runtime();
   auto it = rt.connections.find(conn_id);
   if (it == rt.connections.end()) return 0;
-  return it->second.is_0rtt_accepted() ? 1 : 0;
+  return it->second.conn.is_0rtt_accepted() ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE uint32_t iroh_wasm_conn_open_bi(uint32_t conn_id) {
@@ -446,13 +779,19 @@ EMSCRIPTEN_KEEPALIVE uint32_t iroh_wasm_conn_open_bi(uint32_t conn_id) {
     rt.last_error = "Invalid connection handle";
     return 0;
   }
-  auto bi_res = it->second.open_bi();
+  auto bi_res = it->second.conn.open_bi();
   if (bi_res.is_err()) {
     rt.last_error = "open_bi failed: " + bi_res.error().message;
     return 0;
   }
   const uint32_t sid = rt.alloc_handle();
+  if (sid == 0) {
+    rt.last_error = "WASM handle table exhausted";
+    return 0;
+  }
   auto slot = std::make_shared<WasmRuntime::BiStreamSlot>();
+  slot->ep_id = it->second.ep_id;
+  slot->conn_id = conn_id;
   slot->send = std::move(bi_res.value().first);
   slot->recv = std::move(bi_res.value().second);
   rt.bistreams.emplace(sid, std::move(slot));
@@ -467,8 +806,9 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_conn_accept_bi(uint32_t conn_id,
     RejectPromise(promise_id, "Invalid connection handle");
     return;
   }
-  it->second.accept_bi(
-      [promise_id](
+  const uint32_t ep_id = it->second.ep_id;
+  it->second.conn.accept_bi(
+      [ep_id, conn_id, promise_id](
           iroh::Result<
               std::pair<iroh::endpoint::SendStream, iroh::endpoint::RecvStream>,
               iroh::quic::StreamError>
@@ -478,8 +818,18 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_conn_accept_bi(uint32_t conn_id,
           return;
         }
         auto& runtime = Runtime();
+        if (runtime.connections.find(conn_id) == runtime.connections.end()) {
+          RejectPromise(promise_id, "Connection destroyed while accepting bi-stream");
+          return;
+        }
         const uint32_t sid = runtime.alloc_handle();
+        if (sid == 0) {
+          RejectPromise(promise_id, "WASM handle table exhausted");
+          return;
+        }
         auto slot = std::make_shared<WasmRuntime::BiStreamSlot>();
+        slot->ep_id = ep_id;
+        slot->conn_id = conn_id;
         slot->send = std::move(res.value().first);
         slot->recv = std::move(res.value().second);
         runtime.bistreams.emplace(sid, std::move(slot));
@@ -497,11 +847,14 @@ EMSCRIPTEN_KEEPALIVE int iroh_wasm_conn_send_datagram(uint32_t conn_id,
     rt.last_error = "Invalid connection handle";
     return 0;
   }
+  if (len < 0 || len > kMaxWasmDatagramBytes || (len > 0 && ptr == nullptr)) {
+    rt.last_error = "Invalid datagram buffer or length";
+    return 0;
+  }
   std::span<const uint8_t> data =
-      (ptr != nullptr && len > 0)
-          ? std::span<const uint8_t>(ptr, static_cast<size_t>(len))
-          : std::span<const uint8_t>{};
-  auto res = it->second.send_datagram(data);
+      (len > 0) ? std::span<const uint8_t>(ptr, static_cast<size_t>(len))
+                : std::span<const uint8_t>{};
+  auto res = it->second.conn.send_datagram(data);
   if (res.is_err()) {
     rt.last_error = "send_datagram failed: " + res.error().message;
     return 0;
@@ -517,7 +870,7 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_conn_read_datagram(uint32_t conn_id,
     RejectPromise(promise_id, "Invalid connection handle");
     return;
   }
-  it->second.read_datagram(
+  it->second.conn.read_datagram(
       [promise_id](
           iroh::Result<std::vector<uint8_t>, iroh::quic::DatagramError> res) {
         if (res.is_err()) {
@@ -535,12 +888,26 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_conn_close(uint32_t conn_id,
   auto& rt = Runtime();
   auto it = rt.connections.find(conn_id);
   if (it == rt.connections.end()) return;
-  it->second.close(app_code, reason != nullptr ? std::string_view(reason)
-                                             : std::string_view{});
+  it->second.conn.close(app_code, reason != nullptr ? std::string_view(reason)
+                                                    : std::string_view{});
 }
 
 EMSCRIPTEN_KEEPALIVE void iroh_wasm_conn_destroy(uint32_t conn_id) {
-  Runtime().connections.erase(conn_id);
+  auto& rt = Runtime();
+  for (auto it = rt.bistreams.begin(); it != rt.bistreams.end();) {
+    if (it->second && it->second->conn_id == conn_id) {
+      it = rt.bistreams.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  auto it = rt.connections.find(conn_id);
+  if (it != rt.connections.end()) {
+    if (!it->second.conn.is_closed()) {
+      it->second.conn.close(0, "destroyed");
+    }
+    rt.connections.erase(it);
+  }
 }
 
 EMSCRIPTEN_KEEPALIVE void iroh_wasm_bistream_write_all(uint32_t stream_id,
@@ -553,8 +920,12 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_bistream_write_all(uint32_t stream_id,
     RejectPromise(promise_id, "Invalid stream handle");
     return;
   }
+  if (len < 0 || len > kMaxWasmWriteBytes || (len > 0 && ptr == nullptr)) {
+    RejectPromise(promise_id, "Invalid write buffer or length");
+    return;
+  }
   std::vector<uint8_t> data;
-  if (ptr != nullptr && len > 0) {
+  if (len > 0) {
     data.assign(ptr, ptr + len);
   }
   it->second->send.write_all(
@@ -591,6 +962,10 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_bistream_read_to_end(uint32_t stream_id,
   auto it = rt.bistreams.find(stream_id);
   if (it == rt.bistreams.end()) {
     RejectPromise(promise_id, "Invalid stream handle");
+    return;
+  }
+  if (max_bytes > kMaxWasmReadToEndBytes) {
+    RejectPromise(promise_id, "read_to_end max_bytes exceeds 64 MiB limit");
     return;
   }
   it->second->recv.read_to_end(

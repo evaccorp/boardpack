@@ -216,10 +216,37 @@ void EndpointCore::pump_tx() {
     }
 }
 
+void EndpointCore::reap_closed() {
+    if (quic_endpoint) {
+        quic_endpoint->reap_closed_connections();
+        // Clean up our strong map entries for already-reaped closed connections.
+        for (auto it = connections.begin(); it != connections.end();) {
+            if (it->second->closed && !quic_endpoint->find_connection(it->first)) {
+                it = connections.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        // Prune already-reaped closed Incoming entries from pending_incoming.
+        for (auto it = pending_incoming.begin(); it != pending_incoming.end();) {
+            const auto& cs = *it;
+            if (!cs || (cs->closed && !quic_endpoint->find_connection(cs->stable_id))) {
+                it = pending_incoming.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (remote_map) {
+        remote_map->cleanup();
+    }
+}
+
 void EndpointCore::reschedule_quic_timer() {
     if (!loop || !quic_endpoint) {
         return;
     }
+    reap_closed();
     if (quic_timer != io::kInvalidTimerId) {
         loop->cancel_timer(quic_timer);
         quic_timer = io::kInvalidTimerId;
@@ -250,15 +277,7 @@ void EndpointCore::reschedule_quic_timer() {
         }
         self->quic_endpoint->handle_expiry(self->now_ns());
         self->pump_tx();
-        self->quic_endpoint->reap_closed_connections();
-        // Clean up our strong map entries for already-reaped closed connections.
-        for (auto it = self->connections.begin(); it != self->connections.end();) {
-            if (it->second->closed && !self->quic_endpoint->find_connection(it->first)) {
-                it = self->connections.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        self->reap_closed();
         self->reschedule_quic_timer();
     });
 }
@@ -278,6 +297,7 @@ void EndpointCore::schedule_drain_relay_recv() {
 }
 
 void EndpointCore::drain_relay_recv() {
+    auto self = shared_from_this();
     if (closed || !relay_transport || !quic_endpoint) {
         return;
     }
@@ -307,6 +327,9 @@ void EndpointCore::drain_relay_recv() {
         processed_any = true;
         const uint64_t ts_ns = now_ns();
         for (size_t i = 0; i < res.count; ++i) {
+            if (closed) {
+                return;
+            }
             const size_t total_len = metas[i].len;
             if (total_len == 0) {
                 continue;
@@ -314,36 +337,73 @@ void EndpointCore::drain_relay_recv() {
             const size_t stride =
                 (metas[i].stride > 0 && metas[i].stride <= total_len) ? metas[i].stride : total_len;
             const auto& info = infos[i];
-            const auto mapped =
-                relay_addr_map.get(RelayPeerKey{info.relay_url, info.remote_endpoint});
-            const auto mapped_sa = mapped.private_socket_addr();
+            const RelayPeerKey relay_key{info.relay_url, info.remote_endpoint};
             const quic::EcnCodepoint ecn = to_quic_ecn(metas[i].ecn);
-
-            if (remote_map) {
-                remote_map->insert_open_path(info.remote_endpoint,
-                                             base::TransportAddr::relay(info.relay_url),
-                                             net::PathSource::connection());
-            }
 
             size_t offset = 0;
             while (offset < total_len) {
+                if (closed) {
+                    return;
+                }
                 const size_t seg_len = std::min(stride, total_len - offset);
                 const auto seg = std::span<const uint8_t>(relay_rx_storage[i].data() + offset,
                                                           seg_len);
                 metrics.recv_datagrams++;
                 metrics.recv_bytes += seg_len;
 
+                const bool had_mapping = relay_addr_map.contains_key(relay_key);
+                if (!had_mapping) {
+                    // Reject syntactically invalid / tiny garbage packets from unmapped peers
+                    // before allocating entries in relay_addr_map or RemoteMap (EP-3).
+                    // RFC 9000 §17.2/17.3: QUIC Fixed Bit (0x40) must be set, short headers are
+                    // at least 21 bytes (1B flags + 16B CID + 1B pn + 16B tag), and QUIC v1
+                    // Initial packets must be >= 1200 bytes (RFC 9000 §14.1).
+                    if (seg_len < 21 || (seg[0] & 0x40U) == 0 ||
+                        ((seg[0] & 0xF0U) == 0xC0U && seg_len < 1200)) {
+                        offset += seg_len;
+                        continue;
+                    }
+                }
+
+                const auto mapped = relay_addr_map.get(relay_key);
+                const auto mapped_sa = mapped.private_socket_addr();
+                const uint64_t accepted_before = metrics.connections_accepted;
+                const uint64_t tx_before = metrics.send_datagrams;
+
                 last_incoming_local_addr = LocalTransportAddr::relay(info.relay_url);
                 last_incoming_remote_addr = base::TransportAddr::relay(info.relay_url);
+                last_incoming_peer_id = info.remote_endpoint;
                 quic_endpoint->handle_packet(mapped_sa, seg, ts_ns, ecn);
+                last_incoming_peer_id.reset();
+                if (closed) {
+                    return;
+                }
+
+                if (!had_mapping) {
+                    pump_tx();
+                    if (closed) {
+                        return;
+                    }
+                    // If the packet produced neither a new connection nor a stateless response
+                    // (e.g., Ignored / unknown-DCID garbage) and no active connections exist,
+                    // evict the speculative mapping immediately so untrusted peers cannot
+                    // pollute relay_addr_map.
+                    if (metrics.connections_accepted == accepted_before &&
+                        metrics.send_datagrams == tx_before && connections.empty()) {
+                        relay_addr_map.remove_by_key(relay_key);
+                    }
+                }
 
                 offset += seg_len;
             }
         }
+        if (closed) {
+            return;
+        }
         pump_tx();
     }
 
-    if (processed_any) {
+    if (processed_any && !closed) {
         reschedule_quic_timer();
     }
 }
@@ -351,17 +411,21 @@ void EndpointCore::drain_relay_recv() {
 void EndpointCore::handle_test_transport_packet(
     const std::shared_ptr<net::TestTransport>& transport,
     net::TestPacket pkt) {
+    auto self = shared_from_this();
     if (closed || !quic_endpoint || pkt.data.empty()) {
         return;
     }
+    const bool had_mapping = custom_addr_map.contains_key(pkt.from);
+    if (!had_mapping) {
+        if (pkt.data.size() < 21 || (pkt.data[0] & 0x40U) == 0 ||
+            ((pkt.data[0] & 0xF0U) == 0xC0U && pkt.data.size() < 1200)) {
+            return;
+        }
+    }
     const auto mapped = custom_addr_map.get(pkt.from);
     const auto mapped_sa = mapped.private_socket_addr();
-
-    if (auto peer_res = net::from_test_custom_addr(pkt.from); peer_res.is_ok() && remote_map) {
-        remote_map->insert_open_path(peer_res.value(),
-                                     base::TransportAddr::custom(pkt.from),
-                                     net::PathSource::connection());
-    }
+    const uint64_t accepted_before = metrics.connections_accepted;
+    const uint64_t tx_before = metrics.send_datagrams;
 
     metrics.recv_datagrams++;
     metrics.recv_bytes += pkt.data.size();
@@ -369,8 +433,24 @@ void EndpointCore::handle_test_transport_packet(
 
     last_incoming_local_addr = LocalTransportAddr::custom(transport->local_addr());
     last_incoming_remote_addr = base::TransportAddr::custom(pkt.from);
+    if (auto peer_res = net::from_test_custom_addr(pkt.from); peer_res.is_ok()) {
+        last_incoming_peer_id = peer_res.value();
+    } else {
+        last_incoming_peer_id.reset();
+    }
     quic_endpoint->handle_packet(mapped_sa, pkt.data, now_ns());
+    last_incoming_peer_id.reset();
+    if (closed) {
+        return;
+    }
     pump_tx();
+    if (closed) {
+        return;
+    }
+    if (!had_mapping && metrics.connections_accepted == accepted_before &&
+        metrics.send_datagrams == tx_before && connections.empty()) {
+        custom_addr_map.remove_by_key(pkt.from);
+    }
     reschedule_quic_timer();
 }
 
@@ -378,6 +458,29 @@ void EndpointCore::on_incoming_quic_connection(quic::QuicConnection* qc) {
     if (!qc || closed) {
         return;
     }
+
+    // Record open path in RemoteMap only after QUIC accepted the incoming connection (EP-3).
+    if (remote_map && last_incoming_peer_id.has_value() && last_incoming_remote_addr.has_value()) {
+        remote_map->insert_open_path(*last_incoming_peer_id, *last_incoming_remote_addr,
+                                     net::PathSource::connection());
+    }
+
+    if (accept_waiters.empty()) {
+        // Prune closed/reaped entries before enforcing kMaxPendingIncoming cap.
+        for (auto it = pending_incoming.begin(); it != pending_incoming.end();) {
+            if (!*it || (*it)->closed) {
+                it = pending_incoming.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (pending_incoming.size() >= kMaxPendingIncoming) {
+            qc->set_on_closed(nullptr);
+            qc->close(0, "pending incoming queue full");
+            return;
+        }
+    }
+
     auto shared = std::make_shared<ConnectionShared>();
     shared->core = shared_from_this();
     shared->stable_id = qc->stable_id();
@@ -391,8 +494,8 @@ void EndpointCore::on_incoming_quic_connection(quic::QuicConnection* qc) {
     connections[qc->stable_id()] = shared;
     metrics.connections_accepted++;
 
-    Incoming incoming(shared);
     if (!accept_waiters.empty()) {
+        Incoming incoming(shared);
         auto cb = std::move(accept_waiters.front());
         accept_waiters.pop_front();
         if (loop) {
@@ -405,12 +508,13 @@ void EndpointCore::on_incoming_quic_connection(quic::QuicConnection* qc) {
             cb(std::move(incoming));
         }
     } else {
-        pending_incoming.push_back(std::move(incoming));
+        pending_incoming.push_back(std::move(shared));
     }
 }
 
 void EndpointCore::on_home_relay_status_changed(
     const std::optional<net::relay_transport::RelayStatus>& status) {
+    auto self = shared_from_this();
     if (closed) {
         return;
     }
@@ -447,6 +551,7 @@ void EndpointCore::on_home_relay_status_changed(
 }
 
 void EndpointCore::on_net_report_updated(const net::net_report::Report& report) {
+    auto self = shared_from_this();
     if (closed) {
         return;
     }
@@ -476,6 +581,7 @@ void EndpointCore::on_net_report_updated(const net::net_report::Report& report) 
 }
 
 void EndpointCore::maybe_publish_addr() {
+    auto self = shared_from_this();
     if (closed) {
         return;
     }
@@ -513,6 +619,7 @@ void EndpointCore::start_quic_connect(
     const base::EndpointAddr& resolved_addr,
     std::vector<std::vector<uint8_t>> all_alpns,
     bool allow_0rtt,
+    std::optional<quic::QuicTransportConfig> transport_config_override,
     std::function<void(Result<Connection, ConnectError>)> cb) {
     auto fail_async = [this](std::function<void(Result<Connection, ConnectError>)> fn,
                              ConnectError err) {
@@ -589,8 +696,9 @@ void EndpointCore::start_quic_connect(
         remote_map->insert_open_path(resolved_addr.id, chosen_addr, net::PathSource::app());
     }
 
-    auto conn_res =
-        quic_endpoint->connect(resolved_addr.id, *mapped_sa, all_alpns, now_ns(), allow_0rtt);
+    auto conn_res = quic_endpoint->connect(
+        resolved_addr.id, *mapped_sa, all_alpns, now_ns(), allow_0rtt,
+        std::move(transport_config_override));
     if (conn_res.is_err()) {
         fail_async(std::move(cb), ConnectError{
                                       ConnectErrorKind::QuicError,
@@ -628,6 +736,9 @@ void EndpointCore::start_quic_connect(
 }
 
 void EndpointCore::start_close(std::function<void()> on_done) {
+    // Pin EndpointCore across synchronous close callbacks so dropping the last Endpoint handle
+    // inside a user callback cannot destroy `this` mid-shutdown (EP-2).
+    auto self_pin = shared_from_this();
     if (close_completed) {
         if (on_done) {
             if (loop) {
@@ -934,6 +1045,7 @@ Result<Endpoint, Error> EndpointBuilder::bind(io::EventLoop& loop,
     }
 
     // Create QuicEndpoint.
+    core->has_server_alpns = !alpns_.empty();
     auto quic_res = quic::QuicEndpoint::create(core->secret_key, alpns_, transport_config_);
     if (quic_res.is_err()) {
         return Result<Endpoint, Error>::err(quic_res.error());
@@ -951,6 +1063,11 @@ Result<Endpoint, Error> EndpointBuilder::bind(io::EventLoop& loop,
             if (c->user_incoming_filter) {
                 auto fn = c->user_incoming_filter;
                 return fn(info);
+            }
+            // Refuse unsolicited incoming Initials on client-only endpoints (no configured
+            // server ALPNs and no active accept() waiters) before allocating QUIC state (EP-3).
+            if (!c->has_server_alpns && c->accept_waiters.empty()) {
+                return quic::IncomingAction::Reject;
             }
             return quic::IncomingAction::Accept;
         });
@@ -1242,8 +1359,11 @@ void Endpoint::connect_with_opts(const base::EndpointAddr& addr,
                                  std::span<const uint8_t> alpn,
                                  ConnectOptions opts,
                                  std::function<void(Result<Connection, ConnectError>)> cb) {
-    auto fail_async = [core = core_](std::function<void(Result<Connection, ConnectError>)> fn,
-                                     ConnectError err) {
+    // Pin EndpointCore locally so dropping the last Endpoint handle inside before_connect or
+    // synchronous address_lookup callbacks cannot leave `this->core_` dangling (EP-2).
+    auto core = core_;
+    auto fail_async = [core](std::function<void(Result<Connection, ConnectError>)> fn,
+                             ConnectError err) {
         if (!fn) {
             return;
         }
@@ -1256,7 +1376,7 @@ void Endpoint::connect_with_opts(const base::EndpointAddr& addr,
         }
     };
 
-    if (!core_ || core_->closed) {
+    if (!core || core->closed) {
         fail_async(std::move(cb), ConnectError{
                                       ConnectErrorKind::EndpointClosed,
                                       "Endpoint is closed",
@@ -1266,7 +1386,7 @@ void Endpoint::connect_with_opts(const base::EndpointAddr& addr,
     }
 
     // Reject self-connection (matching test_connect_self prefix "Connecting to ourself").
-    if (addr.id == core_->local_id) {
+    if (addr.id == core->local_id) {
         fail_async(std::move(cb), ConnectError{
                                       ConnectErrorKind::SelfConnect,
                                       "Connecting to ourself is not supported",
@@ -1300,36 +1420,61 @@ void Endpoint::connect_with_opts(const base::EndpointAddr& addr,
         all_alpns.push_back(extra);
     }
 
-    // Run EndpointHooks::before_connect in registration order.
-    auto hooks_copy = core_->hooks;
-    for (const auto& hook : hooks_copy) {
-        if (!hook) {
-            continue;
-        }
-        if (hook->before_connect(addr, alpn) == BeforeConnectOutcome::Reject) {
-            core_->metrics.connections_rejected_by_hook++;
+    if (opts.transport_config.has_value()) {
+        auto cfg_valid = opts.transport_config->validate();
+        if (cfg_valid.is_err()) {
             fail_async(std::move(cb), ConnectError{
-                                          ConnectErrorKind::HookRejected,
-                                          "Connection rejected by before_connect hook",
+                                          ConnectErrorKind::QuicError,
+                                          cfg_valid.error().message,
                                           std::nullopt,
                                       });
             return;
         }
     }
 
+    // Run EndpointHooks::before_connect in registration order across all offered ALPNs (EP-5).
+    auto hooks_copy = core->hooks;
+    for (const auto& hook : hooks_copy) {
+        if (!hook) {
+            continue;
+        }
+        for (const auto& offered_alpn : all_alpns) {
+            if (hook->before_connect(addr, offered_alpn) == BeforeConnectOutcome::Reject) {
+                core->metrics.connections_rejected_by_hook++;
+                fail_async(std::move(cb), ConnectError{
+                                              ConnectErrorKind::HookRejected,
+                                              "Connection rejected by before_connect hook",
+                                              std::nullopt,
+                                          });
+                return;
+            }
+            if (core->closed) {
+                fail_async(std::move(cb), ConnectError{
+                                              ConnectErrorKind::EndpointClosed,
+                                              "Endpoint is closed",
+                                              std::nullopt,
+                                          });
+                return;
+            }
+        }
+    }
+
+    const bool eff_allow_0rtt =
+        opts.allow_0rtt && (!opts.transport_config.has_value() || opts.transport_config->enable_0rtt);
+
     // Check whether caller already supplied usable addresses (or cached in RemoteMap).
     base::EndpointAddr working_addr = addr;
     bool has_usable = false;
     for (const auto& taddr : working_addr.addrs) {
-        if (core_->is_usable_transport_addr(taddr)) {
+        if (core->is_usable_transport_addr(taddr)) {
             has_usable = true;
             break;
         }
     }
-    if (!has_usable && core_->remote_map) {
-        if (auto info = core_->remote_map->remote_info_sync(working_addr.id); info.has_value()) {
+    if (!has_usable && core->remote_map) {
+        if (auto info = core->remote_map->remote_info_sync(working_addr.id); info.has_value()) {
             for (const auto& ta : info->addrs) {
-                if (core_->is_usable_transport_addr(ta.addr)) {
+                if (core->is_usable_transport_addr(ta.addr)) {
                     working_addr.addrs.insert(ta.addr);
                     has_usable = true;
                 }
@@ -1338,12 +1483,12 @@ void Endpoint::connect_with_opts(const base::EndpointAddr& addr,
     }
 
     if (has_usable) {
-        core_->start_quic_connect(working_addr, std::move(all_alpns), opts.allow_0rtt,
-                                  std::move(cb));
+        core->start_quic_connect(working_addr, std::move(all_alpns), eff_allow_0rtt,
+                                 std::move(opts.transport_config), std::move(cb));
         return;
     }
 
-    if (core_->address_lookup.empty()) {
+    if (core->address_lookup.empty()) {
         fail_async(std::move(cb),
                    ConnectError{
                        ConnectErrorKind::NoAddresses,
@@ -1357,6 +1502,7 @@ void Endpoint::connect_with_opts(const base::EndpointAddr& addr,
         base::EndpointAddr addr;
         std::vector<std::vector<uint8_t>> alpns;
         bool allow_0rtt = true;
+        std::optional<quic::QuicTransportConfig> transport_config;
         std::function<void(Result<Connection, ConnectError>)> cb;
         bool done = false;
     };
@@ -1364,13 +1510,14 @@ void Endpoint::connect_with_opts(const base::EndpointAddr& addr,
     auto rstate = std::make_shared<ResolveState>();
     rstate->addr = std::move(working_addr);
     rstate->alpns = std::move(all_alpns);
-    rstate->allow_0rtt = opts.allow_0rtt;
+    rstate->allow_0rtt = eff_allow_0rtt;
+    rstate->transport_config = std::move(opts.transport_config);
     rstate->cb = std::move(cb);
 
-    const uint64_t lookup_id = core_->next_lookup_id++;
-    std::weak_ptr<detail::EndpointCore> weak_core = core_;
+    const uint64_t lookup_id = core->next_lookup_id++;
+    std::weak_ptr<detail::EndpointCore> weak_core = core;
 
-    auto handle = core_->address_lookup.resolve(
+    auto handle = core->address_lookup.resolve(
         rstate->addr.id,
         [rstate](net::AddressLookupItem item) {
             const auto discovered = item.to_endpoint_addr();
@@ -1380,19 +1527,19 @@ void Endpoint::connect_with_opts(const base::EndpointAddr& addr,
         },
         [weak_core, lookup_id, rstate](Result<void, net::AddressLookupFailed> res) {
             rstate->done = true;
-            auto core = weak_core.lock();
-            if (!core) {
+            auto locked = weak_core.lock();
+            if (!locked) {
                 return;
             }
-            core->active_lookups.erase(lookup_id);
+            locked->active_lookups.erase(lookup_id);
 
-            auto deliver_err = [&core](std::function<void(Result<Connection, ConnectError>)> fn,
-                                       ConnectError err) {
+            auto deliver_err = [&locked](std::function<void(Result<Connection, ConnectError>)> fn,
+                                         ConnectError err) {
                 if (!fn) {
                     return;
                 }
-                if (core->loop) {
-                    core->loop->post([fn = std::move(fn), err = std::move(err)]() mutable {
+                if (locked->loop) {
+                    locked->loop->post([fn = std::move(fn), err = std::move(err)]() mutable {
                         fn(Result<Connection, ConnectError>::err(std::move(err)));
                     });
                 } else {
@@ -1400,7 +1547,7 @@ void Endpoint::connect_with_opts(const base::EndpointAddr& addr,
                 }
             };
 
-            if (core->closed) {
+            if (locked->closed) {
                 deliver_err(std::move(rstate->cb), ConnectError{
                                                        ConnectErrorKind::EndpointClosed,
                                                        "Endpoint is closed",
@@ -1411,7 +1558,7 @@ void Endpoint::connect_with_opts(const base::EndpointAddr& addr,
 
             bool found_usable = false;
             for (const auto& ta : rstate->addr.addrs) {
-                if (core->is_usable_transport_addr(ta)) {
+                if (locked->is_usable_transport_addr(ta)) {
                     found_usable = true;
                     break;
                 }
@@ -1429,12 +1576,12 @@ void Endpoint::connect_with_opts(const base::EndpointAddr& addr,
                 return;
             }
 
-            core->start_quic_connect(rstate->addr, std::move(rstate->alpns), rstate->allow_0rtt,
-                                     std::move(rstate->cb));
+            locked->start_quic_connect(rstate->addr, std::move(rstate->alpns), rstate->allow_0rtt,
+                                       std::move(rstate->transport_config), std::move(rstate->cb));
         });
 
-    if (!rstate->done && !core_->closed) {
-        core_->active_lookups[lookup_id] = detail::EndpointCore::ActiveLookup{
+    if (!rstate->done && !core->closed) {
+        core->active_lookups[lookup_id] = detail::EndpointCore::ActiveLookup{
             std::move(handle),
             [weak_core, rstate]() {
                 if (rstate->done) {
@@ -1450,10 +1597,11 @@ void Endpoint::connect_with_opts(const base::EndpointAddr& addr,
                     "Endpoint is closed",
                     std::nullopt,
                 };
-                if (auto core = weak_core.lock(); core && core->loop) {
-                    core->loop->post([cb_local = std::move(cb_local), err = std::move(err)]() mutable {
-                        cb_local(Result<Connection, ConnectError>::err(std::move(err)));
-                    });
+                if (auto locked = weak_core.lock(); locked && locked->loop) {
+                    locked->loop->post(
+                        [cb_local = std::move(cb_local), err = std::move(err)]() mutable {
+                            cb_local(Result<Connection, ConnectError>::err(std::move(err)));
+                        });
                 } else {
                     cb_local(Result<Connection, ConnectError>::err(std::move(err)));
                 }
@@ -1474,9 +1622,13 @@ void Endpoint::accept(std::function<void(std::optional<Incoming>)> cb) {
         }
         return;
     }
-    if (!core_->pending_incoming.empty()) {
-        auto inc = std::move(core_->pending_incoming.front());
+    while (!core_->pending_incoming.empty()) {
+        auto shared = std::move(core_->pending_incoming.front());
         core_->pending_incoming.pop_front();
+        if (!shared) {
+            continue;
+        }
+        Incoming inc(std::move(shared));
         if (core_->loop) {
             core_->loop->post([cb = std::move(cb), inc = std::move(inc)]() mutable {
                 cb(std::move(inc));
@@ -1501,7 +1653,11 @@ Result<void, Error> Endpoint::set_alpns(std::vector<std::vector<uint8_t>> alpns)
         // Silent no-op when closed (matching test_closed_endpoint_behaviour).
         return Result<void, Error>::ok();
     }
-    return core_->quic_endpoint->tls_context().set_server_alpns(alpns);
+    auto res = core_->quic_endpoint->tls_context().set_server_alpns(alpns);
+    if (res.is_ok()) {
+        core_->has_server_alpns = !alpns.empty();
+    }
+    return res;
 }
 
 std::optional<net::net_report::Report> Endpoint::net_report() const {
@@ -1543,15 +1699,16 @@ std::optional<net::RemoteInfo> Endpoint::remote_info(const base::EndpointId& pee
 }
 
 void Endpoint::set_user_data_for_address_lookup(std::optional<dns::UserData> user_data) {
-    if (!core_ || core_->closed) {
+    auto core = core_;
+    if (!core || core->closed) {
         return;
     }
-    if (core_->user_data == user_data) {
+    if (core->user_data == user_data) {
         return;
     }
-    core_->user_data = std::move(user_data);
-    core_->last_published_addr.reset();
-    core_->maybe_publish_addr();
+    core->user_data = std::move(user_data);
+    core->last_published_addr.reset();
+    core->maybe_publish_addr();
 }
 
 void Endpoint::network_change() {
@@ -1581,13 +1738,14 @@ net::AddressLookupServices* Endpoint::address_lookup() {
 }
 
 void Endpoint::close(std::function<void()> on_done) {
-    if (!core_) {
+    auto core = core_;
+    if (!core) {
         if (on_done) {
             on_done();
         }
         return;
     }
-    core_->start_close(std::move(on_done));
+    core->start_close(std::move(on_done));
 }
 
 bool Endpoint::is_closed() const noexcept {

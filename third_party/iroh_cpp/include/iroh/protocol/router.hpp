@@ -97,6 +97,8 @@ class Router;
 /// (matches `iroh::protocol::RouterBuilder`).
 class RouterBuilder {
 public:
+    static constexpr size_t kDefaultMaxPendingHandshakes = 64;
+
     explicit RouterBuilder(endpoint::Endpoint endpoint);
 
     /// Registers `handler` for `alpn`.
@@ -107,6 +109,9 @@ public:
 
     /// Installs an early `IncomingFilter` deciding `Accept` / `Retry` / `Reject` / `Ignore`.
     RouterBuilder& incoming_filter(IncomingFilter filter);
+
+    /// Sets the maximum number of concurrent in-flight incoming handshakes (0 = unlimited).
+    RouterBuilder& max_pending_handshakes(size_t max_pending);
 
     [[nodiscard]] const endpoint::Endpoint& endpoint() const noexcept { return endpoint_; }
 
@@ -123,6 +128,8 @@ private:
     endpoint::Endpoint endpoint_;
     std::vector<ProtocolEntry> protocols_;
     IncomingFilter incoming_filter_;
+    size_t max_pending_handshakes_ = kDefaultMaxPendingHandshakes;
+    std::optional<Error> init_error_;
 };
 
 /// Cooperative accept loop that dispatches incoming `Endpoint` connections to registered
@@ -146,6 +153,10 @@ public:
 
     /// Returns true once `shutdown()` has been initiated (or the router is invalid).
     [[nodiscard]] bool is_shutdown() const noexcept;
+
+    /// Returns any configuration/initialization error encountered during `RouterBuilder::spawn()`
+    /// (for example, an invalid >255-byte ALPN or `Endpoint::set_alpns()` failure).
+    [[nodiscard]] std::optional<Error> init_error() const;
 
     /// Gracefully shuts down the router:
     /// 1. Stops accepting new connections immediately (`is_shutdown() == true`).

@@ -19,6 +19,7 @@
 #include "iroh/io/event_loop.hpp"
 #include "iroh/net/discovery/memory_lookup.hpp"
 #include "iroh/net/discovery/pkarr_lookup.hpp"
+#include "iroh/net/routing/test_transport.hpp"
 #include "iroh/relay/relay_map.hpp"
 #include "tests/endpoint/mock_infra.hpp"
 
@@ -1845,6 +1846,767 @@ TEST(EndpointTest, ReadToEndSizeMaxAndClosePumpsBeforeCallback) {
     ASSERT_TRUE(infra.drive_until([&]() { return done; }));
     EXPECT_EQ(received, "size_max_ok");
     EXPECT_TRUE(tx_pumped_before_on_closed);
+
+    client.close();
+    server.close();
+    loop.drain_ready();
+}
+
+// --- 24. Security Regression Tests (EP-1 through EP-6) ---
+
+// EP-1: Reentrant destruction of Connection/Stream handles inside on_closed and
+// expired-endpoint synchronous read/write callbacks must never cause UAF.
+TEST(EndpointTest, SecurityEP1ReentrantDestroyOnCloseAndExpiredStreamCallbacks) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    const auto relay_url = parse_relay_url("https://relay-ep1.example.test/");
+    infra.add_relay(MockRelayConfig{.relay_url = relay_url});
+    const auto relay_map = relay::RelayMap::from_url(relay_url);
+
+    auto server = std::make_shared<std::optional<Endpoint>>(
+        Endpoint::builder(Preset::Minimal)
+            .secret_key(make_test_key(180))
+            .relay_mode(RelayMode::custom(relay_map))
+            .alpns({to_bytes(kTestAlpn)})
+            .bind(loop, infra.http(), infra.ws())
+            .value());
+    auto client = std::make_shared<std::optional<Endpoint>>(
+        Endpoint::builder(Preset::Minimal)
+            .secret_key(make_test_key(181))
+            .relay_mode(RelayMode::custom(relay_map))
+            .bind(loop, infra.http(), infra.ws())
+            .value());
+
+    ASSERT_TRUE(infra.drive_until([&]() { return (*server)->is_online(); }));
+
+    auto client_conn_holder = std::make_shared<std::optional<Connection>>();
+    auto client_recv_holder = std::make_shared<std::optional<RecvStream>>();
+    auto client_send_holder = std::make_shared<std::optional<SendStream>>();
+    bool server_stream_sent = false;
+    bool client_on_closed_ran = false;
+    bool read_got_closed = false;
+
+    (*server)->accept([&](std::optional<Incoming> inc) {
+        ASSERT_TRUE(inc.has_value());
+        inc->accept([&](Result<Connection, ConnectError> c_res) {
+            ASSERT_TRUE(c_res.is_ok());
+            auto conn = c_res.value();
+            auto bi = conn.open_bi().value();
+            bi.first.write_all("hi", [&, conn, send = bi.first](Result<void, quic::StreamError> w) mutable {
+                ASSERT_TRUE(w.is_ok());
+                server_stream_sent = true;
+                // Keep stream open without FIN so client's second read stays pending until close.
+                (void)send;
+                (void)conn;
+            });
+        });
+    });
+
+    (*client)->connect((*server)->addr(), kTestAlpn, [&](Result<Connection, ConnectError> c_res) {
+        ASSERT_TRUE(c_res.is_ok());
+        *client_conn_holder = c_res.value();
+        (*client_conn_holder)->accept_bi(
+            [&](Result<std::pair<SendStream, RecvStream>, quic::StreamError> bi) {
+                ASSERT_TRUE(bi.is_ok());
+                *client_send_holder = bi.value().first;
+                *client_recv_holder = bi.value().second;
+                (*client_recv_holder)->read_exact(
+                    2, [&](Result<std::vector<uint8_t>, quic::StreamError> r) {
+                        ASSERT_TRUE(r.is_ok());
+                        EXPECT_EQ(to_str(r.value()), "hi");
+                        // Queue a pending read that will fail when peer closes the connection.
+                        (*client_recv_holder)->read(
+                            64, [&](Result<quic::StreamReadResult, quic::StreamError> r2) {
+                                EXPECT_TRUE(r2.is_err());
+                                EXPECT_EQ(r2.error().kind, quic::StreamErrorKind::ConnectionClosed);
+                                read_got_closed = true;
+                            });
+                        // Destroy last Connection handle reentrantly inside on_closed!
+                        (*client_conn_holder)->on_closed([&](const quic::CloseReason&) {
+                            client_on_closed_ran = true;
+                            client_conn_holder->reset();
+                        });
+                        // Close server endpoint to trigger remote APPLICATION_CLOSE -> client on_closed.
+                        (*server)->close();
+                    });
+            });
+    });
+
+    ASSERT_TRUE(infra.drive_until(
+        [&]() { return server_stream_sent && client_on_closed_ran && read_got_closed; }));
+
+    // Now close & drop both Endpoints so EndpointCore expires, then invoke synchronous
+    // stream callbacks that destroy the stream handle itself during callback execution.
+    (*client)->close();
+    loop.drain_ready();
+    server->reset();
+    client->reset();
+    loop.drain_ready();
+
+    bool expired_read_cb = false;
+    bool expired_write_cb = false;
+    ASSERT_TRUE(client_recv_holder->has_value());
+    ASSERT_TRUE(client_send_holder->has_value());
+    (*client_recv_holder)->read(16, [&](Result<quic::StreamReadResult, quic::StreamError> r) {
+        EXPECT_TRUE(r.is_err());
+        EXPECT_EQ(r.error().kind, quic::StreamErrorKind::ConnectionClosed);
+        expired_read_cb = true;
+        client_recv_holder->reset();
+    });
+    (*client_send_holder)->write_all("after_expire", [&](Result<void, quic::StreamError> r) {
+        EXPECT_TRUE(r.is_err());
+        EXPECT_EQ(r.error().kind, quic::StreamErrorKind::ConnectionClosed);
+        expired_write_cb = true;
+        client_send_holder->reset();
+    });
+    EXPECT_TRUE(expired_read_cb);
+    EXPECT_TRUE(expired_write_cb);
+}
+
+// EP-2: Dropping the last Endpoint handle synchronously inside Connection::on_closed,
+// watch_addr, or before_connect callbacks must keep EndpointCore alive without UAF.
+TEST(EndpointTest, SecurityEP2ReentrantEndpointHandleDropInCallbacks) {
+    // 2a. Drop last Endpoint handle inside Connection::on_closed during Endpoint::close().
+    {
+        io::MockEventLoop loop;
+        MockNetworkInfra infra(loop);
+        const auto relay_url = parse_relay_url("https://relay-ep2a.example.test/");
+        infra.add_relay(MockRelayConfig{.relay_url = relay_url});
+        const auto relay_map = relay::RelayMap::from_url(relay_url);
+
+        auto server = Endpoint::builder(Preset::Minimal)
+                          .secret_key(make_test_key(182))
+                          .relay_mode(RelayMode::custom(relay_map))
+                          .alpns({to_bytes(kTestAlpn)})
+                          .bind(loop, infra.http(), infra.ws())
+                          .value();
+        auto client_holder = std::make_shared<std::optional<Endpoint>>(
+            Endpoint::builder(Preset::Minimal)
+                .secret_key(make_test_key(183))
+                .relay_mode(RelayMode::custom(relay_map))
+                .bind(loop, infra.http(), infra.ws())
+                .value());
+        ASSERT_TRUE(infra.drive_until([&]() { return server.is_online(); }));
+
+        bool server_ok = false, client_ok = false;
+        bool on_closed_dropped_ep = false;
+        bool close_done = false;
+        server.accept([&](std::optional<Incoming> inc) {
+            ASSERT_TRUE(inc.has_value());
+            inc->accept([&](Result<Connection, ConnectError> r) {
+                ASSERT_TRUE(r.is_ok());
+                server_ok = true;
+            });
+        });
+        (*client_holder)->connect(server.addr(), kTestAlpn, [&](Result<Connection, ConnectError> r) {
+            ASSERT_TRUE(r.is_ok());
+            auto conn = r.value();
+            conn.on_closed([&](const quic::CloseReason&) {
+                on_closed_dropped_ep = true;
+                client_holder->reset();
+            });
+            client_ok = true;
+        });
+        ASSERT_TRUE(infra.drive_until([&]() { return server_ok && client_ok; }));
+
+        (*client_holder)->close([&]() { close_done = true; });
+        ASSERT_TRUE(infra.drive_until([&]() { return on_closed_dropped_ep && close_done; }));
+        EXPECT_FALSE(client_holder->has_value());
+
+        server.close();
+        loop.drain_ready();
+    }
+
+    // 2b. Drop last Endpoint handle inside watch_addr during set_user_data_for_address_lookup().
+    {
+        io::MockEventLoop loop;
+        MockNetworkInfra infra(loop);
+        auto ep_holder = std::make_shared<std::optional<Endpoint>>(
+            Endpoint::builder(Preset::Minimal)
+                .secret_key(make_test_key(184))
+                .bind(loop, infra.http(), infra.ws())
+                .value());
+
+        bool watcher_ran = false;
+        (*ep_holder)->watch_addr([&](const base::EndpointAddr&) {
+            watcher_ran = true;
+            ep_holder->reset();
+        });
+        (*ep_holder)->set_user_data_for_address_lookup(dns::UserData::from_str("drop-me").value());
+        EXPECT_TRUE(watcher_ran);
+        EXPECT_FALSE(ep_holder->has_value());
+        loop.drain_ready();
+    }
+
+    // 2c. Drop last Endpoint handle inside before_connect hook.
+    {
+        io::MockEventLoop loop;
+        MockNetworkInfra infra(loop);
+        auto ep_holder = std::make_shared<std::optional<Endpoint>>();
+        bool hook_ran = false;
+        *ep_holder = Endpoint::builder(Preset::Minimal)
+                         .secret_key(make_test_key(185))
+                         .hooks(EndpointHookCallbacks{
+                             .before_connect = [&](const base::EndpointAddr&,
+                                                   std::span<const uint8_t>) {
+                                 hook_ran = true;
+                                 ep_holder->reset();
+                                 return BeforeConnectOutcome::Reject;
+                             },
+                         })
+                         .bind(loop, infra.http(), infra.ws())
+                         .value();
+
+        std::optional<Result<Connection, ConnectError>> res;
+        (*ep_holder)->connect(make_test_key(186).public_key(), kTestAlpn,
+                              [&](Result<Connection, ConnectError> r) { res = std::move(r); });
+        ASSERT_TRUE(infra.drive_until([&]() { return res.has_value(); }));
+        EXPECT_TRUE(hook_ran);
+        EXPECT_FALSE(ep_holder->has_value());
+        ASSERT_TRUE(res->is_err());
+        EXPECT_EQ(res->error().kind, ConnectErrorKind::HookRejected);
+    }
+}
+
+// EP-3: Unsolicited Initials on client-only endpoints are rejected without allocating
+// pending_incoming state; garbage packets from unknown peers do not pollute RemoteMap;
+// sequential stream churn cleans up stream state cleanly.
+TEST(EndpointTest, SecurityEP3ClientOnlyRejectsUnsolicitedAndGarbageDoesNotPolluteRemoteMap) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    net::TestNetwork test_net;
+
+    const auto k_client_only = make_test_key(187);
+    const auto k_peer = make_test_key(188);
+    const auto k_bogus = make_test_key(189);
+
+    auto t_client_only = test_net.create_transport(k_client_only.public_key()).value();
+    auto t_peer = test_net.create_transport(k_peer.public_key()).value();
+    auto t_bogus = test_net.create_transport(k_bogus.public_key()).value();
+
+    // 3a. Client-only endpoint (no server ALPNs, no accept() waiter, no incoming_filter).
+    auto client_only = Endpoint::builder(Preset::Minimal)
+                           .secret_key(k_client_only)
+                           .add_custom_transport(t_client_only)
+                           .bind(loop, infra.http(), infra.ws())
+                           .value();
+    auto peer = Endpoint::builder(Preset::Minimal)
+                    .secret_key(k_peer)
+                    .alpns({to_bytes(kTestAlpn)})
+                    .add_custom_transport(t_peer)
+                    .bind(loop, infra.http(), infra.ws())
+                    .value();
+
+    std::optional<Result<Connection, ConnectError>> unsolicited_res;
+    peer.connect(client_only.addr(), kTestAlpn,
+                 [&](Result<Connection, ConnectError> r) { unsolicited_res = std::move(r); });
+    ASSERT_TRUE(infra.drive_until([&]() { return unsolicited_res.has_value(); }));
+    EXPECT_TRUE(unsolicited_res->is_err());
+    EXPECT_EQ(client_only.metrics().connections_accepted, 0u);
+    EXPECT_EQ(client_only.remote_info(k_peer.public_key()), std::nullopt);
+
+    // 3b. Syntactically invalid / undersized packets from unknown peer do not populate RemoteMap.
+    const auto dst = net::to_test_custom_addr(k_peer.public_key());
+    const std::vector<uint8_t> tiny_garbage = {0x00, 0x01, 0x02, 0x03};
+    std::vector<uint8_t> undersized_initial(100, 0x00);
+    undersized_initial[0] = 0xC0;  // Long header Initial (< 1200 bytes)
+    ASSERT_TRUE(t_bogus->send(dst, tiny_garbage).is_ok());
+    ASSERT_TRUE(t_bogus->send(dst, undersized_initial).is_ok());
+    loop.advance_ms(50);
+    EXPECT_EQ(peer.metrics().connections_accepted, 0u);
+    EXPECT_EQ(peer.remote_info(k_bogus.public_key()), std::nullopt);
+
+    // 3c. Sequential stream churn (64 uni streams) drains cleanly on one connection.
+    constexpr int kStreams = 64;
+    int server_received = 0;
+    std::function<void(Connection)> accept_uni_loop;
+    accept_uni_loop = [&](Connection conn) {
+        conn.accept_uni([&, conn](Result<RecvStream, quic::StreamError> s) mutable {
+            if (s.is_err()) {
+                return;
+            }
+            s.value().read_to_end(64, [&](Result<std::vector<uint8_t>, quic::StreamError> data) {
+                ASSERT_TRUE(data.is_ok());
+                EXPECT_EQ(to_str(data.value()), "ok");
+                ++server_received;
+            });
+            accept_uni_loop(conn);
+        });
+    };
+
+    peer.accept([&](std::optional<Incoming> inc) {
+        ASSERT_TRUE(inc.has_value());
+        inc->accept([&](Result<Connection, ConnectError> c) {
+            ASSERT_TRUE(c.is_ok());
+            accept_uni_loop(c.value());
+        });
+    });
+
+    std::optional<Connection> client_conn;
+    client_only.connect(peer.addr(), kTestAlpn, [&](Result<Connection, ConnectError> c) {
+        ASSERT_TRUE(c.is_ok()) << c.error().message;
+        client_conn = c.value();
+    });
+    ASSERT_TRUE(infra.drive_until([&]() { return client_conn.has_value(); }));
+
+    for (int i = 0; i < kStreams; ++i) {
+        auto uni = client_conn->open_uni();
+        ASSERT_TRUE(uni.is_ok()) << uni.error().message;
+        auto send = uni.value();
+        bool wrote = false;
+        send.write_all("ok", [&, send](Result<void, quic::StreamError> w) mutable {
+            ASSERT_TRUE(w.is_ok());
+            ASSERT_TRUE(send.finish().is_ok());
+            wrote = true;
+        });
+        ASSERT_TRUE(infra.drive_until([&]() { return wrote && server_received == i + 1; }));
+    }
+    EXPECT_EQ(server_received, kStreams);
+
+    client_conn->close(0, "done");
+    client_only.close();
+    peer.close();
+    loop.drain_ready();
+}
+
+// EP-4: Incoming::accept_0rtt never yields unauthenticated 0-RTT connections for non-resumed
+// clients and always enforces EndpointHooks::after_handshake (including resumed 0-RTT and
+// hooks that close the connection directly while returning Accept).
+TEST(EndpointTest, SecurityEP4ZeroRttRequiresResumedAuthAndRunsAfterHandshakeHooks) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    const auto relay_url = parse_relay_url("https://relay-ep4.example.test/");
+    infra.add_relay(MockRelayConfig{.relay_url = relay_url});
+    const auto relay_map = relay::RelayMap::from_url(relay_url);
+
+    // 4a. Non-resumed client + AcceptZeroRtt + accept_0rtt() must wait for full handshake
+    //     and enforce after_handshake rejection (never yielding unauthenticated 0-RTT).
+    {
+        std::optional<base::EndpointId> hook_seen_peer;
+        auto server = Endpoint::builder(Preset::Minimal)
+                          .secret_key(make_test_key(190))
+                          .relay_mode(RelayMode::custom(relay_map))
+                          .alpns({to_bytes(kTestAlpn)})
+                          .incoming_filter([](const quic::IncomingInitialInfo&) {
+                              return quic::IncomingAction::AcceptZeroRtt;
+                          })
+                          .hooks(EndpointHookCallbacks{
+                              .after_handshake = [&](const Connection& conn) {
+                                  hook_seen_peer = conn.try_remote_id();
+                                  return AfterHandshakeOutcome::reject(77, "0rtt policy denied");
+                              },
+                          })
+                          .bind(loop, infra.http(), infra.ws())
+                          .value();
+        auto client = Endpoint::builder(Preset::Minimal)
+                          .secret_key(make_test_key(191))
+                          .relay_mode(RelayMode::custom(relay_map))
+                          .bind(loop, infra.http(), infra.ws())
+                          .value();
+        ASSERT_TRUE(infra.drive_until([&]() { return server.is_online(); }));
+
+        std::optional<Result<Connection, ConnectError>> server_res;
+        std::optional<quic::CloseReason> client_close;
+        server.accept([&](std::optional<Incoming> inc) {
+            ASSERT_TRUE(inc.has_value());
+            inc->accept_0rtt([&](Result<Connection, ConnectError> r) { server_res = std::move(r); });
+        });
+        client.connect(server.addr(), kTestAlpn, [&](Result<Connection, ConnectError> r) {
+            if (r.is_ok()) {
+                r.value().on_closed([&](const quic::CloseReason& cr) { client_close = cr; });
+            } else if (r.error().close_reason.has_value()) {
+                client_close = r.error().close_reason;
+            }
+        });
+
+        ASSERT_TRUE(
+            infra.drive_until([&]() { return server_res.has_value() && client_close.has_value(); }));
+        ASSERT_TRUE(server_res->is_err());
+        EXPECT_EQ(server_res->error().kind, ConnectErrorKind::HookRejected);
+        ASSERT_TRUE(hook_seen_peer.has_value());
+        EXPECT_EQ(*hook_seen_peer, client.id());
+        EXPECT_EQ(client_close->kind, quic::CloseKind::Application);
+        EXPECT_EQ(client_close->error_code, 77u);
+
+        client.close();
+        server.close();
+        loop.drain_ready();
+    }
+
+    // 4b. Resumed 0-RTT client + AcceptZeroRtt + accept_0rtt() enforces after_handshake before
+    //     delivering a Connection.
+    {
+        bool reject_next = false;
+        int hook_calls = 0;
+        std::optional<base::EndpointId> last_hook_peer;
+        auto server = Endpoint::builder(Preset::Minimal)
+                          .secret_key(make_test_key(192))
+                          .relay_mode(RelayMode::custom(relay_map))
+                          .alpns({to_bytes(kTestAlpn)})
+                          .incoming_filter([](const quic::IncomingInitialInfo&) {
+                              return quic::IncomingAction::AcceptZeroRtt;
+                          })
+                          .hooks(EndpointHookCallbacks{
+                              .after_handshake = [&](const Connection& conn) {
+                                  ++hook_calls;
+                                  last_hook_peer = conn.try_remote_id();
+                                  if (reject_next) {
+                                      return AfterHandshakeOutcome::reject(88, "resumed denied");
+                                  }
+                                  return AfterHandshakeOutcome::accept();
+                              },
+                          })
+                          .bind(loop, infra.http(), infra.ws())
+                          .value();
+        auto client = Endpoint::builder(Preset::Minimal)
+                          .secret_key(make_test_key(193))
+                          .relay_mode(RelayMode::custom(relay_map))
+                          .bind(loop, infra.http(), infra.ws())
+                          .value();
+        ASSERT_TRUE(infra.drive_until([&]() { return server.is_online(); }));
+
+        // Connection 1: full 1-RTT handshake so server mints a NewSessionTicket to client.
+        std::optional<Connection> c1_srv, c1_cli;
+        server.accept([&](std::optional<Incoming> inc) {
+            ASSERT_TRUE(inc.has_value());
+            inc->accept_0rtt([&](Result<Connection, ConnectError> r) {
+                ASSERT_TRUE(r.is_ok()) << r.error().message;
+                c1_srv = r.value();
+            });
+        });
+        client.connect(server.addr(), kTestAlpn, [&](Result<Connection, ConnectError> r) {
+            ASSERT_TRUE(r.is_ok()) << r.error().message;
+            c1_cli = r.value();
+        });
+        ASSERT_TRUE(infra.drive_until([&]() { return c1_srv.has_value() && c1_cli.has_value(); }));
+        // Let server's NewSessionTicket flight arrive at the client.
+        loop.advance_ms(50);
+        EXPECT_EQ(hook_calls, 1);
+        EXPECT_EQ(last_hook_peer, std::optional<base::EndpointId>(client.id()));
+        c1_cli->close(0, "done1");
+        loop.advance_ms(30);
+
+        // Connection 2: client resumes with 0-RTT PSK ticket; server's after_handshake rejects!
+        reject_next = true;
+        last_hook_peer.reset();
+        std::optional<Result<Connection, ConnectError>> s2_res;
+        std::optional<quic::CloseReason> c2_close;
+        server.accept([&](std::optional<Incoming> inc) {
+            ASSERT_TRUE(inc.has_value());
+            inc->accept_0rtt([&](Result<Connection, ConnectError> r) { s2_res = std::move(r); });
+        });
+        client.connect_with_opts(
+            server.addr(), to_bytes(kTestAlpn), ConnectOptions{}.with_allow_0rtt(true),
+            [&](Result<Connection, ConnectError> r) {
+                if (r.is_ok()) {
+                    r.value().on_closed([&](const quic::CloseReason& cr) { c2_close = cr; });
+                } else if (r.error().close_reason.has_value()) {
+                    c2_close = r.error().close_reason;
+                }
+            });
+        ASSERT_TRUE(infra.drive_until([&]() { return s2_res.has_value() && c2_close.has_value(); }));
+        EXPECT_EQ(hook_calls, 2);
+        EXPECT_EQ(last_hook_peer, std::optional<base::EndpointId>(client.id()));
+        ASSERT_TRUE(s2_res->is_err());
+        EXPECT_EQ(s2_res->error().kind, ConnectErrorKind::HookRejected);
+        // RFC 9000 §10.2.3 converts application close codes sent before handshake completion
+        // (i.e. during 0-RTT rejection) into transport error APPLICATION_ERROR (0x0c).
+        const bool expected_close =
+            (c2_close->kind == quic::CloseKind::Transport && c2_close->error_code == 0x0cu) ||
+            (c2_close->kind == quic::CloseKind::Application && c2_close->error_code == 88u);
+        EXPECT_TRUE(expected_close) << "kind=" << static_cast<int>(c2_close->kind)
+                                    << " code=" << c2_close->error_code;
+
+        // Connection 3: mint fresh ticket via 1-RTT, then accept a resumed 0-RTT connection and
+        // verify after_handshake runs exactly once (not double-invoked on 1-RTT completion).
+        reject_next = false;
+        std::optional<Connection> c3_srv, c3_cli;
+        server.accept([&](std::optional<Incoming> inc) {
+            ASSERT_TRUE(inc.has_value());
+            inc->accept_0rtt([&](Result<Connection, ConnectError> r) {
+                ASSERT_TRUE(r.is_ok()) << r.error().message;
+                c3_srv = r.value();
+            });
+        });
+        client.connect_with_opts(
+            server.addr(), to_bytes(kTestAlpn), ConnectOptions{}.with_allow_0rtt(true),
+            [&](Result<Connection, ConnectError> r) {
+                ASSERT_TRUE(r.is_ok()) << r.error().message;
+                c3_cli = r.value();
+            });
+        ASSERT_TRUE(infra.drive_until([&]() { return c3_srv.has_value() && c3_cli.has_value(); }));
+        loop.advance_ms(50);
+        EXPECT_EQ(hook_calls, 3);
+        c3_cli->close(0, "done3");
+        loop.advance_ms(30);
+
+        std::optional<Connection> c4_srv, c4_cli;
+        server.accept([&](std::optional<Incoming> inc) {
+            ASSERT_TRUE(inc.has_value());
+            inc->accept_0rtt([&](Result<Connection, ConnectError> r) {
+                ASSERT_TRUE(r.is_ok()) << r.error().message;
+                c4_srv = r.value();
+            });
+        });
+        client.connect_with_opts(
+            server.addr(), to_bytes(kTestAlpn), ConnectOptions{}.with_allow_0rtt(true),
+            [&](Result<Connection, ConnectError> r) {
+                ASSERT_TRUE(r.is_ok()) << r.error().message;
+                c4_cli = r.value();
+            });
+        ASSERT_TRUE(infra.drive_until(
+            [&]() { return c4_srv.has_value() && c4_srv->is_established() && c4_cli.has_value(); }));
+        EXPECT_EQ(hook_calls, 4);
+        EXPECT_EQ(c4_srv->remote_id(), client.id());
+        c4_cli->close(0, "done4");
+
+        client.close();
+        server.close();
+        loop.drain_ready();
+    }
+
+    // 4c. after_handshake hook calling view.close() directly and returning Accept must NOT yield ok.
+    {
+        auto server = Endpoint::builder(Preset::Minimal)
+                          .secret_key(make_test_key(194))
+                          .relay_mode(RelayMode::custom(relay_map))
+                          .alpns({to_bytes(kTestAlpn)})
+                          .hooks(EndpointHookCallbacks{
+                              .after_handshake = [](const Connection& conn) {
+                                  Connection copy = conn;
+                                  copy.close(55, "closed in hook");
+                                  return AfterHandshakeOutcome::accept();
+                              },
+                          })
+                          .bind(loop, infra.http(), infra.ws())
+                          .value();
+        auto client = Endpoint::builder(Preset::Minimal)
+                          .secret_key(make_test_key(195))
+                          .relay_mode(RelayMode::custom(relay_map))
+                          .bind(loop, infra.http(), infra.ws())
+                          .value();
+        ASSERT_TRUE(infra.drive_until([&]() { return server.is_online(); }));
+
+        std::optional<Result<Connection, ConnectError>> server_res;
+        server.accept([&](std::optional<Incoming> inc) {
+            ASSERT_TRUE(inc.has_value());
+            inc->accept([&](Result<Connection, ConnectError> r) { server_res = std::move(r); });
+        });
+        client.connect(server.addr(), kTestAlpn, [](Result<Connection, ConnectError>) {});
+
+        ASSERT_TRUE(infra.drive_until([&]() { return server_res.has_value(); }));
+        EXPECT_TRUE(server_res->is_err());
+
+        client.close();
+        server.close();
+        loop.drain_ready();
+    }
+}
+
+// EP-5: Per-connection ConnectOptions::transport_config is validated and applied,
+// before_connect inspects every additional_alpn, and closing the endpoint inside
+// before_connect aborts cleanly before address lookup.
+TEST(EndpointTest, SecurityEP5TransportConfigOverrideAndAdditionalAlpnHooks) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    const auto relay_url = parse_relay_url("https://relay-ep5.example.test/");
+    infra.add_relay(MockRelayConfig{.relay_url = relay_url});
+    const auto relay_map = relay::RelayMap::from_url(relay_url);
+
+    auto server = Endpoint::builder(Preset::Minimal)
+                      .secret_key(make_test_key(196))
+                      .relay_mode(RelayMode::custom(relay_map))
+                      .alpns({to_bytes(kTestAlpn), to_bytes("secret/alpn")})
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+    ASSERT_TRUE(infra.drive_until([&]() { return server.is_online(); }));
+
+    std::vector<std::string> seen_alpns;
+    auto client = Endpoint::builder(Preset::Minimal)
+                      .secret_key(make_test_key(197))
+                      .relay_mode(RelayMode::custom(relay_map))
+                      .hooks(EndpointHookCallbacks{
+                          .before_connect = [&](const base::EndpointAddr&,
+                                                std::span<const uint8_t> alpn) {
+                              const std::string s = to_str(alpn);
+                              seen_alpns.push_back(s);
+                              if (s == "secret/alpn") {
+                                  return BeforeConnectOutcome::Reject;
+                              }
+                              return BeforeConnectOutcome::Accept;
+                          },
+                      })
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+
+    // 5a. Invalid per-connection transport_config is rejected with QuicError.
+    {
+        quic::QuicTransportConfig bad_cfg;
+        bad_cfg.initial_mtu = 100;
+        std::optional<Result<Connection, ConnectError>> res;
+        client.connect_with_opts(
+            server.addr(), to_bytes(kTestAlpn),
+            ConnectOptions{}.with_transport_config(bad_cfg),
+            [&](Result<Connection, ConnectError> r) { res = std::move(r); });
+        ASSERT_TRUE(infra.drive_until([&]() { return res.has_value(); }));
+        ASSERT_TRUE(res->is_err());
+        EXPECT_EQ(res->error().kind, ConnectErrorKind::QuicError);
+    }
+
+    // 5b. Forbidden ALPN hidden in additional_alpns is caught by before_connect.
+    {
+        seen_alpns.clear();
+        std::optional<Result<Connection, ConnectError>> res;
+        client.connect_with_opts(
+            server.addr(), to_bytes(kTestAlpn),
+            ConnectOptions{}.with_additional_alpns({to_bytes("secret/alpn")}),
+            [&](Result<Connection, ConnectError> r) { res = std::move(r); });
+        ASSERT_TRUE(infra.drive_until([&]() { return res.has_value(); }));
+        ASSERT_TRUE(res->is_err());
+        EXPECT_EQ(res->error().kind, ConnectErrorKind::HookRejected);
+        ASSERT_EQ(seen_alpns.size(), 2u);
+        EXPECT_EQ(seen_alpns[0], kTestAlpn);
+        EXPECT_EQ(seen_alpns[1], "secret/alpn");
+        EXPECT_EQ(client.metrics().connections_opened, 0u);
+    }
+
+    // 5c. Valid per-connection transport_config override (max_datagram_frame_size = 0 disables
+    //     datagrams on this connection while a default connection still enables them).
+    {
+        quic::QuicTransportConfig no_dgram_cfg;
+        no_dgram_cfg.max_datagram_frame_size = 0;
+
+        std::optional<Connection> srv_c1, cli_c1;
+        server.accept([&](std::optional<Incoming> inc) {
+            ASSERT_TRUE(inc.has_value());
+            inc->accept([&](Result<Connection, ConnectError> r) {
+                ASSERT_TRUE(r.is_ok());
+                srv_c1 = r.value();
+            });
+        });
+        client.connect_with_opts(
+            server.addr(), to_bytes(kTestAlpn),
+            ConnectOptions{}.with_transport_config(no_dgram_cfg),
+            [&](Result<Connection, ConnectError> r) {
+                ASSERT_TRUE(r.is_ok()) << r.error().message;
+                cli_c1 = r.value();
+            });
+        ASSERT_TRUE(infra.drive_until([&]() { return srv_c1.has_value() && cli_c1.has_value(); }));
+        EXPECT_EQ(srv_c1->max_datagram_size(), std::nullopt);
+        cli_c1->close(0, "done");
+
+        std::optional<Connection> srv_c2, cli_c2;
+        server.accept([&](std::optional<Incoming> inc) {
+            ASSERT_TRUE(inc.has_value());
+            inc->accept([&](Result<Connection, ConnectError> r) {
+                ASSERT_TRUE(r.is_ok());
+                srv_c2 = r.value();
+            });
+        });
+        client.connect(server.addr(), kTestAlpn, [&](Result<Connection, ConnectError> r) {
+            ASSERT_TRUE(r.is_ok()) << r.error().message;
+            cli_c2 = r.value();
+        });
+        ASSERT_TRUE(infra.drive_until([&]() { return srv_c2.has_value() && cli_c2.has_value(); }));
+        EXPECT_TRUE(srv_c2->max_datagram_size().has_value());
+        cli_c2->close(0, "done");
+    }
+
+    // 5d. before_connect closing the endpoint and returning Accept yields EndpointClosed
+    //     without invoking AddressLookup::resolve().
+    {
+        bool lookup_called = false;
+        class CountingLookup final : public net::AddressLookup {
+        public:
+            explicit CountingLookup(bool& flag) : flag_(flag) {}
+            std::string_view provenance() const override { return "counting"; }
+            void publish(const dns::EndpointData&) override {}
+            bool resolve(const base::EndpointId&,
+                         net::ResolveCallbacks,
+                         net::ResolveHandle*) override {
+                flag_ = true;
+                return true;
+            }
+        private:
+            bool& flag_;
+        };
+
+        std::optional<Endpoint> closing_ep;
+        closing_ep = Endpoint::builder(Preset::Minimal)
+                         .secret_key(make_test_key(198))
+                         .address_lookup(std::make_shared<CountingLookup>(lookup_called))
+                         .hooks(EndpointHookCallbacks{
+                             .before_connect = [&](const base::EndpointAddr&,
+                                                   std::span<const uint8_t>) {
+                                 closing_ep->close();
+                                 return BeforeConnectOutcome::Accept;
+                             },
+                         })
+                         .bind(loop, infra.http(), infra.ws())
+                         .value();
+
+        std::optional<Result<Connection, ConnectError>> res;
+        closing_ep->connect(server.id(), kTestAlpn,
+                            [&](Result<Connection, ConnectError> r) { res = std::move(r); });
+        ASSERT_TRUE(infra.drive_until([&]() { return res.has_value(); }));
+        ASSERT_TRUE(res->is_err());
+        EXPECT_EQ(res->error().kind, ConnectErrorKind::EndpointClosed);
+        EXPECT_FALSE(lookup_called);
+    }
+
+    client.close();
+    server.close();
+    loop.drain_ready();
+}
+
+// EP-6: RecvStream::read_exact caps upfront buffer reservation so a huge byte count
+// fails cleanly on premature EOF without attempting a multi-gigabyte allocation.
+TEST(EndpointTest, SecurityEP6ReadExactCapsUpfrontAllocation) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    net::TestNetwork test_net;
+
+    const auto k_srv = make_test_key(199);
+    const auto k_cli = make_test_key(250);
+    auto server = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_srv)
+                      .alpns({to_bytes(kTestAlpn)})
+                      .add_custom_transport(test_net.create_transport(k_srv.public_key()).value())
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+    auto client = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_cli)
+                      .add_custom_transport(test_net.create_transport(k_cli.public_key()).value())
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+
+    std::optional<Result<std::vector<uint8_t>, quic::StreamError>> read_res;
+    server.accept([&](std::optional<Incoming> inc) {
+        ASSERT_TRUE(inc.has_value());
+        inc->accept([&](Result<Connection, ConnectError> c_res) {
+            ASSERT_TRUE(c_res.is_ok());
+            auto conn = c_res.value();
+            conn.accept_uni([&, conn](Result<RecvStream, quic::StreamError> s_res) mutable {
+                ASSERT_TRUE(s_res.is_ok());
+                // Request 1 GiB; stream immediately receives FIN with 0 bytes.
+                s_res.value().read_exact(
+                    size_t{1} << 30,
+                    [&](Result<std::vector<uint8_t>, quic::StreamError> r) {
+                        read_res = std::move(r);
+                    });
+            });
+        });
+    });
+
+    client.connect(server.addr(), kTestAlpn, [&](Result<Connection, ConnectError> c_res) {
+        ASSERT_TRUE(c_res.is_ok());
+        auto send = c_res.value().open_uni().value();
+        ASSERT_TRUE(send.finish().is_ok());
+    });
+
+    ASSERT_TRUE(infra.drive_until([&]() { return read_res.has_value(); }));
+    ASSERT_TRUE(read_res->is_err());
+    EXPECT_EQ(read_res->error().kind, quic::StreamErrorKind::Finished);
 
     client.close();
     server.close();

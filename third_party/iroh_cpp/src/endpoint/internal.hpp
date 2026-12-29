@@ -68,6 +68,10 @@ struct StreamWaiterState {
     std::vector<std::function<void(std::optional<uint64_t>)>> stopped_waiters;
     std::optional<uint64_t> peer_stop_code;
     bool stopped_notified = false;
+    bool pumping_reads = false;
+    bool reads_dirty = false;
+    bool pumping_writes = false;
+    bool writes_dirty = false;
 };
 
 struct ConnectionShared : std::enable_shared_from_this<ConnectionShared> {
@@ -84,6 +88,7 @@ struct ConnectionShared : std::enable_shared_from_this<ConnectionShared> {
     bool is_0rtt_attempted = false;
     bool is_0rtt_accepted = false;
     bool handshake_completed_seen = false;
+    bool after_handshake_hooks_passed = false;
     bool established = false;
     bool closed = false;
     bool hook_rejected = false;
@@ -104,13 +109,18 @@ struct ConnectionShared : std::enable_shared_from_this<ConnectionShared> {
         datagram_waiters;
     std::vector<std::function<void(const quic::CloseReason&)>> close_waiters;
     std::map<quic::StreamId, StreamWaiterState> streams;
+    std::deque<quic::StreamId> stopped_stream_order;
 
     quic::QuicConnection* find_quic_conn(std::shared_ptr<EndpointCore>& out_core) const;
     void refresh_cached_info(quic::QuicConnection* qc);
     void attach_quic_callbacks(quic::QuicConnection* qc);
 
+    bool run_after_handshake_hooks(const std::shared_ptr<EndpointCore>& c,
+                                   quic::QuicConnection* live_qc);
     void on_handshake_completed();
     void on_closed(const quic::CloseReason& reason);
+    void deliver_close_notifications();
+    void maybe_erase_stream_state(quic::StreamId id);
     void pump_stream_reads(quic::StreamId id);
     void pump_stream_writes(quic::StreamId id);
     void pump_accept_bi();
@@ -129,6 +139,7 @@ struct EndpointCore : std::enable_shared_from_this<EndpointCore> {
     base::SecretKey secret_key;
     base::EndpointId local_id;
     bool relay_disabled = false;
+    bool has_server_alpns = false;
     relay::RelayMap relay_map;
     std::optional<dns::UserData> user_data;
 
@@ -154,10 +165,12 @@ struct EndpointCore : std::enable_shared_from_this<EndpointCore> {
     // records accurate local/remote transport addresses and Retry validation status.
     LocalTransportAddr last_incoming_local_addr;
     std::optional<base::TransportAddr> last_incoming_remote_addr;
+    std::optional<base::EndpointId> last_incoming_peer_id;
     bool last_incoming_validated = false;
 
-    // Incoming connection queue & waiters.
-    std::deque<Incoming> pending_incoming;
+    // Incoming connection queue & waiters (bounded against pre-accept DoS).
+    static constexpr size_t kMaxPendingIncoming = 256;
+    std::deque<std::shared_ptr<ConnectionShared>> pending_incoming;
     std::deque<std::function<void(std::optional<Incoming>)>> accept_waiters;
 
     // Watchers & state snapshots.
@@ -207,6 +220,7 @@ struct EndpointCore : std::enable_shared_from_this<EndpointCore> {
         const base::CustomAddr& dst) const;
 
     void pump_tx();
+    void reap_closed();
     void reschedule_quic_timer();
     void schedule_drain_relay_recv();
     void drain_relay_recv();
@@ -220,6 +234,7 @@ struct EndpointCore : std::enable_shared_from_this<EndpointCore> {
     void start_quic_connect(const base::EndpointAddr& resolved_addr,
                             std::vector<std::vector<uint8_t>> all_alpns,
                             bool allow_0rtt,
+                            std::optional<quic::QuicTransportConfig> transport_config_override,
                             std::function<void(Result<Connection, ConnectError>)> cb);
     void start_close(std::function<void()> on_done);
 };

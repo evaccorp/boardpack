@@ -13,9 +13,28 @@ struct RouterState : public std::enable_shared_from_this<RouterState> {
     endpoint::Endpoint endpoint;
     std::vector<std::vector<uint8_t>> alpns;
     std::map<std::vector<uint8_t>, std::shared_ptr<ProtocolHandler>> handlers;
+    size_t max_pending_handshakes = RouterBuilder::kDefaultMaxPendingHandshakes;
+    size_t pending_handshakes = 0;
+    std::optional<Error> init_error;
     bool shutdown_started = false;
     bool shutdown_complete = false;
     std::vector<std::function<void()>> shutdown_waiters;
+
+    struct PendingHandshakeGuard {
+        std::weak_ptr<RouterState> state;
+
+        explicit PendingHandshakeGuard(std::weak_ptr<RouterState> s) : state(std::move(s)) {}
+        PendingHandshakeGuard(const PendingHandshakeGuard&) = delete;
+        PendingHandshakeGuard& operator=(const PendingHandshakeGuard&) = delete;
+        PendingHandshakeGuard(PendingHandshakeGuard&&) = delete;
+        PendingHandshakeGuard& operator=(PendingHandshakeGuard&&) = delete;
+
+        ~PendingHandshakeGuard() {
+            if (auto s = state.lock(); s && s->pending_handshakes > 0) {
+                --s->pending_handshakes;
+            }
+        }
+    };
 
     ~RouterState() { shutdown_started = true; }
 
@@ -48,12 +67,20 @@ struct RouterState : public std::enable_shared_from_this<RouterState> {
     }
 
     void handle_incoming(endpoint::Incoming incoming) {
+        if (max_pending_handshakes > 0 && pending_handshakes >= max_pending_handshakes) {
+            incoming.refuse(0, "too many pending handshakes");
+            return;
+        }
+        ++pending_handshakes;
         std::weak_ptr<RouterState> weak_self = weak_from_this();
+        auto guard = std::make_shared<PendingHandshakeGuard>(weak_self);
+
         // Complete the TLS/QUIC handshake first so we can inspect the negotiated ALPN.
         // `incoming` is copyable and `Incoming::accept` is idempotent once established,
         // so the matched handler's `on_connecting(incoming, ...)` still receives the full
         // `Incoming` metadata (`local_addr`, `remote_addr`, `remote_addr_validated`, `refuse`).
-        incoming.accept([weak_self, incoming](Result<endpoint::Connection, endpoint::ConnectError> res) mutable {
+        incoming.accept([weak_self, incoming, guard = std::move(guard)](
+                            Result<endpoint::Connection, endpoint::ConnectError> res) mutable {
             auto self = weak_self.lock();
             if (!self) {
                 if (res.is_ok()) {
@@ -80,8 +107,11 @@ struct RouterState : public std::enable_shared_from_this<RouterState> {
             std::shared_ptr<ProtocolHandler> handler = it->second;
             handler->on_connecting(
                 std::move(incoming),
-                [weak_self, handler, conn](
+                [weak_self, handler, conn, guard = std::move(guard)](
                     Result<endpoint::Connection, endpoint::ConnectError> accepted) mutable {
+                    // Handshake + on_connecting finished; release the pending-handshake slot
+                    // before dispatching into application handler->accept().
+                    guard.reset();
                     auto locked = weak_self.lock();
                     if (!locked || locked->shutdown_started) {
                         if (accepted.is_ok()) {
@@ -266,6 +296,12 @@ RouterBuilder& RouterBuilder::accept(std::span<const uint8_t> alpn,
     if (alpn.empty() || !handler) {
         return *this;
     }
+    if (alpn.size() > 255) {
+        if (!init_error_.has_value()) {
+            init_error_ = Error("ALPN entry exceeds 255 bytes");
+        }
+        return *this;
+    }
     std::vector<uint8_t> key(alpn.begin(), alpn.end());
     for (auto& entry : protocols_) {
         if (entry.alpn == key) {
@@ -294,9 +330,15 @@ RouterBuilder& RouterBuilder::incoming_filter(IncomingFilter filter) {
     return *this;
 }
 
+RouterBuilder& RouterBuilder::max_pending_handshakes(size_t max_pending) {
+    max_pending_handshakes_ = max_pending;
+    return *this;
+}
+
 Router RouterBuilder::spawn() {
     auto state = std::make_shared<detail::RouterState>();
     state->endpoint = endpoint_;
+    state->max_pending_handshakes = max_pending_handshakes_;
 
     state->alpns.reserve(protocols_.size());
     for (auto& entry : protocols_) {
@@ -304,20 +346,46 @@ Router RouterBuilder::spawn() {
         state->handlers.insert_or_assign(std::move(entry.alpn), std::move(entry.handler));
     }
 
-    (void)state->endpoint.set_alpns(state->alpns);
-
-    if (incoming_filter_) {
-        auto filter = std::move(incoming_filter_);
-        std::weak_ptr<detail::RouterState> weak_state = state;
-        state->endpoint.set_incoming_filter(
-            [filter = std::move(filter), weak_state](const quic::IncomingInitialInfo& info) {
-                auto locked = weak_state.lock();
-                if (!locked || locked->shutdown_started) {
-                    return quic::IncomingAction::Ignore;
-                }
-                return to_quic_incoming_action(filter(info));
-            });
+    if (init_error_.has_value()) {
+        state->init_error = init_error_;
+    } else {
+        auto alpn_res = state->endpoint.set_alpns(state->alpns);
+        if (alpn_res.is_err()) {
+            state->init_error = alpn_res.error();
+        }
     }
+
+    if (state->init_error.has_value()) {
+        // Fail closed: never leave stale ALPNs active on the underlying Endpoint.
+        state->handlers.clear();
+        state->alpns.clear();
+        (void)state->endpoint.set_alpns({});
+        state->shutdown_started = true;
+        state->endpoint.set_incoming_filter(
+            [](const quic::IncomingInitialInfo&) { return quic::IncomingAction::Ignore; });
+        return Router(std::move(state));
+    }
+
+    // Unconditionally install an incoming filter wrapping any user filter so shutdown
+    // immediately ignores new QUIC Initials (even during async handler shutdown) and
+    // excess concurrent handshakes are rejected before allocating connection state.
+    auto filter = std::move(incoming_filter_);
+    std::weak_ptr<detail::RouterState> weak_state = state;
+    state->endpoint.set_incoming_filter(
+        [filter = std::move(filter), weak_state](const quic::IncomingInitialInfo& info) {
+            auto locked = weak_state.lock();
+            if (!locked || locked->shutdown_started) {
+                return quic::IncomingAction::Ignore;
+            }
+            if (locked->max_pending_handshakes > 0 &&
+                locked->pending_handshakes >= locked->max_pending_handshakes) {
+                return quic::IncomingAction::Reject;
+            }
+            if (filter) {
+                return to_quic_incoming_action(filter(info));
+            }
+            return quic::IncomingAction::Accept;
+        });
 
     state->start_accept_loop();
     return Router(std::move(state));
@@ -336,6 +404,10 @@ const endpoint::Endpoint& Router::endpoint() const noexcept {
 
 bool Router::is_shutdown() const noexcept {
     return !state_ || state_->shutdown_started;
+}
+
+std::optional<Error> Router::init_error() const {
+    return state_ ? state_->init_error : std::nullopt;
 }
 
 void Router::shutdown(std::function<void()> on_done) {

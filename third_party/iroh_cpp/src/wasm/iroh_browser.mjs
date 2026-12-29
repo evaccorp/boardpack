@@ -22,14 +22,27 @@ function createDeferred() {
   return { id, promise };
 }
 
-function withUtf8(mod, str, fn) {
-  const s = str ?? "";
-  const len = mod.lengthBytesUTF8(s) + 1;
-  const ptr = mod._malloc(len);
+const MAX_WASM_UTF8_BYTES = 16 * 1024 * 1024;
+const MAX_WASM_BYTE_TRANSFER = 64 * 1024 * 1024;
+
+function withUtf8(mod, str, fn, sensitive = false) {
+  const s = String(str ?? "");
+  const byteLen = mod.lengthBytesUTF8(s);
+  if (!Number.isSafeInteger(byteLen) || byteLen < 0 || byteLen >= MAX_WASM_UTF8_BYTES) {
+    throw new RangeError(`UTF-8 buffer length out of bounds: ${byteLen}`);
+  }
+  const len = byteLen + 1;
+  const ptr = mod._malloc(len) >>> 0;
+  if (!ptr) {
+    throw new RangeError("WASM out of memory allocating UTF-8 buffer");
+  }
   try {
     mod.stringToUTF8(s, ptr, len);
     return fn(ptr);
   } finally {
+    if (sensitive) {
+      mod.HEAPU8.fill(0, ptr, ptr + len);
+    }
     mod._free(ptr);
   }
 }
@@ -42,7 +55,13 @@ function withBytes(mod, bytes, fn) {
       ? new TextEncoder().encode(bytes)
       : new Uint8Array(bytes);
   const len = u8.byteLength;
-  const ptr = len > 0 ? mod._malloc(len) : 0;
+  if (!Number.isSafeInteger(len) || len < 0 || len > MAX_WASM_BYTE_TRANSFER) {
+    throw new RangeError(`Byte transfer length out of bounds: ${len}`);
+  }
+  const ptr = len > 0 ? mod._malloc(len) >>> 0 : 0;
+  if (len > 0 && !ptr) {
+    throw new RangeError("WASM out of memory allocating byte buffer");
+  }
   try {
     if (len > 0) mod.HEAPU8.set(u8, ptr);
     return fn(ptr, len);
@@ -51,8 +70,13 @@ function withBytes(mod, bytes, fn) {
   }
 }
 
+function readCString(mod, ptr) {
+  const uptr = ptr >>> 0;
+  return uptr ? mod.UTF8ToString(uptr) : "";
+}
+
 function lastError(mod) {
-  return mod.UTF8ToString(mod._iroh_wasm_last_error());
+  return readCString(mod, mod._iroh_wasm_last_error());
 }
 
 export class IrohBiStream {
@@ -62,11 +86,15 @@ export class IrohBiStream {
   }
 
   write(data) {
-    const { id, promise } = createDeferred();
-    withBytes(this._mod, data, (ptr, len) => {
-      this._mod._iroh_wasm_bistream_write_all(this._handle, ptr, len, id);
-    });
-    return promise;
+    try {
+      return withBytes(this._mod, data, (ptr, len) => {
+        const { id, promise } = createDeferred();
+        this._mod._iroh_wasm_bistream_write_all(this._handle, ptr, len, id);
+        return promise;
+      });
+    } catch (err) {
+      return Promise.reject(err);
+    }
   }
 
   finish() {
@@ -77,6 +105,9 @@ export class IrohBiStream {
   }
 
   readToEnd(maxBytes = 1024 * 1024) {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_WASM_BYTE_TRANSFER) {
+      return Promise.reject(new RangeError(`Invalid maxBytes for readToEnd: ${maxBytes}`));
+    }
     const { id, promise } = createDeferred();
     this._mod._iroh_wasm_bistream_read_to_end(this._handle, maxBytes >>> 0, id);
     return promise;
@@ -97,25 +128,26 @@ export class IrohConnection {
   }
 
   remoteId() {
-    return this._mod.UTF8ToString(this._mod._iroh_wasm_conn_remote_id(this._handle));
+    return readCString(this._mod, this._mod._iroh_wasm_conn_remote_id(this._handle));
   }
 
   alpn() {
-    return this._mod.UTF8ToString(this._mod._iroh_wasm_conn_alpn(this._handle));
+    return readCString(this._mod, this._mod._iroh_wasm_conn_alpn(this._handle));
   }
 
   tlsVersion() {
-    return this._mod.UTF8ToString(this._mod._iroh_wasm_conn_tls_version(this._handle));
+    return readCString(this._mod, this._mod._iroh_wasm_conn_tls_version(this._handle));
   }
 
   negotiatedGroup() {
-    return this._mod.UTF8ToString(
+    return readCString(
+      this._mod,
       this._mod._iroh_wasm_conn_negotiated_group(this._handle)
     );
   }
 
   cipherName() {
-    return this._mod.UTF8ToString(this._mod._iroh_wasm_conn_cipher_name(this._handle));
+    return readCString(this._mod, this._mod._iroh_wasm_conn_cipher_name(this._handle));
   }
 
   is0RttAccepted() {
@@ -154,13 +186,15 @@ export class IrohConnection {
 
   async close(appCode = 0, reason = "") {
     if (!this._handle) return;
+    const h = this._handle;
+    this._handle = 0;
+    const code = Number.isSafeInteger(appCode) && appCode >= 0 ? appCode >>> 0 : 0;
     withUtf8(this._mod, reason, (rptr) => {
-      this._mod._iroh_wasm_conn_close(this._handle, appCode >>> 0, rptr);
+      this._mod._iroh_wasm_conn_close(h, code, rptr);
     });
     // Allow close frame to flush on the JS event loop before freeing handle.
     await new Promise((r) => setTimeout(r, 20));
-    this._mod._iroh_wasm_conn_destroy(this._handle);
-    this._handle = 0;
+    this._mod._iroh_wasm_conn_destroy(h);
   }
 }
 
@@ -172,7 +206,12 @@ export class IrohEndpoint {
 
   static async bind(mod, options = {}) {
     const json = JSON.stringify(options);
-    const handle = withUtf8(mod, json, (ptr) => mod._iroh_wasm_endpoint_bind(ptr));
+    const handle = withUtf8(
+      mod,
+      json,
+      (ptr) => mod._iroh_wasm_endpoint_bind(ptr) >>> 0,
+      /*sensitive=*/ true
+    );
     if (!handle) {
       throw new Error(lastError(mod) || "IrohEndpoint.bind() failed");
     }
@@ -180,18 +219,20 @@ export class IrohEndpoint {
   }
 
   id() {
-    return this._mod.UTF8ToString(this._mod._iroh_wasm_endpoint_id(this._handle));
+    return readCString(this._mod, this._mod._iroh_wasm_endpoint_id(this._handle));
   }
 
   addr() {
-    const raw = this._mod.UTF8ToString(
+    const raw = readCString(
+      this._mod,
       this._mod._iroh_wasm_endpoint_addr_json(this._handle)
     );
     return JSON.parse(raw || "{}");
   }
 
   homeRelay() {
-    return this._mod.UTF8ToString(
+    return readCString(
+      this._mod,
       this._mod._iroh_wasm_endpoint_home_relay(this._handle)
     );
   }
@@ -224,12 +265,13 @@ export class IrohEndpoint {
       typeof peerIdOrAddr === "string"
         ? peerIdOrAddr
         : JSON.stringify(peerIdOrAddr);
-    const { id, promise } = createDeferred();
-    withUtf8(this._mod, peerStr, (pptr) => {
+    const promise = withUtf8(this._mod, peerStr, (pptr) =>
       withUtf8(this._mod, alpn, (aptr) => {
+        const { id, promise: p } = createDeferred();
         this._mod._iroh_wasm_endpoint_connect(this._handle, pptr, aptr, id);
-      });
-    });
+        return p;
+      })
+    );
     const cid = await promise;
     return new IrohConnection(this._mod, cid);
   }

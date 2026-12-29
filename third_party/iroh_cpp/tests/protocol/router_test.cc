@@ -970,5 +970,209 @@ TEST(RouterTest, MultiAlpnDispatchUnknownAlpnRefusalAndOnConnecting) {
     loop.drain_ready();
 }
 
+// Regression test for RT-1: oversized ALPN (>255B) surfaces init_error, fails closed, and clears
+// any pre-existing stale ALPNs on the Endpoint.
+TEST(RouterTest, OversizedAlpnFailsClosedAndClearsStaleAlpns) {
+    io::MockEventLoop loop;
+    ProtocolTestNetwork net_io(loop);
+    net::TestNetwork test_net;
+
+    const SecretKey k1 = make_key(60);
+    const SecretKey k2 = make_key(61);
+    auto server = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k1)
+                      .alpns({to_bytes(kEchoAlpn)})
+                      .add_custom_transport(test_net.create_transport(k1.public_key()).value())
+                      .bind(loop, net_io.http(), net_io.ws())
+                      .value();
+    auto client = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k2)
+                      .add_custom_transport(test_net.create_transport(k2.public_key()).value())
+                      .bind(loop, net_io.http(), net_io.ws())
+                      .value();
+
+    const std::string oversized_alpn(256, 'a');
+    bool echo_called = false;
+    Router router = Router::builder(server)
+                        .accept(kEchoAlpn, [&](Connection) { echo_called = true; })
+                        .accept(oversized_alpn, [&](Connection) {})
+                        .spawn();
+
+    EXPECT_TRUE(router.init_error().has_value());
+    EXPECT_TRUE(router.is_shutdown());
+
+    // Pre-existing kEchoAlpn must NOT accept connections after Router failed closed.
+    bool completed = false;
+    client.connect(server.addr(), kEchoAlpn,
+                   [&](Result<Connection, ConnectError>) { completed = true; });
+    EXPECT_FALSE(net_io.drive_until([&]() { return completed; }, /*max_ms=*/300));
+    EXPECT_FALSE(echo_called);
+
+    server.close();
+    client.close();
+    loop.drain_ready();
+}
+
+// Regression test for RT-1: max_pending_handshakes rejects excess concurrent handshakes and
+// recovers once pending slots drain.
+TEST(RouterTest, MaxPendingHandshakesBoundsConcurrency) {
+    io::MockEventLoop loop;
+    ProtocolTestNetwork net_io(loop);
+    net::TestNetwork test_net;
+
+    const SecretKey k_srv = make_key(62);
+    const SecretKey k_c1 = make_key(63);
+    const SecretKey k_c2 = make_key(64);
+    const SecretKey k_c3 = make_key(65);
+
+    auto server = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_srv)
+                      .add_custom_transport(test_net.create_transport(k_srv.public_key()).value())
+                      .bind(loop, net_io.http(), net_io.ws())
+                      .value();
+    auto c1 = Endpoint::builder(Preset::Minimal)
+                  .secret_key(k_c1)
+                  .add_custom_transport(test_net.create_transport(k_c1.public_key()).value())
+                  .bind(loop, net_io.http(), net_io.ws())
+                  .value();
+    auto c2 = Endpoint::builder(Preset::Minimal)
+                  .secret_key(k_c2)
+                  .add_custom_transport(test_net.create_transport(k_c2.public_key()).value())
+                  .bind(loop, net_io.http(), net_io.ws())
+                  .value();
+    auto c3 = Endpoint::builder(Preset::Minimal)
+                  .secret_key(k_c3)
+                  .add_custom_transport(test_net.create_transport(k_c3.public_key()).value())
+                  .bind(loop, net_io.http(), net_io.ws())
+                  .value();
+
+    // Hold the first connection inside on_connecting to occupy the single pending slot.
+    std::function<void()> release_first;
+    int accepted_count = 0;
+    auto gated_handler = make_protocol_handler(
+        [&](Connection) { ++accepted_count; },
+        nullptr,
+        [&](Incoming inc, std::function<void(Result<Connection, ConnectError>)> cb) {
+            if (!release_first) {
+                release_first = [inc = std::move(inc), cb = std::move(cb)]() mutable {
+                    inc.accept(std::move(cb));
+                };
+                return;
+            }
+            inc.accept(std::move(cb));
+        });
+
+    Router router = Router::builder(server)
+                        .accept(kEchoAlpn, std::move(gated_handler))
+                        .max_pending_handshakes(1)
+                        .spawn();
+    ASSERT_FALSE(router.init_error().has_value());
+
+    bool c1_connected = false;
+    c1.connect(server.addr(), kEchoAlpn, [&](Result<Connection, ConnectError> r) {
+        ASSERT_TRUE(r.is_ok()) << r.error().message;
+        c1_connected = true;
+    });
+    ASSERT_TRUE(net_io.drive_until([&]() { return c1_connected && static_cast<bool>(release_first); }));
+    EXPECT_EQ(accepted_count, 0);
+
+    // While c1 occupies the pending slot, c2 must be rejected.
+    std::optional<Result<Connection, ConnectError>> c2_res;
+    c2.connect(server.addr(), kEchoAlpn,
+               [&](Result<Connection, ConnectError> r) { c2_res = std::move(r); });
+    ASSERT_TRUE(net_io.drive_until([&]() { return c2_res.has_value(); }));
+    EXPECT_TRUE(c2_res->is_err());
+
+    // Release c1 -> slot frees up -> c3 succeeds.
+    release_first();
+    ASSERT_TRUE(net_io.drive_until([&]() { return accepted_count == 1; }));
+
+    std::optional<Result<Connection, ConnectError>> c3_res;
+    c3.connect(server.addr(), kEchoAlpn,
+               [&](Result<Connection, ConnectError> r) { c3_res = std::move(r); });
+    ASSERT_TRUE(net_io.drive_until([&]() { return c3_res.has_value() && accepted_count == 2; }));
+    EXPECT_TRUE(c3_res->is_ok());
+
+    router.shutdown();
+    c1.close();
+    c2.close();
+    c3.close();
+    loop.drain_ready();
+}
+
+// Regression test for RT-1: even when no user incoming_filter is configured, Router::shutdown()
+// immediately blocks new QUIC Initials during async ProtocolHandler::shutdown().
+TEST(RouterTest, ShutdownBlocksNewInitialsWithoutUserFilter) {
+    io::MockEventLoop loop;
+    ProtocolTestNetwork net_io(loop);
+    net::TestNetwork test_net;
+
+    class SlowShutdownHandler final : public ProtocolHandler {
+    public:
+        explicit SlowShutdownHandler(io::MockEventLoop& l) : loop_(l) {}
+
+        void accept(Connection) override { ++accepted_count; }
+
+        void shutdown(std::function<void()> on_done) override {
+            loop_.schedule_after(400, [cb = std::move(on_done)]() mutable {
+                if (cb) cb();
+            });
+        }
+
+        int accepted_count = 0;
+
+    private:
+        io::MockEventLoop& loop_;
+    };
+
+    const SecretKey k_srv = make_key(66);
+    const SecretKey k_c1 = make_key(67);
+    const SecretKey k_c2 = make_key(68);
+    auto server = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_srv)
+                      .add_custom_transport(test_net.create_transport(k_srv.public_key()).value())
+                      .bind(loop, net_io.http(), net_io.ws())
+                      .value();
+    auto c1 = Endpoint::builder(Preset::Minimal)
+                  .secret_key(k_c1)
+                  .add_custom_transport(test_net.create_transport(k_c1.public_key()).value())
+                  .bind(loop, net_io.http(), net_io.ws())
+                  .value();
+    auto c2 = Endpoint::builder(Preset::Minimal)
+                  .secret_key(k_c2)
+                  .add_custom_transport(test_net.create_transport(k_c2.public_key()).value())
+                  .bind(loop, net_io.http(), net_io.ws())
+                  .value();
+
+    auto handler = std::make_shared<SlowShutdownHandler>(loop);
+    Router router = Router::builder(server).accept(kEchoAlpn, handler).spawn();
+
+    bool shut_done = false;
+    router.shutdown([&]() { shut_done = true; });
+    EXPECT_TRUE(router.is_shutdown());
+    EXPECT_FALSE(server.is_closed());
+
+    // Two new clients attempting to connect during the 400ms async handler shutdown must both
+    // fail to complete handshake (Initial packets ignored immediately).
+    bool c1_ok = false;
+    bool c2_ok = false;
+    c1.connect(server.addr(), kEchoAlpn, [&](Result<Connection, ConnectError> r) {
+        if (r.is_ok()) c1_ok = true;
+    });
+    c2.connect(server.addr(), kEchoAlpn, [&](Result<Connection, ConnectError> r) {
+        if (r.is_ok()) c2_ok = true;
+    });
+
+    ASSERT_TRUE(net_io.drive_until([&]() { return shut_done; }, /*max_ms=*/1500));
+    EXPECT_FALSE(c1_ok);
+    EXPECT_FALSE(c2_ok);
+    EXPECT_EQ(handler->accepted_count, 0);
+    EXPECT_EQ(server.metrics().connections_accepted, 0u);
+
+    c1.close();
+    c2.close();
+    loop.drain_ready();
+}
+
 }  // namespace
 }  // namespace iroh::protocol

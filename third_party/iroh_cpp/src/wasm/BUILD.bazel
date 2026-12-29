@@ -62,6 +62,7 @@ iroh_cc_binary(
         "//src/io:io_interface",
         "//src/io/wasm:io_wasm",
         "//src/net/discovery:iroh_net_discovery",
+        "//third_party/openssl:crypto",
         "@nlohmann_json//:json",
     ],
 )
