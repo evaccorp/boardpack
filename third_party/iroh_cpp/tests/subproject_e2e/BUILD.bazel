@@ -1,0 +1,37 @@
+load("@iroh_cpp//bazel:cc_defs.bzl", "iroh_wasm_binary")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_test")
+
+# Native C++20 external subproject consumer test depending ONLY on `@iroh_cpp//:iroh`.
+cc_test(
+    name = "consumer_test",
+    srcs = ["consumer_test.cc"],
+    deps = [
+        "@googletest//:gtest_main",
+        "@iroh_cpp//:iroh",
+    ],
+)
+
+# Single-threaded wasm32-emscripten external subproject consumer binary depending ONLY on
+# `@iroh_cpp//:iroh` and `@iroh_cpp//bazel:cc_defs.bzl` (zero root overrides, no emsdk dep).
+cc_binary(
+    name = "consumer_wasm_app",
+    srcs = ["consumer_wasm_main.cc"],
+    linkopts = [
+        "-sALLOW_MEMORY_GROWTH=1",
+        "-sINITIAL_MEMORY=33554432",
+    ],
+    tags = ["manual"],
+    deps = [
+        "@iroh_cpp//:iroh",
+    ],
+)
+
+iroh_wasm_binary(
+    name = "consumer_wasm",
+    cc_target = ":consumer_wasm_app",
+    outputs = [
+        "consumer_wasm_app.js",
+        "consumer_wasm_app.wasm",
+    ],
+    threads = "off",
+)

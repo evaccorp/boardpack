@@ -1,0 +1,20 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "iroh_base",
+    srcs = [
+        "encoding.cc",
+        "endpoint_addr.cc",
+        "key.cc",
+        "postcard.cc",
+        "relay_url.cc",
+        "varint.cc",
+    ],
+    deps = [
+        "//include/iroh/base:headers",
+        "//third_party/openssl:crypto",
+        "@nlohmann_json//:json",
+    ],
+)

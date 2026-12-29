@@ -1,0 +1,17 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "io_wasm",
+    srcs = [
+        "wasm_event_loop.cc",
+        "wasm_http_client.cc",
+        "wasm_websocket_client.cc",
+    ],
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+    deps = [
+        "//include/iroh/io:wasm_hdrs",
+        "//src/io:io_interface",
+    ],
+)

@@ -1,0 +1,9 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "headers",
+    hdrs = ["browser_api.hpp"],
+    strip_include_prefix = "/include",
+)

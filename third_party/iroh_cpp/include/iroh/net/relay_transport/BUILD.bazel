@@ -1,0 +1,19 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "headers",
+    hdrs = [
+        "active_relay_actor.hpp",
+        "relay_actor.hpp",
+        "relay_status.hpp",
+        "relay_transport.hpp",
+    ],
+    include_prefix = "iroh/net/relay_transport",
+    deps = [
+        "//include/iroh/base:headers",
+        "//include/iroh/io:interface_hdrs",
+        "//include/iroh/relay:headers",
+    ],
+)

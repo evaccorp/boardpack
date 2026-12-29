@@ -1,0 +1,27 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_test(
+    name = "endpoint_test",
+    srcs = [
+        "endpoint_test.cc",
+        "mock_infra.hpp",
+    ],
+    deps = [
+        "//src/endpoint:iroh_endpoint",
+        "@googletest//:gtest_main",
+    ],
+)
+
+iroh_cc_test(
+    name = "test_transport_endpoint_test",
+    srcs = [
+        "mock_infra.hpp",
+        "test_transport_endpoint_test.cc",
+    ],
+    deps = [
+        "//src/endpoint:iroh_endpoint",
+        "@googletest//:gtest_main",
+    ],
+)

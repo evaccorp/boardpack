@@ -1,0 +1,16 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "headers",
+    hdrs = [
+        "router.hpp",
+    ],
+    include_prefix = "iroh/protocol",
+    deps = [
+        "//include/iroh/base:headers",
+        "//include/iroh/endpoint:headers",
+        "//include/iroh/quic:headers",
+    ],
+)

@@ -1,0 +1,25 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+# Pure C++20 abstract I/O interfaces + MockEventLoop + HTTP/1.1 & RFC 6455 codecs.
+# Zero dependency on base/dns/relay/quic or platform sockets/OpenSSL.
+iroh_cc_library(
+    name = "io_interface",
+    srcs = [
+        "codec.cc",
+        "mock_event_loop.cc",
+    ],
+    deps = [
+        "//include/iroh/io:interface_hdrs",
+    ],
+)
+
+# Platform-selected concrete I/O adapter (native Winsock/POSIX+OpenSSL vs WASM Emscripten).
+alias(
+    name = "io",
+    actual = select({
+        "@platforms//cpu:wasm32": "//src/io/wasm:io_wasm",
+        "//conditions:default": "//src/io/native:io_native",
+    }),
+)

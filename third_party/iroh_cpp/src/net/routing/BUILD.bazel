@@ -1,0 +1,20 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "iroh_net_routing",
+    srcs = [
+        "biased_rtt_path_selector.cc",
+        "path_state.cc",
+        "remote_map.cc",
+        "test_transport.cc",
+    ],
+    deps = [
+        "//include/iroh/net/routing:headers",
+        "//src/base:iroh_base",
+        "//src/dns:iroh_dns",
+        "//src/io:io_interface",
+        "//src/net/discovery:iroh_net_discovery",
+    ],
+)

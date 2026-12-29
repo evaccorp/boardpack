@@ -1,0 +1,17 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "headers",
+    hdrs = [
+        "attrs.hpp",
+        "dns_wire.hpp",
+        "endpoint_info.hpp",
+        "pkarr.hpp",
+    ],
+    include_prefix = "iroh/dns",
+    deps = [
+        "//include/iroh/base:headers",
+    ],
+)

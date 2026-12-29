@@ -1,0 +1,16 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "config.h",
+    "ngtcp2.BUILD.bazel",
+])
+
+alias(
+    name = "ngtcp2",
+    actual = "@iroh_ngtcp2//:ngtcp2",
+)
+
+alias(
+    name = "ngtcp2_crypto_ossl",
+    actual = "@iroh_ngtcp2//:ngtcp2_crypto_ossl",
+)

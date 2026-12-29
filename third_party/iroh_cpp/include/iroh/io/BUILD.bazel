@@ -1,0 +1,33 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "interface_hdrs",
+    hdrs = [
+        "codec.hpp",
+        "error.hpp",
+        "event_loop.hpp",
+        "http_client.hpp",
+        "websocket.hpp",
+    ],
+    strip_include_prefix = "/include",
+)
+
+iroh_cc_library(
+    name = "native_hdrs",
+    hdrs = [
+        "native.hpp",
+    ],
+    strip_include_prefix = "/include",
+    deps = [":interface_hdrs"],
+)
+
+iroh_cc_library(
+    name = "wasm_hdrs",
+    hdrs = [
+        "wasm.hpp",
+    ],
+    strip_include_prefix = "/include",
+    deps = [":interface_hdrs"],
+)

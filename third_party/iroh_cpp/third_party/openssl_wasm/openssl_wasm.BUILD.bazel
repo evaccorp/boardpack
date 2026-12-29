@@ -1,0 +1,126 @@
+"""Bazel build file for OpenSSL 4.1.1 targeting single-threaded 32-bit wasm32-emscripten."""
+
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load(
+    "@@OPENSSL_COMMON_BZL@@",
+    "COMMON_CRYPTO_SRCS",
+    "COMMON_SSL_SRCS",
+)
+load(
+    "@@OPENSSL_NO_ASM_BZL@@",
+    "NO_ASM_CRYPTO_EXTRA_SRCS",
+    "NO_ASM_SSL_EXTRA_SRCS",
+)
+load(
+    "@@OPENSSL_GEN_SRCS_BZL@@",
+    "COMMON_GENERATED_CRYPTO_SRCS",
+    "GENERATED_CRYPTO_EXTRA_SRCS",
+)
+load(
+    "@@OPENSSL_TEMPLATES_BZL@@",
+    "DOFILE_SRC_TEMPLATES",
+    "STDOUT_SCRIPTS",
+)
+
+package(default_visibility = ["//visibility:public"])
+
+_GENERATED_SRC_DIRS = sorted({
+    path.rsplit("/", 1)[0]: None
+    for path in list(DOFILE_SRC_TEMPLATES.values()) + [out for out in STDOUT_SCRIPTS if not out.endswith(".c")]
+    if not path.startswith("include/")
+})
+
+_BASE_INCLUDES = [
+    "include",
+    "providers/implementations/macs",
+    "providers/implementations/include",
+    "providers/common/include",
+    "providers/fips/include",
+    "crypto",
+]
+
+_LIBCRYPTO_INCLUDES = _BASE_INCLUDES + [
+    d
+    for d in _GENERATED_SRC_DIRS
+    if d not in _BASE_INCLUDES
+]
+
+_COMMON_COPTS = [
+    "-DL_ENDIAN",
+    "-DNDEBUG",
+    "-DOPENSSLDIR=\\\"/etc/ssl\\\"",
+    "-DENGINESDIR=\\\"/dev/null\\\"",
+    "-DMODULESDIR=\\\"/dev/null\\\"",
+    "-DOPENSSL_NO_ASM",
+    "-DOPENSSL_NO_KTLS",
+    "-DOPENSSL_NO_DSO",
+    "-DOPENSSL_NO_ASYNC",
+    "-DOPENSSL_NO_THREADS",
+    "-DOPENSSL_NO_THREAD_POOL",
+    "-DOPENSSL_NO_DEFAULT_THREAD_POOL",
+    "-Wno-unused-command-line-argument",
+    "-Wno-deprecated-declarations",
+]
+
+_CRYPTO_HDRS = glob(
+    include = [
+        "crypto/**/*.h",
+        "include/**/*.h",
+        "providers/**/*.h",
+        "providers/*.inc",
+        "providers/implementations/**/*.inc",
+        "crypto/**/*.def",
+        "crypto/**/*.inc",
+        "include/**/*.def",
+        "include/**/*.inc",
+    ],
+    allow_empty = True,
+)
+
+_CRYPTO_TEXTUAL_HDRS = [
+    "crypto/des/ncbc_enc.c",
+    "crypto/LPdir_unix.c",
+] + glob(
+    include = ["providers/implementations/**/*.c"],
+    allow_empty = True,
+)
+
+_NO_ASM_GEN_SRCS = COMMON_GENERATED_CRYPTO_SRCS + GENERATED_CRYPTO_EXTRA_SRCS["no_asm"]
+
+# OpenSSL's crypto/thread/build.info excludes crypto/thread/internal.c when
+# thread-pool is disabled (single-threaded wasm32).
+_EXCLUDED_WASM_CRYPTO_SRCS = {
+    "crypto/thread/internal.c": True,
+}
+
+_WASM_CRYPTO_SRCS = [
+    s
+    for s in COMMON_CRYPTO_SRCS + NO_ASM_CRYPTO_EXTRA_SRCS + _NO_ASM_GEN_SRCS
+    if s not in _EXCLUDED_WASM_CRYPTO_SRCS
+]
+
+cc_library(
+    name = "crypto",
+    srcs = _WASM_CRYPTO_SRCS,
+    hdrs = _CRYPTO_HDRS,
+    copts = _COMMON_COPTS,
+    includes = _LIBCRYPTO_INCLUDES,
+    textual_hdrs = _CRYPTO_TEXTUAL_HDRS,
+)
+
+_SSL_HDRS = glob(
+    include = [
+        "ssl/**/*.h",
+        "include/**/*.h",
+    ],
+    allow_empty = True,
+)
+
+cc_library(
+    name = "ssl",
+    srcs = COMMON_SSL_SRCS + NO_ASM_SSL_EXTRA_SRCS,
+    hdrs = _SSL_HDRS,
+    copts = _COMMON_COPTS,
+    includes = ["include"],
+    deps = [":crypto"],
+)

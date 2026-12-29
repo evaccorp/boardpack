@@ -1,0 +1,12 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_test(
+    name = "router_test",
+    srcs = ["router_test.cc"],
+    deps = [
+        "//:iroh_core",
+        "@googletest//:gtest_main",
+    ],
+)

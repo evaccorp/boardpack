@@ -1,0 +1,18 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "headers",
+    hdrs = [
+        "connection.hpp",
+        "endpoint_engine.hpp",
+        "mapped_addrs.hpp",
+        "tls.hpp",
+        "transport_config.hpp",
+    ],
+    include_prefix = "iroh/quic",
+    deps = [
+        "//include/iroh/base:headers",
+    ],
+)

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>iroh-cpp WASM Browser Test Runner</title>
+</head>
+<body>
+  <h1>iroh-cpp WASM Browser Test Runner</h1>
+  <pre id="output"></pre>
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const scriptUrl = params.get("script");
+    const outputEl = document.getElementById("output");
+    window.__irohLogs = [];
+    window.__irohErrors = [];
+    window.__irohCrossOriginIsolated = !!window.crossOriginIsolated;
+
+    function append(line, isErr) {
+      window.__irohLogs.push(line);
+      if (isErr) window.__irohErrors.push(line);
+      outputEl.textContent += (isErr ? "[ERR] " : "") + line + "\n";
+      (isErr ? console.error : console.log)(line);
+    }
+
+    window.Module = {
+      print: (text) => append(String(text), false),
+      printErr: (text) => append(String(text), true),
+      onAbort: (what) => append("ABORT: " + String(what), true),
+    };
+
+    if (!scriptUrl) {
+      append("ERROR: missing ?script= query parameter", true);
+    } else {
+      const s = document.createElement("script");
+      s.src = scriptUrl;
+      s.onerror = (e) => append("SCRIPT_LOAD_ERROR: " + scriptUrl, true);
+      document.body.appendChild(s);
+    }
+  </script>
+</body>
+</html>

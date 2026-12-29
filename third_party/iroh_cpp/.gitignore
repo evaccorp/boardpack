@@ -1,0 +1,16 @@
+# Bazel build artifacts
+/bazel-*
+
+# Machine-local Bazel overrides (e.g. BAZEL_VC for Visual Studio BuildTools)
+/.bazelrc.user
+
+# Local JS / test harness caches
+node_modules/
+.cache/
+
+# IDE / OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

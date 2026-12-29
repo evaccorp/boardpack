@@ -10,3 +10,4 @@ test --test_env=TMP
 test --test_env=USERPROFILE
 test --test_env=LOCALAPPDATA
 test --test_env=HOME
+try-import %workspace%/.bazelrc.user

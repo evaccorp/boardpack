@@ -1,0 +1,33 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_test(
+    name = "relay_transport_test",
+    srcs = [
+        "mock_ws_relay_client.hpp",
+        "relay_transport_test.cc",
+    ],
+    deps = [
+        "//src/base:iroh_base",
+        "//src/io:io_interface",
+        "//src/net/relay_transport:iroh_net_relay_transport",
+        "//src/relay:iroh_relay",
+        "@googletest//:gtest_main",
+    ],
+)
+
+iroh_cc_test(
+    name = "relay_actor_test",
+    srcs = [
+        "mock_ws_relay_client.hpp",
+        "relay_actor_test.cc",
+    ],
+    deps = [
+        "//src/base:iroh_base",
+        "//src/io:io_interface",
+        "//src/net/relay_transport:iroh_net_relay_transport",
+        "//src/relay:iroh_relay",
+        "@googletest//:gtest_main",
+    ],
+)

@@ -1,0 +1,15 @@
+module(
+    name = "iroh_subproject_consumer",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rules_cc", version = "0.2.31")
+bazel_dep(name = "googletest", version = "1.18.0.bcr.1", dev_dependency = True)
+bazel_dep(name = "iroh_cpp", version = "1.7.0")
+
+# Point to the local checkout of iroh_cpp; notice ZERO overrides for openssl,
+# ngtcp2, blake3, or emsdk — proving iroh_cpp is fully self-contained as a subproject.
+local_path_override(
+    module_name = "iroh_cpp",
+    path = "../..",
+)

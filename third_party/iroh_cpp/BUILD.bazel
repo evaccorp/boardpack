@@ -1,0 +1,39 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "MODULE.bazel",
+    ".bazelversion",
+])
+
+# Complete sans-I/O + abstract-I/O iroh stack (no concrete platform sockets/Emscripten JS).
+iroh_cc_library(
+    name = "iroh_core",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//include/iroh:headers",
+        "//src/base:iroh_base",
+        "//src/dns:iroh_dns",
+        "//src/endpoint:iroh_endpoint",
+        "//src/io:io_interface",
+        "//src/net/discovery:iroh_net_discovery",
+        "//src/net/net_report:iroh_net_net_report",
+        "//src/net/relay_transport:iroh_net_relay_transport",
+        "//src/net/routing:iroh_net_routing",
+        "//src/protocol:iroh_protocol",
+        "//src/quic:iroh_quic",
+        "//src/relay:iroh_relay",
+    ],
+)
+
+# Public umbrella library: full iroh stack + platform-selected native or WASM I/O adapter.
+# External Bazel consumers depend on `@iroh_cpp//:iroh`.
+iroh_cc_library(
+    name = "iroh",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":iroh_core",
+        "//src/io:io",
+    ],
+)

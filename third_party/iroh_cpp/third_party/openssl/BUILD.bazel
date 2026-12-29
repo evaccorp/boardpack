@@ -1,0 +1,17 @@
+package(default_visibility = ["//visibility:public"])
+
+alias(
+    name = "crypto",
+    actual = select({
+        "@platforms//cpu:wasm32": "@iroh_openssl_wasm//:crypto",
+        "//conditions:default": "@openssl//:crypto",
+    }),
+)
+
+alias(
+    name = "ssl",
+    actual = select({
+        "@platforms//cpu:wasm32": "@iroh_openssl_wasm//:ssl",
+        "//conditions:default": "@openssl//:ssl",
+    }),
+)

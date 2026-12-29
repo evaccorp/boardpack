@@ -1,0 +1,12 @@
+{
+  "name": "iroh-cpp-browser-tests",
+  "version": "1.7.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node run_browser_tests.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.50.0"
+  }
+}

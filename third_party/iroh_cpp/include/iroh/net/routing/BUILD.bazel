@@ -1,0 +1,19 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "headers",
+    hdrs = [
+        "biased_rtt_path_selector.hpp",
+        "path_state.hpp",
+        "remote_map.hpp",
+        "test_transport.hpp",
+    ],
+    include_prefix = "iroh/net/routing",
+    deps = [
+        "//include/iroh/base:headers",
+        "//include/iroh/io:interface_hdrs",
+        "//include/iroh/net/discovery:headers",
+    ],
+)

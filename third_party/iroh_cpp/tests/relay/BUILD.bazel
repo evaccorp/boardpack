@@ -1,0 +1,49 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_test(
+    name = "http_and_map_test",
+    srcs = ["http_and_map_test.cc"],
+    deps = [
+        "//src/base:iroh_base",
+        "//src/relay:iroh_relay",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
+iroh_cc_test(
+    name = "relay_proto_test",
+    srcs = ["relay_proto_test.cc"],
+    deps = [
+        "//src/base:iroh_base",
+        "//src/relay:iroh_relay",
+        "@googletest//:gtest_main",
+    ],
+)
+
+iroh_cc_test(
+    name = "handshake_test",
+    srcs = ["handshake_test.cc"],
+    deps = [
+        "//src/base:iroh_base",
+        "//src/relay:iroh_relay",
+        "@blake3//:blake3",
+        "@googletest//:gtest_main",
+    ],
+)
+
+iroh_cc_test(
+    name = "client_session_test",
+    srcs = [
+        "client_session_test.cc",
+        "mock_relay_server.hpp",
+    ],
+    deps = [
+        "//src/base:iroh_base",
+        "//src/relay:iroh_relay",
+        "@blake3//:blake3",
+        "@googletest//:gtest_main",
+    ],
+)

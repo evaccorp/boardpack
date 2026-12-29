@@ -1,0 +1,19 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_test")
+
+iroh_cc_test(
+    name = "live_n0_relay_test",
+    size = "large",
+    srcs = ["live_n0_relay_test.cc"],
+    tags = [
+        "external",
+        "manual",
+    ],
+    deps = [
+        "//src/base:iroh_base",
+        "//src/endpoint:iroh_endpoint",
+        "//src/io/native:io_native",
+        "//src/net/discovery:iroh_net_discovery",
+        "//src/quic:iroh_quic",
+        "@googletest//:gtest",
+    ],
+)

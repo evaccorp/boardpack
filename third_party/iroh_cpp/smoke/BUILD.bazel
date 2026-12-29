@@ -1,0 +1,51 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_binary", "iroh_cc_library", "iroh_cc_test", "iroh_wasm_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "quic_rpk_smoke_lib",
+    srcs = ["quic_rpk_smoke.cc"],
+    hdrs = ["quic_rpk_smoke.h"],
+    deps = [
+        "//third_party/ngtcp2:ngtcp2",
+        "//third_party/ngtcp2:ngtcp2_crypto_ossl",
+        "//third_party/openssl:crypto",
+        "//third_party/openssl:ssl",
+        "@blake3//:blake3",
+    ],
+)
+
+iroh_cc_test(
+    name = "quic_rpk_smoke_test",
+    srcs = ["quic_rpk_smoke_test.cc"],
+    deps = [
+        ":quic_rpk_smoke_lib",
+        "@googletest//:gtest_main",
+    ],
+)
+
+iroh_cc_binary(
+    name = "quic_rpk_smoke_wasm_cc",
+    srcs = ["quic_rpk_smoke_main.cc"],
+    linkopts = select({
+        "@platforms//cpu:wasm32": [
+            "-sALLOW_MEMORY_GROWTH=1",
+            "-sINITIAL_MEMORY=33554432",
+            "-sEXIT_RUNTIME=1",
+        ],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    deps = [":quic_rpk_smoke_lib"],
+)
+
+iroh_wasm_binary(
+    name = "quic_rpk_smoke_wasm",
+    cc_target = ":quic_rpk_smoke_wasm_cc",
+    outputs = [
+        "quic_rpk_smoke_wasm.js",
+        "quic_rpk_smoke_wasm.wasm",
+    ],
+    tags = ["manual"],
+    threads = "off",
+)

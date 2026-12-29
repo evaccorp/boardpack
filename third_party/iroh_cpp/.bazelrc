@@ -1,0 +1,38 @@
+# iroh-cpp Bazel configuration (portable across Windows, Linux, macOS, and WASM).
+# Machine-local overrides (such as BAZEL_VC) belong in gitignored .bazelrc.user.
+
+common --enable_bzlmod
+common --enable_platform_specific_config
+
+# Show detailed errors on test failures.
+test --test_output=errors
+
+# Native Windows (MSVC) C++20 settings.
+build:windows --cxxopt=/std:c++20
+build:windows --cxxopt=/Zc:__cplusplus
+build:windows --cxxopt=/utf-8
+build:windows --host_cxxopt=/std:c++20
+build:windows --host_cxxopt=/utf-8
+build:windows --features=compiler_param_file
+
+# Native Linux / macOS C++20 settings.
+build:linux --cxxopt=-std=c++20
+build:linux --host_cxxopt=-std=c++20
+build:macos --cxxopt=-std=c++20
+build:macos --host_cxxopt=-std=c++20
+
+# Single-threaded wasm32-emscripten config (no pthreads / no SharedArrayBuffer).
+# Disables platform_specific_config so Windows /std:c++20 never leaks into em++.
+build:wasm --noenable_platform_specific_config
+build:wasm --platforms=@emsdk//:platform_wasm
+build:wasm --cpu=wasm
+build:wasm --compiler=emscripten
+build:wasm --dynamic_mode=off
+build:wasm --custom_malloc=@emsdk//emscripten_toolchain:malloc
+build:wasm --features=-use_pthreads
+build:wasm --cxxopt=-std=c++20
+build:wasm --copt=-O2
+build:wasm --linkopt=-O2
+
+# Load optional machine-local settings (e.g. BAZEL_VC on Windows BuildTools).
+try-import %workspace%/.bazelrc.user

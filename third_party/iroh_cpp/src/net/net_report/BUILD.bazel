@@ -1,0 +1,18 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "iroh_net_net_report",
+    srcs = [
+        "net_report.cc",
+        "probes.cc",
+        "report.cc",
+    ],
+    deps = [
+        "//include/iroh/net/net_report:headers",
+        "//src/base:iroh_base",
+        "//src/io:io_interface",
+        "//src/net/discovery:iroh_net_discovery",
+    ],
+)

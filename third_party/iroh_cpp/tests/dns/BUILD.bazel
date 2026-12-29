@@ -1,0 +1,21 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_test(
+    name = "endpoint_info_test",
+    srcs = ["endpoint_info_test.cc"],
+    deps = [
+        "//src/dns:iroh_dns",
+        "@googletest//:gtest_main",
+    ],
+)
+
+iroh_cc_test(
+    name = "pkarr_and_wire_test",
+    srcs = ["pkarr_and_wire_test.cc"],
+    deps = [
+        "//src/dns:iroh_dns",
+        "@googletest//:gtest_main",
+    ],
+)

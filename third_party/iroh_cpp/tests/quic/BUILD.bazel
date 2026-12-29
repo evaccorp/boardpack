@@ -1,0 +1,33 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_test")
+
+iroh_cc_test(
+    name = "mapped_addrs_test",
+    srcs = ["mapped_addrs_test.cc"],
+    deps = [
+        "//src/base:iroh_base",
+        "//src/quic:iroh_quic",
+        "@googletest//:gtest_main",
+    ],
+)
+
+iroh_cc_test(
+    name = "tls_test",
+    srcs = ["tls_test.cc"],
+    deps = [
+        "//src/base:iroh_base",
+        "//src/quic:iroh_quic",
+        "//third_party/openssl:crypto",
+        "//third_party/openssl:ssl",
+        "@googletest//:gtest_main",
+    ],
+)
+
+iroh_cc_test(
+    name = "connection_test",
+    srcs = ["connection_test.cc"],
+    deps = [
+        "//src/base:iroh_base",
+        "//src/quic:iroh_quic",
+        "@googletest//:gtest_main",
+    ],
+)

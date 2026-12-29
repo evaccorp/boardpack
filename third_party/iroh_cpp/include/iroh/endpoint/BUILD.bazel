@@ -1,0 +1,25 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "headers",
+    hdrs = [
+        "config.hpp",
+        "connection.hpp",
+        "endpoint.hpp",
+        "hooks.hpp",
+    ],
+    include_prefix = "iroh/endpoint",
+    deps = [
+        "//include/iroh/base:headers",
+        "//include/iroh/dns:headers",
+        "//include/iroh/io:interface_hdrs",
+        "//include/iroh/net/discovery:headers",
+        "//include/iroh/net/net_report:headers",
+        "//include/iroh/net/relay_transport:headers",
+        "//include/iroh/net/routing:headers",
+        "//include/iroh/quic:headers",
+        "//include/iroh/relay:headers",
+    ],
+)

@@ -1,0 +1,18 @@
+module(
+    name = "iroh_cpp",
+    version = "1.7.0",
+)
+
+bazel_dep(name = "rules_cc", version = "0.2.31")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "emsdk", version = "7.0.5")
+bazel_dep(name = "openssl", version = "4.1.1.bcr.2")
+bazel_dep(name = "blake3", version = "1.8.2.bcr.2")
+bazel_dep(name = "nlohmann_json", version = "3.12.0.bcr.3")
+bazel_dep(name = "googletest", version = "1.18.0.bcr.1", dev_dependency = True)
+
+# Subproject-safe Bzlmod extension for non-BCR QUIC (ngtcp2) and single-threaded
+# 32-bit wasm32-emscripten OpenSSL 4.1.1 (no root-only overrides).
+iroh_deps = use_extension("//bazel:deps.bzl", "iroh_deps")
+use_repo(iroh_deps, "iroh_ngtcp2", "iroh_openssl_wasm")

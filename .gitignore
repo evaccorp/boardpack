@@ -2,6 +2,7 @@
 bazel-*
 MODULE.bazel.lock
 user.bazelrc
+.bazelrc.user
 
 # Python
 .venv/
@@ -17,6 +18,7 @@ __pycache__/
 .zig-cache/
 zig-out/
 *.wasm
+!web/bp_iroh_wasm.wasm
 *.o
 *.obj
 *.so

@@ -1,0 +1,22 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "iroh_quic",
+    srcs = [
+        "connection.cc",
+        "endpoint_engine.cc",
+        "mapped_addrs.cc",
+        "tls.cc",
+    ],
+    deps = [
+        "//include/iroh/quic:headers",
+        "//src/base:iroh_base",
+        "//third_party/ngtcp2:ngtcp2",
+        "//third_party/ngtcp2:ngtcp2_crypto_ossl",
+        "//third_party/openssl:crypto",
+        "//third_party/openssl:ssl",
+        "@blake3//:blake3",
+    ],
+)

@@ -1,0 +1,12 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_test(
+    name = "discovery_test",
+    srcs = ["discovery_test.cc"],
+    deps = [
+        "//src/net/discovery:iroh_net_discovery",
+        "@googletest//:gtest_main",
+    ],
+)

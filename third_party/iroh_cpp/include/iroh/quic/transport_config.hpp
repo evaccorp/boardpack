@@ -1,0 +1,110 @@
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+
+#include "iroh/base/result.hpp"
+#include "iroh/quic/tls.hpp"
+
+namespace iroh::quic {
+
+/// QUIC transport configuration matching `iroh` v1.7.0 defaults.
+struct QuicTransportConfig {
+    /// Period of inactivity before sending a QUIC keep-alive (PING) packet.
+    /// Matches `iroh`'s `HEARTBEAT_INTERVAL = 5s`. Set to 0 to disable.
+    std::chrono::milliseconds keep_alive_interval{5000};
+
+    /// Maximum idle timeout before closing the connection (default: 30s).
+    /// Set to 0 to disable idle timeout.
+    std::chrono::milliseconds max_idle_timeout{30000};
+
+    /// Initial path MTU / UDP payload size (default: 1200, RFC 9000 minimum).
+    uint16_t initial_mtu = 1200;
+
+    /// Minimum guaranteed UDP payload size (default: 1200).
+    uint16_t min_mtu = 1200;
+
+    /// Maximum UDP payload size (default: 1452).
+    uint16_t max_udp_payload_size = 1452;
+
+    /// Maximum concurrent incoming bidirectional streams (default: 100).
+    uint64_t max_concurrent_bidi_streams = 100;
+
+    /// Maximum concurrent incoming unidirectional streams (default: 100).
+    uint64_t max_concurrent_uni_streams = 100;
+
+    /// Connection-level initial receive flow control window (default: 1280 KiB = 1.25 MiB).
+    uint64_t initial_max_data = 1280ULL * 1024ULL;
+
+    /// Per-stream initial receive flow control window (default: 1024 KiB = 1 MiB).
+    uint64_t initial_max_stream_data = 1024ULL * 1024ULL;
+
+    /// Maximum QUIC DATAGRAM frame size per RFC 9221 (default: 65535; 0 disables datagrams).
+    uint64_t max_datagram_frame_size = 65535;
+
+    /// Enable TLS 1.3 0-RTT early data (default: true).
+    bool enable_0rtt = true;
+
+    /// TLS 1.3 key exchange group preference (default: PostQuantumHybrid `X25519MLKEM768:...`).
+    KeyExchangeGroup key_exchange_groups = KeyExchangeGroup::PostQuantumHybrid;
+
+    /// Maximum number of cached TLS 1.3 session tickets for 0-RTT resumption (default: 256).
+    size_t max_tls_tickets = kDefaultMaxTlsTickets;
+
+    /// Lifetime of stateless QUIC Retry address validation tokens (default: 15s).
+    std::chrono::milliseconds retry_token_lifetime{15000};
+
+    /// Initial RTT estimate before the first sample (default: 333ms per RFC 9002).
+    std::chrono::milliseconds initial_rtt{333};
+
+    /// Maximum buffered outgoing stream bytes per stream before write backpressure triggers.
+    /// Defaults to 0, meaning use `initial_max_stream_data`.
+    size_t stream_send_buffer_limit = 0;
+
+    /// Maximum queued outgoing datagram bytes before dropping oldest (default: 1 MiB).
+    size_t datagram_send_buffer_size = 1024ULL * 1024ULL;
+
+    /// Maximum queued incoming datagram bytes before dropping oldest (default: 1 MiB).
+    size_t datagram_receive_buffer_size = 1024ULL * 1024ULL;
+
+    /// Maximum number of active connection IDs advertised to the peer (default: 8, >= 2).
+    uint64_t active_connection_id_limit = 8;
+
+    /// Disable active connection migration if true (default: false).
+    bool disable_active_migration = false;
+
+    /// Validates configuration invariants.
+    [[nodiscard]] Result<void, Error> validate() const {
+        if (initial_mtu < 1200) {
+            return make_err(Error("initial_mtu must be at least 1200"));
+        }
+        if (min_mtu < 1200) {
+            return make_err(Error("min_mtu must be at least 1200"));
+        }
+        if (max_udp_payload_size < 1200) {
+            return make_err(Error("max_udp_payload_size must be at least 1200"));
+        }
+        if (min_mtu > initial_mtu) {
+            return make_err(Error("min_mtu must be <= initial_mtu"));
+        }
+        if (initial_mtu > max_udp_payload_size) {
+            return make_err(Error("initial_mtu must be <= max_udp_payload_size"));
+        }
+        if (active_connection_id_limit < 2) {
+            return make_err(Error("active_connection_id_limit must be at least 2"));
+        }
+        return Result<void, Error>::ok();
+    }
+
+    /// Returns the effective per-stream TX backpressure buffer limit.
+    [[nodiscard]] size_t effective_stream_send_buffer_limit() const noexcept {
+        if (stream_send_buffer_limit > 0) {
+            return stream_send_buffer_limit;
+        }
+        return static_cast<size_t>(initial_max_stream_data > 0 ? initial_max_stream_data
+                                                               : 65536ULL);
+    }
+};
+
+}  // namespace iroh::quic

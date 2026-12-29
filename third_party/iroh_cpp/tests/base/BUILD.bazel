@@ -1,0 +1,65 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_binary", "iroh_cc_test", "iroh_wasm_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_test(
+    name = "key_test",
+    srcs = ["key_test.cc"],
+    deps = [
+        "//src/base:iroh_base",
+        "@googletest//:gtest_main",
+    ],
+)
+
+iroh_cc_test(
+    name = "relay_url_test",
+    srcs = ["relay_url_test.cc"],
+    deps = [
+        "//src/base:iroh_base",
+        "@googletest//:gtest_main",
+    ],
+)
+
+iroh_cc_test(
+    name = "endpoint_addr_test",
+    srcs = ["endpoint_addr_test.cc"],
+    deps = [
+        "//src/base:iroh_base",
+        "@googletest//:gtest_main",
+    ],
+)
+
+iroh_cc_test(
+    name = "primitives_test",
+    srcs = ["primitives_test.cc"],
+    deps = [
+        "//src/base:iroh_base",
+        "@googletest//:gtest_main",
+    ],
+)
+
+iroh_cc_binary(
+    name = "base_wasm_smoke_cc",
+    srcs = ["base_wasm_smoke.cc"],
+    linkopts = select({
+        "@platforms//cpu:wasm32": [
+            "-sALLOW_MEMORY_GROWTH=1",
+            "-sINITIAL_MEMORY=16777216",
+            "-sEXIT_RUNTIME=1",
+        ],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    deps = ["//src/base:iroh_base"],
+)
+
+iroh_wasm_binary(
+    name = "base_wasm_smoke",
+    cc_target = ":base_wasm_smoke_cc",
+    outputs = [
+        "base_wasm_smoke.js",
+        "base_wasm_smoke.wasm",
+    ],
+    tags = ["manual"],
+    threads = "off",
+)

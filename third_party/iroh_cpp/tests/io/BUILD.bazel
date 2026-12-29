@@ -1,0 +1,58 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_binary", "iroh_cc_test", "iroh_wasm_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_test(
+    name = "io_unit_test",
+    srcs = ["io_unit_test.cc"],
+    deps = [
+        "//src/io:io_interface",
+        "//src/io/native:io_native",
+        "@googletest//:gtest_main",
+    ],
+)
+
+iroh_cc_test(
+    name = "live_n0_io_smoke_test",
+    srcs = ["live_n0_io_smoke_test.cc"],
+    tags = [
+        "external",
+        "manual",
+    ],
+    deps = [
+        "//src/io:io_interface",
+        "//src/io/native:io_native",
+        "@googletest//:gtest_main",
+    ],
+)
+
+iroh_cc_binary(
+    name = "wasm_io_smoke_cc",
+    srcs = ["wasm_io_smoke_main.cc"],
+    linkopts = select({
+        "@platforms//cpu:wasm32": [
+            "-sALLOW_MEMORY_GROWTH=1",
+            "-sNO_EXIT_RUNTIME=1",
+            "-sEXPORTED_FUNCTIONS=_main,_malloc,_free",
+            "-sEXPORTED_RUNTIME_METHODS=HEAPU8,UTF8ToString,stringToUTF8,lengthBytesUTF8",
+        ],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+    deps = [
+        "//src/io:io_interface",
+        "//src/io/wasm:io_wasm",
+    ],
+)
+
+iroh_wasm_binary(
+    name = "wasm_io_smoke_wasm",
+    cc_target = ":wasm_io_smoke_cc",
+    outputs = [
+        "wasm_io_smoke_wasm.js",
+        "wasm_io_smoke_wasm.wasm",
+    ],
+    tags = ["manual"],
+    threads = "off",
+)

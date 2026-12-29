@@ -1,0 +1,78 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_binary", "iroh_wasm_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["iroh_browser.mjs"])
+
+_WASM_EXPORTS = [
+    "_main",
+    "_malloc",
+    "_free",
+    "_iroh_wasm_last_error",
+    "_iroh_wasm_endpoint_bind",
+    "_iroh_wasm_endpoint_id",
+    "_iroh_wasm_endpoint_addr_json",
+    "_iroh_wasm_endpoint_home_relay",
+    "_iroh_wasm_endpoint_is_online",
+    "_iroh_wasm_endpoint_pkarr_publish_count",
+    "_iroh_wasm_endpoint_online",
+    "_iroh_wasm_endpoint_connect",
+    "_iroh_wasm_endpoint_accept",
+    "_iroh_wasm_endpoint_close",
+    "_iroh_wasm_endpoint_destroy",
+    "_iroh_wasm_conn_remote_id",
+    "_iroh_wasm_conn_alpn",
+    "_iroh_wasm_conn_tls_version",
+    "_iroh_wasm_conn_negotiated_group",
+    "_iroh_wasm_conn_cipher_name",
+    "_iroh_wasm_conn_is_0rtt_accepted",
+    "_iroh_wasm_conn_open_bi",
+    "_iroh_wasm_conn_accept_bi",
+    "_iroh_wasm_conn_send_datagram",
+    "_iroh_wasm_conn_read_datagram",
+    "_iroh_wasm_conn_close",
+    "_iroh_wasm_conn_destroy",
+    "_iroh_wasm_bistream_write_all",
+    "_iroh_wasm_bistream_finish",
+    "_iroh_wasm_bistream_read_to_end",
+    "_iroh_wasm_bistream_destroy",
+]
+
+iroh_cc_binary(
+    name = "iroh_wasm_cc",
+    srcs = ["iroh_wasm_api.cc"],
+    linkopts = select({
+        "@platforms//cpu:wasm32": [
+            "-sMODULARIZE=1",
+            "-sEXPORT_NAME=createIrohWasmModule",
+            "-sALLOW_MEMORY_GROWTH=1",
+            "-sINITIAL_MEMORY=33554432",
+            "-sNO_EXIT_RUNTIME=1",
+            "-sEXPORTED_FUNCTIONS=" + ",".join(_WASM_EXPORTS),
+            "-sEXPORTED_RUNTIME_METHODS=HEAPU8,UTF8ToString,stringToUTF8,lengthBytesUTF8",
+        ],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+    deps = [
+        "//include/iroh/wasm:headers",
+        "//src/base:iroh_base",
+        "//src/endpoint:iroh_endpoint",
+        "//src/io:io_interface",
+        "//src/io/wasm:io_wasm",
+        "//src/net/discovery:iroh_net_discovery",
+        "@nlohmann_json//:json",
+    ],
+)
+
+iroh_wasm_binary(
+    name = "iroh_wasm",
+    cc_target = ":iroh_wasm_cc",
+    outputs = [
+        "iroh_wasm.js",
+        "iroh_wasm.wasm",
+    ],
+    tags = ["manual"],
+    threads = "off",
+)

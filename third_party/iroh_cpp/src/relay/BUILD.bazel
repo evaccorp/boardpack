@@ -1,0 +1,25 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "iroh_relay",
+    srcs = [
+        "client_session.cc",
+        "http.cc",
+        "key_cache.cc",
+        "ping_tracker.cc",
+        "protos/common.cc",
+        "protos/handshake.cc",
+        "protos/relay.cc",
+        "relay_map.cc",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//include/iroh/relay:headers",
+        "//src/base:iroh_base",
+        "//third_party/openssl:crypto",
+        "@blake3//:blake3",
+        "@nlohmann_json//:json",
+    ],
+)

@@ -1,0 +1,33 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "io_native",
+    srcs = [
+        "native_event_loop.cc",
+        "native_http_client.cc",
+        "native_websocket_client.cc",
+        "non_blocking_stream.cc",
+        "non_blocking_stream.hpp",
+        "tls_context.cc",
+        "tls_context.hpp",
+    ],
+    linkopts = select({
+        "@rules_cc//cc/compiler:msvc-cl": [
+            "-defaultlib:ws2_32.lib",
+            "-defaultlib:crypt32.lib",
+        ],
+        "@platforms//os:windows": [
+            "-lws2_32",
+            "-lcrypt32",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//include/iroh/io:native_hdrs",
+        "//src/io:io_interface",
+        "//third_party/openssl:crypto",
+        "//third_party/openssl:ssl",
+    ],
+)

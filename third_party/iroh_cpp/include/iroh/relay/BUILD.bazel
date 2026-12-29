@@ -1,0 +1,22 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "headers",
+    hdrs = [
+        "client_session.hpp",
+        "http.hpp",
+        "key_cache.hpp",
+        "ping_tracker.hpp",
+        "protos/common.hpp",
+        "protos/handshake.hpp",
+        "protos/relay.hpp",
+        "relay_map.hpp",
+    ],
+    include_prefix = "iroh/relay",
+    deps = [
+        "//include/iroh/base:headers",
+        "@nlohmann_json//:json",
+    ],
+)

@@ -1,0 +1,21 @@
+load("//bazel:cc_defs.bzl", "iroh_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "iroh_net_relay_transport",
+    srcs = [
+        "active_relay_actor.cc",
+        "relay_actor.cc",
+        "relay_status.cc",
+        "relay_transport.cc",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//include/iroh/net/relay_transport:headers",
+        "//src/base:iroh_base",
+        "//src/io:io_interface",
+        "//src/relay:iroh_relay",
+        "//third_party/openssl:crypto",
+    ],
+)

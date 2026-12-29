@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>iroh-cpp WASM Live Browser E2E</title>
+</head>
+<body>
+  <h1>iroh-cpp WASM Live Browser E2E</h1>
+  <pre id="output"></pre>
+  <script type="module">
+    import { loadIrohWasm } from "/sdk/iroh_browser.mjs";
+
+    const outputEl = document.getElementById("output");
+    window.__irohLogs = [];
+    window.__irohErrors = [];
+    window.__irohCrossOriginIsolated = !!window.crossOriginIsolated;
+
+    function log(line, isErr = false) {
+      window.__irohLogs.push(line);
+      if (isErr) window.__irohErrors.push(line);
+      outputEl.textContent += (isErr ? "[ERR] " : "") + line + "\n";
+      (isErr ? console.error : console.log)(line);
+    }
+
+    function assert(cond, msg) {
+      if (!cond) throw new Error("Assertion failed: " + msg);
+    }
+
+    function makeTestPayload() {
+      const prefix = new TextEncoder().encode("Hello from Chrome WASM!|");
+      const bulk = new Uint8Array(32 * 1024);
+      for (let i = 0; i < bulk.length; i++) {
+        bulk[i] = (i * 37 + 13) & 0xff;
+      }
+      const out = new Uint8Array(prefix.length + bulk.length);
+      out.set(prefix, 0);
+      out.set(bulk, prefix.length);
+      return out;
+    }
+
+    function bytesEqual(a, b) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
+    }
+
+    async function runBrowserToBrowser(iroh, relayMode) {
+      const alpn = "iroh-cpp/browser-e2e/1";
+      log(`[e2e:${relayMode}] Binding server & client endpoints (crossOriginIsolated=${window.__irohCrossOriginIsolated})`);
+
+      const server = await iroh.IrohEndpoint.bind({
+        relayMode,
+        alpns: [alpn],
+        enablePkarr: true,
+        pkarrMode: "auto",
+      });
+      const client = await iroh.IrohEndpoint.bind({
+        relayMode,
+        alpns: [alpn],
+        enablePkarr: true,
+        pkarrMode: "auto",
+      });
+
+      try {
+        await Promise.all([server.online(), client.online()]);
+        log(`[e2e:${relayMode}] server.id=${server.id()} homeRelay=${server.homeRelay()}`);
+        log(`[e2e:${relayMode}] client.id=${client.id()} homeRelay=${client.homeRelay()}`);
+        assert(server.homeRelay().length > 0, "server homeRelay empty");
+        assert(client.homeRelay().length > 0, "client homeRelay empty");
+
+        await server.waitPublished(15_000);
+        log(`[e2e:${relayMode}] server Pkarr published (count=${server.pkarrPublishCount()})`);
+
+        // Dial strictly by server.id() (64-char hex EndpointId ONLY — forces PkarrResolver!).
+        const [serverConn, clientConn] = await Promise.all([
+          server.accept(),
+          client.connect(server.id(), alpn),
+        ]);
+
+        try {
+          log(
+            `[e2e:${relayMode}] connected tls=${clientConn.tlsVersion()} group=${clientConn.negotiatedGroup()} cipher=${clientConn.cipherName()} alpn=${clientConn.alpn()}`
+          );
+          assert(clientConn.remoteId() === server.id(), "clientConn.remoteId mismatch");
+          assert(serverConn.remoteId() === client.id(), "serverConn.remoteId mismatch");
+          assert(clientConn.alpn() === alpn, "client ALPN mismatch");
+          assert(serverConn.alpn() === alpn, "server ALPN mismatch");
+          assert(clientConn.tlsVersion() === "TLSv1.3", "client TLS version != TLSv1.3");
+          assert(serverConn.tlsVersion() === "TLSv1.3", "server TLS version != TLSv1.3");
+          assert(
+            clientConn.negotiatedGroup() === "X25519MLKEM768",
+            `expected X25519MLKEM768, got ${clientConn.negotiatedGroup()}`
+          );
+
+          // 1. Bidi stream: greeting + 32 KiB payload roundtrip.
+          const payload = makeTestPayload();
+          const echoPrefix = new TextEncoder().encode("echo:");
+          const expectedEcho = new Uint8Array(echoPrefix.length + payload.length);
+          expectedEcho.set(echoPrefix, 0);
+          expectedEcho.set(payload, echoPrefix.length);
+
+          const serverEchoTask = (async () => {
+            const sbi = await serverConn.acceptBi();
+            try {
+              const recv = await sbi.readToEnd(128 * 1024);
+              assert(bytesEqual(recv, payload), `server bidi payload mismatch (len=${recv.length})`);
+              await sbi.write(expectedEcho);
+              sbi.finish();
+            } finally {
+              sbi.destroy();
+            }
+          })();
+
+          const cbi = await clientConn.openBi();
+          let echoed;
+          try {
+            await cbi.write(payload);
+            cbi.finish();
+            echoed = await cbi.readToEnd(128 * 1024);
+          } finally {
+            cbi.destroy();
+          }
+          await serverEchoTask;
+          assert(bytesEqual(echoed, expectedEcho), `client bidi echo mismatch (len=${echoed.length})`);
+          log(`[e2e:${relayMode}] bidi stream OK (${payload.length}B sent, ${echoed.length}B echoed)`);
+
+          // 2. RFC 9221 QUIC Datagram roundtrip.
+          const dgramIn = new TextEncoder().encode("dgram:Hello Chrome QUIC Datagram!");
+          const dgramOut = new TextEncoder().encode("dgram-echo:Hello Chrome QUIC Datagram!");
+
+          const serverDgramTask = (async () => {
+            const got = await serverConn.readDatagram();
+            assert(bytesEqual(got, dgramIn), "server datagram mismatch");
+            serverConn.sendDatagram(dgramOut);
+          })();
+
+          clientConn.sendDatagram(dgramIn);
+          const gotEcho = await clientConn.readDatagram();
+          await serverDgramTask;
+          assert(bytesEqual(gotEcho, dgramOut), "client datagram echo mismatch");
+          log(`[e2e:${relayMode}] QUIC datagram OK (${dgramIn.length}B roundtrip)`);
+        } finally {
+          await clientConn.close(0, "done");
+          await serverConn.close(0, "done");
+        }
+      } finally {
+        await client.close();
+        await server.close();
+      }
+
+      log(`[e2e:${relayMode}] PASS`);
+    }
+
+    async function runDialExternalPeer(iroh, peerId, alpn, relayMode, pkarrMode) {
+      log(`[e2e:dial_peer] Binding Chrome client (relayMode=${relayMode}, pkarrMode=${pkarrMode}) dialing ${peerId}`);
+      const client = await iroh.IrohEndpoint.bind({
+        relayMode,
+        alpns: [alpn],
+        enablePkarr: true,
+        pkarrMode,
+      });
+
+      try {
+        await client.online();
+        log(`[e2e:dial_peer] client.id=${client.id()} homeRelay=${client.homeRelay()}`);
+        const conn = await client.connect(peerId, alpn);
+        try {
+          log(
+            `[e2e:dial_peer] connected remote=${conn.remoteId()} tls=${conn.tlsVersion()} group=${conn.negotiatedGroup()} alpn=${conn.alpn()}`
+          );
+          assert(conn.remoteId() === peerId, "remoteId mismatch");
+          assert(conn.tlsVersion() === "TLSv1.3", "TLS != TLSv1.3");
+          assert(conn.negotiatedGroup() === "X25519MLKEM768", "group != X25519MLKEM768");
+
+          const payload = new TextEncoder().encode("Hello from Chrome WASM to Native C++!");
+          const bi = await conn.openBi();
+          let echoed;
+          try {
+            await bi.write(payload);
+            bi.finish();
+            echoed = await bi.readToEnd(128 * 1024);
+          } finally {
+            bi.destroy();
+          }
+          assert(bytesEqual(echoed, payload), `bidi echo mismatch: got ${new TextDecoder().decode(echoed)}`);
+          log(`[e2e:dial_peer] bidi echo OK (${echoed.length}B)`);
+
+          const dgram = new TextEncoder().encode("Chrome->Native QUIC datagram!");
+          conn.sendDatagram(dgram);
+          const dgramEcho = await conn.readDatagram();
+          assert(bytesEqual(dgramEcho, dgram), "datagram echo mismatch");
+          log(`[e2e:dial_peer] datagram echo OK (${dgramEcho.length}B)`);
+        } finally {
+          await conn.close(0, "interop done");
+        }
+      } finally {
+        await client.close();
+      }
+
+      log("[e2e:dial_peer] PASS");
+    }
+
+    (async () => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const mode = params.get("mode") || "staging";
+        const iroh = await loadIrohWasm("/artifacts/iroh_wasm/iroh_wasm.js", {
+          print: (t) => log("[wasm] " + String(t)),
+          printErr: (t) => log("[wasm-err] " + String(t), true),
+        });
+
+        if (mode === "staging") {
+          await runBrowserToBrowser(iroh, "staging");
+        } else if (mode === "production" || mode === "default") {
+          await runBrowserToBrowser(iroh, "default");
+        } else if (mode === "dial_peer") {
+          const peer = params.get("peer");
+          const alpn = params.get("alpn") || "iroh-cpp/interop/1";
+          const relayMode = params.get("relayMode") || "staging";
+          const pkarrMode = params.get("pkarrMode") || "auto";
+          assert(peer && peer.length === 64, "missing 64-char ?peer=");
+          await runDialExternalPeer(iroh, peer, alpn, relayMode, pkarrMode);
+        } else {
+          throw new Error("Unknown mode: " + mode);
+        }
+      } catch (err) {
+        log("E2E_FAILED: " + (err && err.stack ? err.stack : String(err)), true);
+      }
+    })();
+  </script>
+</body>
+</html>

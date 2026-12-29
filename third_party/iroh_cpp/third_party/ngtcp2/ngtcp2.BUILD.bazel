@@ -1,0 +1,117 @@
+"""Bazel build file for ngtcp2 v1.27.1 (pure C99 sans-I/O QUIC + OpenSSL crypto adapter)."""
+
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+_NGTCP2_COPTS = select({
+    "@rules_cc//cc/compiler:msvc-cl": [
+        "/W3",
+        "/wd4244",
+        "/wd4267",
+    ],
+    "//conditions:default": [
+        "-std=c11",
+        "-Wno-unused-parameter",
+    ],
+})
+
+cc_library(
+    name = "ngtcp2_config",
+    hdrs = ["config/config.h"],
+    includes = ["config"],
+    visibility = ["//visibility:private"],
+)
+
+cc_library(
+    name = "ngtcp2",
+    srcs = [
+        "lib/ngtcp2_acktr.c",
+        "lib/ngtcp2_addr.c",
+        "lib/ngtcp2_balloc.c",
+        "lib/ngtcp2_bbr.c",
+        "lib/ngtcp2_buf.c",
+        "lib/ngtcp2_callbacks.c",
+        "lib/ngtcp2_cc.c",
+        "lib/ngtcp2_cid.c",
+        "lib/ngtcp2_conn.c",
+        "lib/ngtcp2_conn_info.c",
+        "lib/ngtcp2_conv.c",
+        "lib/ngtcp2_crypto.c",
+        "lib/ngtcp2_dcidtr.c",
+        "lib/ngtcp2_err.c",
+        "lib/ngtcp2_fmt.c",
+        "lib/ngtcp2_frame_chain.c",
+        "lib/ngtcp2_gaptr.c",
+        "lib/ngtcp2_idtr.c",
+        "lib/ngtcp2_ksl.c",
+        "lib/ngtcp2_log.c",
+        "lib/ngtcp2_map.c",
+        "lib/ngtcp2_mem.c",
+        "lib/ngtcp2_objalloc.c",
+        "lib/ngtcp2_opl.c",
+        "lib/ngtcp2_path.c",
+        "lib/ngtcp2_pcg.c",
+        "lib/ngtcp2_pkt.c",
+        "lib/ngtcp2_pmtud.c",
+        "lib/ngtcp2_ppe.c",
+        "lib/ngtcp2_pq.c",
+        "lib/ngtcp2_pv.c",
+        "lib/ngtcp2_qlog.c",
+        "lib/ngtcp2_range.c",
+        "lib/ngtcp2_ratelim.c",
+        "lib/ngtcp2_ringbuf.c",
+        "lib/ngtcp2_rob.c",
+        "lib/ngtcp2_rst.c",
+        "lib/ngtcp2_rtb.c",
+        "lib/ngtcp2_settings.c",
+        "lib/ngtcp2_str.c",
+        "lib/ngtcp2_strm.c",
+        "lib/ngtcp2_transport_params.c",
+        "lib/ngtcp2_unreachable.c",
+        "lib/ngtcp2_vec.c",
+        "lib/ngtcp2_version.c",
+        "lib/ngtcp2_wf.c",
+    ] + glob(["lib/*.h"]),
+    hdrs = [
+        "lib/includes/ngtcp2/ngtcp2.h",
+        "lib/includes/ngtcp2/version.h",
+    ],
+    copts = _NGTCP2_COPTS,
+    defines = ["NGTCP2_STATICLIB"],
+    implementation_deps = [":ngtcp2_config"],
+    includes = ["lib/includes"],
+    local_defines = [
+        "BUILDING_NGTCP2",
+        "HAVE_CONFIG_H",
+    ],
+)
+
+cc_library(
+    name = "ngtcp2_crypto_ossl",
+    srcs = [
+        "crypto/ossl/ossl.c",
+        "crypto/shared.c",
+        "crypto/shared.h",
+    ] + glob(["lib/*.h"]),
+    hdrs = [
+        "crypto/includes/ngtcp2/ngtcp2_crypto.h",
+        "crypto/includes/ngtcp2/ngtcp2_crypto_ossl.h",
+    ],
+    copts = _NGTCP2_COPTS,
+    defines = ["NGTCP2_STATICLIB"],
+    implementation_deps = [":ngtcp2_config"],
+    includes = [
+        "crypto",
+        "crypto/includes",
+        "lib",
+    ],
+    local_defines = [
+        "BUILDING_NGTCP2",
+        "HAVE_CONFIG_H",
+    ],
+    deps = [
+        ":ngtcp2",
+        "@@OPENSSL_SSL_DEP@@",
+    ],
+)

@@ -1,0 +1,7 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "configuration.h",
+    "dso_conf.h",
+    "openssl_wasm.BUILD.bazel",
+])
