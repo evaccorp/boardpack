@@ -15,6 +15,19 @@ void ResolveHandle::cancel() {
     }
 }
 
+AddressLookupServices::AddressLookupServices() : state_(std::make_shared<SharedState>()) {}
+
+AddressLookupServices::~AddressLookupServices() {
+    if (!state_) return;
+    state_->alive = false;
+    auto active = std::move(state_->active_resolves);
+    state_->active_resolves.clear();
+    for (auto& [id, entry] : active) {
+        (void)id;
+        entry.handle.cancel();
+    }
+}
+
 void AddressLookupServices::add(std::shared_ptr<AddressLookup> service) {
     if (service) {
         services_.push_back(std::move(service));
@@ -42,10 +55,12 @@ ResolveHandle AddressLookupServices::resolve(
     const base::EndpointId& endpoint_id,
     std::function<void(AddressLookupItem)> on_item,
     std::function<void(Result<void, AddressLookupFailed>)> on_done) {
-    metrics_.lookups++;
+    auto own_state = state_;
+    own_state->metrics.lookups++;
 
     struct MergeState {
-        AddressLookupServices* owner = nullptr;
+        std::weak_ptr<SharedState> owner;
+        uint64_t resolve_id = 0;
         size_t remaining = 0;
         bool got_any_item = false;
         bool finished = false;
@@ -57,14 +72,26 @@ ResolveHandle AddressLookupServices::resolve(
     };
 
     auto state = std::make_shared<MergeState>();
-    state->owner = this;
+    state->owner = own_state;
+    state->resolve_id = own_state->next_resolve_id++;
     state->handle_state = std::make_shared<ResolveHandle::State>();
     state->on_item = std::move(on_item);
     state->on_done = std::move(on_done);
 
-    state->handle_state->on_cancel = [state]() {
-        state->finished = true;
-        for (auto& h : state->child_handles) {
+    // Capture weak_ptr to MergeState to prevent a MergeState <-> handle_state reference cycle.
+    std::weak_ptr<MergeState> weak_state = state;
+    state->handle_state->on_cancel = [weak_state]() {
+        auto st = weak_state.lock();
+        if (!st) return;
+        st->finished = true;
+        if (auto own = st->owner.lock()) {
+            own->active_resolves.erase(st->resolve_id);
+        }
+        auto children = std::move(st->child_handles);
+        st->child_handles.clear();
+        st->on_item = nullptr;
+        st->on_done = nullptr;
+        for (auto& h : children) {
             h.cancel();
         }
     };
@@ -74,23 +101,39 @@ ResolveHandle AddressLookupServices::resolve(
             return;
         }
         st->finished = true;
+        auto own = st->owner.lock();
+        if (own) {
+            own->active_resolves.erase(st->resolve_id);
+        }
+        auto done_cb = std::move(st->on_done);
+        st->on_done = nullptr;
+        st->on_item = nullptr;
+        st->handle_state->on_cancel = nullptr;
+        st->child_handles.clear();
+
+        if (!own || !own->alive) {
+            return;
+        }
         if (st->got_any_item) {
-            if (st->on_done) st->on_done(Result<void, AddressLookupFailed>::ok());
+            if (done_cb) done_cb(Result<void, AddressLookupFailed>::ok());
         } else {
-            st->owner->metrics_.lookups_failed++;
-            if (st->on_done) {
-                st->on_done(Result<void, AddressLookupFailed>::err(
+            own->metrics.lookups_failed++;
+            if (done_cb) {
+                done_cb(Result<void, AddressLookupFailed>::err(
                     AddressLookupFailed{std::move(st->errors)}));
             }
         }
     };
 
+    // Snapshot services so reentrant mutations or destruction during synchronous resolve are safe.
+    auto services_snapshot = services_;
+
     // Reserve `remaining = 1` sentinel during fan-out so synchronous resolvers don't finalize early.
     state->remaining = 1;
     bool any_started = false;
 
-    for (const auto& svc : services_) {
-        if (state->handle_state->cancelled.load()) break;
+    for (const auto& svc : services_snapshot) {
+        if (!own_state->alive || state->handle_state->cancelled.load()) break;
 
         state->remaining++;
         ResolveHandle child;
@@ -100,15 +143,20 @@ ResolveHandle AddressLookupServices::resolve(
         ResolveCallbacks cbs;
         cbs.on_item = [state, prov](AddressLookupItem item) {
             if (state->finished || state->handle_state->cancelled.load()) return;
+            auto own = state->owner.lock();
+            if (!own || !own->alive) return;
             state->got_any_item = true;
             const std::string key = item.provenance.empty() ? prov : item.provenance;
-            state->owner->metrics_.service_results[key]++;
-            if (state->on_item) state->on_item(std::move(item));
+            own->metrics.service_results[key]++;
+            auto item_cb = state->on_item;
+            if (item_cb) item_cb(std::move(item));
         };
         cbs.on_error = [state, prov](AddressLookupError err) {
             if (state->finished || state->handle_state->cancelled.load()) return;
+            auto own = state->owner.lock();
+            if (!own || !own->alive) return;
             const std::string key = err.provenance.empty() ? prov : err.provenance;
-            state->owner->metrics_.service_errors[key]++;
+            own->metrics.service_errors[key]++;
             state->errors.push_back(std::move(err));
         };
         cbs.on_complete = [state, completed_flag, try_finish]() {
@@ -126,13 +174,23 @@ ResolveHandle AddressLookupServices::resolve(
             }
         } else {
             any_started = true;
-            state->child_handles.push_back(std::move(child));
+            if (state->finished || state->handle_state->cancelled.load() || !own_state->alive) {
+                child.cancel();
+            } else {
+                state->child_handles.push_back(std::move(child));
+            }
         }
     }
 
     (void)any_started;
     state->remaining--;  // Release sentinel.
     try_finish(state);
+
+    if (!state->finished && !state->handle_state->cancelled.load() && own_state->alive) {
+        own_state->active_resolves.emplace(
+            state->resolve_id,
+            ActiveResolve{ResolveHandle(state->handle_state), state});
+    }
 
     return ResolveHandle(state->handle_state);
 }

@@ -14,6 +14,8 @@ namespace iroh::dns {
 
 /// Maximum size of the encoded DNS packet inside a Pkarr signed packet (BEP-44 limit).
 inline constexpr size_t kMaxDnsPacketSize = 1000;
+/// Maximum RFC 1035 wire DNS packet size accepted by `decode_dns_packet`.
+inline constexpr size_t kMaxWireDnsPacketSize = 65535;
 inline constexpr size_t kDnsHeaderSize = 12;
 inline constexpr uint16_t kDnsTypeTxt = 16;
 inline constexpr uint16_t kDnsClassIn = 1;

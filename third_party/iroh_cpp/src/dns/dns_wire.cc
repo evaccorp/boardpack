@@ -103,22 +103,20 @@ Result<void, DnsWireError> write_compressed_name(
 }
 
 Result<std::string, DnsWireError> decode_dns_name(std::span<const uint8_t> packet, size_t& pos) {
+    constexpr size_t kMaxCompressionJumps = 128;
+
     std::string out;
     size_t cur = pos;
     bool jumped = false;
     size_t end_pos = pos;
     size_t wire_len = 0;
-    std::vector<bool> visited(packet.size(), false);
+    size_t min_jump_target = packet.size();
+    size_t jumps = 0;
 
     while (true) {
         if (cur >= packet.size()) {
             return Err(DnsWireError{DnsWireErrorKind::InvalidName, "truncated DNS name"});
         }
-        if (visited[cur]) {
-            return Err(
-                DnsWireError{DnsWireErrorKind::CompressionLoop, "DNS name compression loop"});
-        }
-        visited[cur] = true;
 
         uint8_t len = packet[cur];
         uint8_t tag = len & 0xC0U;
@@ -133,10 +131,17 @@ Result<std::string, DnsWireError> decode_dns_name(std::span<const uint8_t> packe
                 return Err(DnsWireError{DnsWireErrorKind::InvalidPointer,
                                         "DNS compression pointer out of bounds"});
             }
+            // RFC 1035 §4.1.4: pointers must reference strictly earlier offsets; monotonic
+            // `min_jump_target` also guarantees acyclicity in O(1) space.
+            if (ptr >= cur || ptr >= min_jump_target || ++jumps > kMaxCompressionJumps) {
+                return Err(DnsWireError{DnsWireErrorKind::CompressionLoop,
+                                        "DNS name compression loop or forward pointer"});
+            }
             if (!jumped) {
                 end_pos = cur + 2;
                 jumped = true;
             }
+            min_jump_target = ptr;
             cur = ptr;
             continue;
         }
@@ -155,7 +160,7 @@ Result<std::string, DnsWireError> decode_dns_name(std::span<const uint8_t> packe
             }
             break;
         }
-        if (cur + 1 + len > packet.size()) {
+        if (len > packet.size() - cur - 1) {
             return Err(DnsWireError{DnsWireErrorKind::InvalidName, "truncated DNS label"});
         }
         wire_len += 1 + len;
@@ -166,6 +171,12 @@ Result<std::string, DnsWireError> decode_dns_name(std::span<const uint8_t> packe
         auto label_span = packet.subspan(cur + 1, len);
         if (!base::is_valid_utf8(label_span)) {
             return Err(DnsWireError{DnsWireErrorKind::InvalidUtf8, "non-UTF8 DNS label"});
+        }
+        for (uint8_t b : label_span) {
+            if (b == '.' || b == '\0') {
+                return Err(DnsWireError{DnsWireErrorKind::InvalidName,
+                                        "DNS label contains forbidden '.' or NUL byte"});
+            }
         }
         if (!out.empty()) out.push_back('.');
         out.append(reinterpret_cast<const char*>(label_span.data()), label_span.size());
@@ -253,6 +264,9 @@ Result<DnsPacket, DnsWireError> decode_dns_packet(std::span<const uint8_t> bytes
     if (bytes.size() < kDnsHeaderSize) {
         return Err(DnsWireError{DnsWireErrorKind::PacketTooShort, "DNS packet < 12 bytes"});
     }
+    if (bytes.size() > kMaxWireDnsPacketSize) {
+        return Err(DnsWireError{DnsWireErrorKind::PacketTooLarge, "DNS packet > 65535 bytes"});
+    }
 
     DnsPacket pkt;
     size_t pos = 0;
@@ -284,7 +298,7 @@ Result<DnsPacket, DnsWireError> decode_dns_packet(std::span<const uint8_t> bytes
             !read_u32_be(bytes, pos, ttl) || !read_u16_be(bytes, pos, rdlen)) {
             return Err(DnsWireError{DnsWireErrorKind::TruncatedRecord, "truncated DNS RR header"});
         }
-        if (pos + rdlen > bytes.size()) {
+        if (rdlen > bytes.size() - pos) {
             return Err(DnsWireError{DnsWireErrorKind::TruncatedRecord, "truncated DNS RDATA"});
         }
         auto rdata = bytes.subspan(pos, rdlen);
@@ -297,7 +311,7 @@ Result<DnsPacket, DnsWireError> decode_dns_packet(std::span<const uint8_t> bytes
             size_t rpos = 0;
             while (rpos < rdata.size()) {
                 uint8_t slen = rdata[rpos++];
-                if (rpos + slen > rdata.size()) {
+                if (slen > rdata.size() - rpos) {
                     return Err(DnsWireError{DnsWireErrorKind::InvalidTxtRdata,
                                             "TXT character-string extends past RDLENGTH"});
                 }

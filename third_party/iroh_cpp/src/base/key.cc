@@ -6,6 +6,7 @@
 #include <openssl/rand.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 
@@ -81,12 +82,15 @@ const Ed25519Params& ed25519_params() {
 }
 
 // Decompresses a 32-byte little-endian compressed Edwards25519 point into affine (x, y) mod p.
-// Matches `curve25519_dalek::edwards::CompressedEdwardsY::decompress()`:
-// clears bit 255, reduces y mod p, and verifies that x^2 = (y^2 - 1) / (d*y^2 + 1) has a root.
+// Enforces RFC 8032 §5.1.3 canonicality: rejects y >= p and negative zero (x == 0 && sign_bit == 1),
+// and verifies that x^2 = (y^2 - 1) / (d*y^2 + 1) has a square root mod p.
 bool decompress_edwards_point(std::span<const uint8_t, 32> bytes,
                               BIGNUM* out_x,
                               BIGNUM* out_y,
                               BN_CTX* ctx) {
+    if (ctx == nullptr) {
+        return false;
+    }
     const auto& params = ed25519_params();
 
     std::array<uint8_t, 32> le{};
@@ -94,16 +98,20 @@ bool decompress_edwards_point(std::span<const uint8_t, 32> bytes,
     const bool sign_bit = (le[31] & 0x80U) != 0;
     le[31] &= 0x7FU;
 
-    UniqueBn y_raw(BN_lebin2bn(le.data(), 32, nullptr));
-    UniqueBn y(BN_new());
-    BN_nnmod(y.get(), y_raw.get(), params.p.get(), ctx);
+    // RFC 8032 §5.1.3: reject non-canonical y >= p.
+    UniqueBn y(BN_lebin2bn(le.data(), 32, nullptr));
+    if (!y || BN_cmp(y.get(), params.p.get()) >= 0) {
+        return false;
+    }
 
     // y2 = y^2 mod p
     UniqueBn y2(BN_new());
+    if (!y2) return false;
     BN_mod_sqr(y2.get(), y.get(), params.p.get(), ctx);
 
     // u = y^2 - 1 mod p
     UniqueBn u(BN_dup(y2.get()));
+    if (!u) return false;
     if (BN_is_zero(u.get())) {
         BN_copy(u.get(), params.p.get());
     }
@@ -111,6 +119,7 @@ bool decompress_edwards_point(std::span<const uint8_t, 32> bytes,
 
     // v = d * y^2 + 1 mod p
     UniqueBn v(BN_new());
+    if (!v) return false;
     BN_mod_mul(v.get(), params.d.get(), y2.get(), params.p.get(), ctx);
     BN_add_word(v.get(), 1);
     BN_nnmod(v.get(), v.get(), params.p.get(), ctx);
@@ -121,9 +130,11 @@ bool decompress_edwards_point(std::span<const uint8_t, 32> bytes,
         return false;
     }
     UniqueBn x2(BN_new());
+    if (!x2) return false;
     BN_mod_mul(x2.get(), u.get(), v_inv.get(), params.p.get(), ctx);
 
     UniqueBn x(BN_new());
+    if (!x) return false;
     if (BN_is_zero(x2.get())) {
         BN_zero(x.get());
     } else {
@@ -131,6 +142,7 @@ bool decompress_edwards_point(std::span<const uint8_t, 32> bytes,
         BN_mod_exp(x.get(), x2.get(), params.exp_p5_8.get(), params.p.get(), ctx);
 
         UniqueBn check(BN_new());
+        if (!check) return false;
         BN_mod_sqr(check.get(), x.get(), params.p.get(), ctx);
         if (BN_cmp(check.get(), x2.get()) != 0) {
             // Try x = x * sqrt(-1) mod p
@@ -142,8 +154,12 @@ bool decompress_edwards_point(std::span<const uint8_t, 32> bytes,
         }
     }
 
-    // Apply sign bit (LSB of x) when x != 0.
-    if (!BN_is_zero(x.get())) {
+    // RFC 8032 §5.1.3: if x == 0 and sign_bit == 1, decoding MUST fail.
+    if (BN_is_zero(x.get())) {
+        if (sign_bit) {
+            return false;
+        }
+    } else {
         const bool x_is_odd = BN_is_odd(x.get()) != 0;
         if (x_is_odd != sign_bit) {
             BN_sub(x.get(), params.p.get(), x.get());
@@ -205,11 +221,14 @@ void edwards_projective_double(BIGNUM* X, BIGNUM* Y, BIGNUM* Z, BN_CTX* ctx) {
 }
 
 // Returns true if compressed Edwards25519 point P is invalid OR has small order ([8]P == identity).
-bool is_small_order_or_invalid(std::span<const uint8_t, 32> bytes) {
+bool is_small_order_or_invalid(std::span<const uint8_t, 32> bytes) noexcept {
     UniqueBnCtx ctx(BN_CTX_new());
     UniqueBn X(BN_new());
     UniqueBn Y(BN_new());
     UniqueBn Z(BN_new());
+    if (!ctx || !X || !Y || !Z) {
+        return true;
+    }
     if (!decompress_edwards_point(bytes, X.get(), Y.get(), ctx.get())) {
         return true;
     }
@@ -228,22 +247,34 @@ bool is_small_order_or_invalid(std::span<const uint8_t, 32> bytes) {
 
 bool is_canonical_scalar(std::span<const uint8_t, 32> s_le) {
     UniqueBn s(BN_lebin2bn(s_le.data(), 32, nullptr));
+    if (!s) return false;
     return BN_cmp(s.get(), ed25519_params().l_order.get()) < 0;
 }
 
-Result<std::array<uint8_t, 32>, KeyParsingError> decode_base32_or_hex(std::string_view s) {
-    std::array<uint8_t, 32> bytes{};
+struct ScopedCleanseVec {
+    std::vector<uint8_t>* vec = nullptr;
+    ~ScopedCleanseVec() {
+        if (vec && !vec->empty()) {
+            OPENSSL_cleanse(vec->data(), vec->size());
+        }
+    }
+};
+
+Result<void, KeyParsingError> decode_base32_or_hex_into(std::string_view s,
+                                                        std::span<uint8_t, 32> out,
+                                                        bool cleanse_temp) {
     if (s.size() == PublicKey::kLength * 2) {
         auto decoded = hex_decode_lower(s);
         if (decoded.is_err()) {
             return Err(KeyParsingError{KeyParsingErrorKind::FailedToDecodeHex,
                                        "failed to decode hex string"});
         }
+        ScopedCleanseVec guard{cleanse_temp ? &decoded.value() : nullptr};
         if (decoded.value().size() != 32) {
             return Err(KeyParsingError{KeyParsingErrorKind::InvalidLength, "invalid length"});
         }
-        std::memcpy(bytes.data(), decoded.value().data(), 32);
-        return bytes;
+        std::memcpy(out.data(), decoded.value().data(), 32);
+        return Result<void, KeyParsingError>::ok();
     }
     // Base32 unpadded (52 characters for 32 bytes).
     if (s.size() != 52) {
@@ -254,11 +285,12 @@ Result<std::array<uint8_t, 32>, KeyParsingError> decode_base32_or_hex(std::strin
         return Err(KeyParsingError{KeyParsingErrorKind::FailedToDecodeBase32,
                                    "failed to decode base32 string"});
     }
+    ScopedCleanseVec guard{cleanse_temp ? &decoded.value() : nullptr};
     if (decoded.value().size() != 32) {
         return Err(KeyParsingError{KeyParsingErrorKind::InvalidLength, "invalid length"});
     }
-    std::memcpy(bytes.data(), decoded.value().data(), 32);
-    return bytes;
+    std::memcpy(out.data(), decoded.value().data(), 32);
+    return Result<void, KeyParsingError>::ok();
 }
 
 }  // namespace
@@ -316,9 +348,10 @@ Result<PublicKey, KeyParsingError> PublicKey::try_from(std::span<const uint8_t> 
 }
 
 Result<PublicKey, KeyParsingError> PublicKey::from_str(std::string_view s) {
-    auto bytes = decode_base32_or_hex(s);
-    if (bytes.is_err()) return Err(std::move(bytes).error());
-    return from_bytes(bytes.value());
+    std::array<uint8_t, 32> bytes{};
+    auto res = decode_base32_or_hex_into(s, bytes, /*cleanse_temp=*/false);
+    if (res.is_err()) return Err(std::move(res).error());
+    return from_bytes(bytes);
 }
 
 Result<PublicKey, KeyParsingError> PublicKey::from_z32(std::string_view s) {
@@ -399,6 +432,10 @@ Result<void, SignatureError> PublicKey::verify(std::span<const uint8_t> message,
     return Result<void, SignatureError>::ok();
 }
 
+bool PublicKey::is_small_order() const noexcept {
+    return is_small_order_or_invalid(bytes_);
+}
+
 void PublicKey::encode_postcard(PostcardEncoder& enc) const {
     enc.write_fixed_bytes(bytes_);
 }
@@ -449,17 +486,18 @@ void SecretKey::zeroize() noexcept {
 }
 
 SecretKey SecretKey::generate() {
-    std::array<uint8_t, kLength> seed{};
-    int rc = RAND_bytes(seed.data(), static_cast<int>(seed.size()));
-    assert(rc == 1);
-    (void)rc;
-    return SecretKey(seed);
+    SecretKey key;
+    if (RAND_bytes(key.seed_.data(), static_cast<int>(key.seed_.size())) != 1) {
+        key.zeroize();
+        std::abort();
+    }
+    return key;
 }
 
 SecretKey SecretKey::from_bytes(std::span<const uint8_t, kLength> bytes) {
-    std::array<uint8_t, kLength> seed{};
-    std::memcpy(seed.data(), bytes.data(), kLength);
-    return SecretKey(seed);
+    SecretKey key;
+    std::memcpy(key.seed_.data(), bytes.data(), kLength);
+    return key;
 }
 
 Result<SecretKey, KeyParsingError> SecretKey::try_from(std::span<const uint8_t> bytes) {
@@ -470,38 +508,52 @@ Result<SecretKey, KeyParsingError> SecretKey::try_from(std::span<const uint8_t> 
 }
 
 Result<SecretKey, KeyParsingError> SecretKey::from_str(std::string_view s) {
-    auto bytes = decode_base32_or_hex(s);
-    if (bytes.is_err()) return Err(std::move(bytes).error());
-    return from_bytes(bytes.value());
+    SecretKey key;
+    auto res = decode_base32_or_hex_into(s, key.seed_, /*cleanse_temp=*/true);
+    if (res.is_err()) {
+        key.zeroize();
+        return Err(std::move(res).error());
+    }
+    return key;
 }
 
 PublicKey SecretKey::public_key() const {
     UniqueEvpPkey pkey(
         EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, seed_.data(), seed_.size()));
-    assert(pkey != nullptr);
+    if (!pkey) {
+        std::abort();
+    }
     std::array<uint8_t, PublicKey::kLength> pub{};
     size_t pub_len = pub.size();
-    int rc = EVP_PKEY_get_raw_public_key(pkey.get(), pub.data(), &pub_len);
-    assert(rc == 1 && pub_len == PublicKey::kLength);
-    (void)rc;
+    if (EVP_PKEY_get_raw_public_key(pkey.get(), pub.data(), &pub_len) != 1 ||
+        pub_len != PublicKey::kLength) {
+        std::abort();
+    }
     return PublicKey(pub);
 }
 
 Signature SecretKey::sign(std::span<const uint8_t> message) const {
     UniqueEvpPkey pkey(
         EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, seed_.data(), seed_.size()));
-    assert(pkey != nullptr);
+    if (!pkey) {
+        std::abort();
+    }
     UniqueEvpMdCtx md_ctx(EVP_MD_CTX_new());
-    assert(md_ctx != nullptr);
-    int rc = EVP_DigestSignInit(md_ctx.get(), nullptr, nullptr, nullptr, pkey.get());
-    assert(rc == 1);
+    if (!md_ctx) {
+        std::abort();
+    }
+    if (EVP_DigestSignInit(md_ctx.get(), nullptr, nullptr, nullptr, pkey.get()) != 1) {
+        std::abort();
+    }
     std::array<uint8_t, Signature::kLength> sig{};
     size_t sig_len = sig.size();
-    rc = EVP_DigestSign(
-        md_ctx.get(), sig.data(), &sig_len,
-        message.empty() ? reinterpret_cast<const uint8_t*>("") : message.data(), message.size());
-    assert(rc == 1 && sig_len == Signature::kLength);
-    (void)rc;
+    if (EVP_DigestSign(
+            md_ctx.get(), sig.data(), &sig_len,
+            message.empty() ? reinterpret_cast<const uint8_t*>("") : message.data(),
+            message.size()) != 1 ||
+        sig_len != Signature::kLength) {
+        std::abort();
+    }
     return Signature::from_bytes(sig);
 }
 

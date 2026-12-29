@@ -219,5 +219,72 @@ TEST(KeyTest, VerifyStrictChecks) {
     EXPECT_TRUE(id_pk.value().verify(msg_span, Signature::from_bytes(id_sig)).is_err());
 }
 
+TEST(KeyTest, SmallOrderDetectionAndCanonicalPointValidation) {
+    // Valid random public key is not small-order.
+    const PublicKey valid_pk = SecretKey::generate().public_key();
+    EXPECT_FALSE(valid_pk.is_small_order());
+
+    // Canonical torsion points: from_bytes accepts (iroh-base parity), is_small_order() is true.
+    std::array<uint8_t, 32> zero_pt{};  // order 4: (sqrt(-1), 0)
+    auto pk_zero = PublicKey::from_bytes(zero_pt);
+    ASSERT_TRUE(pk_zero.is_ok());
+    EXPECT_TRUE(pk_zero.value().is_small_order());
+
+    std::array<uint8_t, 32> identity_pt{};  // order 1: (0, 1)
+    identity_pt[0] = 1;
+    auto pk_id = PublicKey::from_bytes(identity_pt);
+    ASSERT_TRUE(pk_id.is_ok());
+    EXPECT_TRUE(pk_id.value().is_small_order());
+
+    std::array<uint8_t, 32> order2_pt{};  // order 2: (0, p - 1)
+    order2_pt.fill(0xFF);
+    order2_pt[0] = 0xEC;
+    order2_pt[31] = 0x7F;
+    auto pk_ord2 = PublicKey::from_bytes(order2_pt);
+    ASSERT_TRUE(pk_ord2.is_ok());
+    EXPECT_TRUE(pk_ord2.value().is_small_order());
+
+    // Order-8 torsion point from RFC 8032 / ed25519-dalek test vectors.
+    auto ord8_vec =
+        hex_decode_lower("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a").value();
+    auto pk_ord8 = PublicKey::try_from(ord8_vec);
+    ASSERT_TRUE(pk_ord8.is_ok());
+    EXPECT_TRUE(pk_ord8.value().is_small_order());
+
+    // RFC 8032 §5.1.3: reject non-canonical y >= p (p = 2^255 - 19 = ed ff ... ff 7f).
+    std::array<uint8_t, 32> y_eq_p{};
+    y_eq_p.fill(0xFF);
+    y_eq_p[0] = 0xED;
+    y_eq_p[31] = 0x7F;
+    EXPECT_TRUE(PublicKey::from_bytes(y_eq_p).is_err());
+
+    std::array<uint8_t, 32> y_eq_p_plus_1 = y_eq_p;
+    y_eq_p_plus_1[0] = 0xEE;
+    EXPECT_TRUE(PublicKey::from_bytes(y_eq_p_plus_1).is_err());
+
+    std::array<uint8_t, 32> y_max{};
+    y_max.fill(0xFF);
+    y_max[31] = 0x7F;
+    EXPECT_TRUE(PublicKey::from_bytes(y_max).is_err());
+
+    // RFC 8032 §5.1.3: reject negative zero (x == 0 && sign_bit == 1).
+    std::array<uint8_t, 32> neg_zero_id = identity_pt;
+    neg_zero_id[31] = 0x80;
+    EXPECT_TRUE(PublicKey::from_bytes(neg_zero_id).is_err());
+
+    std::array<uint8_t, 32> neg_zero_ord2 = order2_pt;
+    neg_zero_ord2[31] = 0xFF;
+    EXPECT_TRUE(PublicKey::from_bytes(neg_zero_ord2).is_err());
+
+    // SecretKey::from_str rejects malformed keys cleanly and move-ctor zeroizes source.
+    EXPECT_TRUE(SecretKey::from_str("not-a-valid-key").is_err());
+    SecretKey sk1 = SecretKey::generate();
+    const auto orig_seed = sk1.to_bytes();
+    SecretKey sk2(std::move(sk1));
+    EXPECT_EQ(sk2.to_bytes(), orig_seed);
+    std::array<uint8_t, 32> all_zeros{};
+    EXPECT_EQ(sk1.to_bytes(), all_zeros);
+}
+
 }  // namespace
 }  // namespace iroh::base

@@ -178,5 +178,100 @@ TEST(PkarrAndWireTest, MonotonicTimestampAndMoreRecentThan) {
     EXPECT_EQ(all[0].second, "relay=https://a.example/");
 }
 
+TEST(PkarrAndWireTest, SignedPacketUncheckedAndDefaultBoundsSafety) {
+    // 1. Default-constructed SignedPacket must be bounds-safe across all accessors.
+    SignedPacket empty;
+    EXPECT_TRUE(empty.as_bytes().empty());
+    EXPECT_TRUE(empty.encoded_packet().empty());
+    EXPECT_TRUE(empty.to_relay_payload().empty());
+    EXPECT_EQ(empty.timestamp(), Timestamp::from_micros(0));
+    EXPECT_EQ(empty.public_key(), base::PublicKey{});
+    EXPECT_EQ(empty.signature(), base::Signature{});
+    EXPECT_TRUE(empty.txt_records("_iroh").empty());
+    EXPECT_TRUE(empty.all_txt_records().empty());
+    EXPECT_FALSE(empty.more_recent_than(empty));
+    EXPECT_FALSE(empty.to_string().empty());
+
+    // 2. from_bytes_unchecked / from_parts_unchecked must reject invalid off-curve pubkeys.
+    std::array<uint8_t, 32> invalid_pk{};
+    invalid_pk[0] = 2;  // y = 2 is off-curve on Ed25519.
+    std::array<uint8_t, 64> dummy_sig{};
+    std::vector<uint8_t> valid_dns(12, 0);
+    valid_dns[2] = 0x80;  // QR = 1, 0 records
+
+    auto bad_parts = SignedPacket::from_parts_unchecked(invalid_pk, dummy_sig,
+                                                        Timestamp::from_micros(1), valid_dns);
+    ASSERT_TRUE(bad_parts.is_err());
+    EXPECT_EQ(bad_parts.error().kind, SignedPacketVerifyErrorKind::InvalidKey);
+
+    std::vector<uint8_t> bad_raw(kPkarrHeaderSize + valid_dns.size(), 0);
+    bad_raw[0] = 2;
+    bad_raw[kPkarrHeaderSize + 2] = 0x80;
+    auto bad_bytes = SignedPacket::from_bytes_unchecked(bad_raw);
+    ASSERT_TRUE(bad_bytes.is_err());
+    EXPECT_EQ(bad_bytes.error().kind, SignedPacketVerifyErrorKind::InvalidKey);
+}
+
+TEST(PkarrAndWireTest, DnsWireRejectsForwardPointersSizeCapAndForbiddenLabelChars) {
+    // 1. Forward compression pointer (offset 12 -> offset 24 where root 0x00 sits) rejected.
+    std::vector<uint8_t> forward_ptr = {
+        0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        // Answer RR at offset 12: pointer to offset 24 (forward!)
+        0xC0, 0x18, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x01,
+        0x00,  // offset 24: RDATA containing 0x00
+    };
+    auto fwd_res = decode_dns_packet(forward_ptr);
+    ASSERT_TRUE(fwd_res.is_err());
+    EXPECT_EQ(fwd_res.error().kind, DnsWireErrorKind::CompressionLoop);
+
+    // 2. Valid multi-hop backward pointer chain succeeds (RR2 -> RR1 suffix).
+    // Header (12B), RR1 name at 12: [1,'a', 3,'c','o','m', 0] (7B; 'com' at offset 14),
+    // RR1 hdr (10B) + RDLEN=0 => RR2 at offset 29: [1,'b', 0xC0, 0x0E] -> "b.com",
+    // RR3 at offset 43: [1,'c', 0xC0, 0x1D] -> "c.b.com".
+    std::vector<uint8_t> multi_hop = {
+        0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
+        // RR1 (offset 12): "a.com" TXT ""
+        0x01, 'a', 0x03, 'c', 'o', 'm', 0x00,
+        0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x00,
+        // RR2 (offset 29): "b" + ptr(14 = "com")
+        0x01, 'b', 0xC0, 0x0E,
+        0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x00,
+        // RR3 (offset 43): "c" + ptr(29 = "b.com")
+        0x01, 'c', 0xC0, 0x1D,
+        0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x00,
+    };
+    auto hop_res = decode_dns_packet(multi_hop);
+    ASSERT_TRUE(hop_res.is_ok()) << hop_res.error().message;
+    ASSERT_EQ(hop_res.value().txt_answers.size(), 3u);
+    EXPECT_EQ(hop_res.value().txt_answers[0].name, "a.com");
+    EXPECT_EQ(hop_res.value().txt_answers[1].name, "b.com");
+    EXPECT_EQ(hop_res.value().txt_answers[2].name, "c.b.com");
+
+    // 3. Packet larger than kMaxWireDnsPacketSize (65535) rejected.
+    std::vector<uint8_t> oversized(kMaxWireDnsPacketSize + 1, 0);
+    auto big_res = decode_dns_packet(oversized);
+    ASSERT_TRUE(big_res.is_err());
+    EXPECT_EQ(big_res.error().kind, DnsWireErrorKind::PacketTooLarge);
+
+    // 4. Literal '.' and '\0' inside a wire DNS label are rejected.
+    std::vector<uint8_t> dot_in_label = {
+        0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x03, 'a', '.', 'b', 0x00,
+        0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x00,
+    };
+    auto dot_res = decode_dns_packet(dot_in_label);
+    ASSERT_TRUE(dot_res.is_err());
+    EXPECT_EQ(dot_res.error().kind, DnsWireErrorKind::InvalidName);
+
+    std::vector<uint8_t> nul_in_label = {
+        0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x03, 'a', '\0', 'b', 0x00,
+        0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x00,
+    };
+    auto nul_res = decode_dns_packet(nul_in_label);
+    ASSERT_TRUE(nul_res.is_err());
+    EXPECT_EQ(nul_res.error().kind, DnsWireErrorKind::InvalidName);
+}
+
 }  // namespace
 }  // namespace iroh::dns

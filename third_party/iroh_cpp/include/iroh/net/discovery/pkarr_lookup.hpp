@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -90,6 +91,8 @@ private:
 struct PkarrResolverOptions {
     std::string pkarr_relay_url;
     int64_t http_timeout_ms = 10'000;
+    /// Maximum number of endpoints tracked in the anti-rollback LRU cache (0 disables cache).
+    size_t max_cache_entries = 1024;
 
     [[nodiscard]] static PkarrResolverOptions n0_dns();
     [[nodiscard]] static PkarrResolverOptions n0_prod();
@@ -114,8 +117,11 @@ public:
                                                      const base::EndpointId& id);
 
 private:
+    struct AntiRollbackCache;
+
     io::HttpClient* http_client_ = nullptr;
     PkarrResolverOptions options_;
+    std::shared_ptr<AntiRollbackCache> cache_;
 };
 
 }  // namespace iroh::net

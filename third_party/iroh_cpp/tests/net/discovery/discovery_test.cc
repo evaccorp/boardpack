@@ -469,5 +469,250 @@ TEST(PkarrLookupTest, PublisherLinearBackoffRetryAndResolverRejectsTamper) {
     EXPECT_EQ(errors, 1);
 }
 
+// Regression tests for DISC-1 (UAF on destruction) & DISC-2 (MergeState <-> on_cancel cycle leak).
+TEST(AddressLookupServicesTest, DestructorCancelsInFlightAndPreventsUaf) {
+    io::MockEventLoop loop;
+    MockPkarrHttpClient http;
+    http.auto_respond = false;
+    auto sk = SecretKey::generate();
+    auto id = sk.public_key();
+
+    // Also include a rogue resolver that ignores cancel() and fires callbacks after destruction.
+    struct RogueAsyncLookup final : public AddressLookup {
+        std::string_view provenance() const override { return "rogue"; }
+        void publish(const EndpointData&) override {}
+        bool resolve(const EndpointId&, ResolveCallbacks cbs, ResolveHandle* out) override {
+            saved_cbs = std::move(cbs);
+            if (out) *out = ResolveHandle(std::make_shared<ResolveHandle::State>());
+            return true;
+        }
+        ResolveCallbacks saved_cbs;
+    };
+
+    auto rogue = std::make_shared<RogueAsyncLookup>();
+    auto resolver = std::make_shared<PkarrResolver>(&http, PkarrResolverOptions::n0_staging());
+
+    int items_called = 0;
+    int done_called = 0;
+    ResolveHandle leaked_handle;
+    {
+        AddressLookupServices services;
+        services.add(resolver);
+        services.add(std::make_shared<FailingAddressLookup>(&loop, 50));
+        services.add(rogue);
+
+        leaked_handle = services.resolve(
+            id, [&](AddressLookupItem) { items_called++; }, [&](auto) { done_called++; });
+        ASSERT_EQ(http.pending.size(), 1u);
+        // Destroy AddressLookupServices WITHOUT cancelling leaked_handle first!
+    }
+
+    // In-flight HTTP request must have been cancelled by ~AddressLookupServices().
+    EXPECT_TRUE(http.pending.front().state->cancelled.load());
+
+    // Delivering delayed HTTP response, timer tick, and rogue late callbacks must NOT UAF or fire.
+    auto valid_pkt = dns::SignedPacket::from_txt_strings(
+                         sk, "_iroh", {"relay=https://use1-1.staging-relay.n0.iroh.link./"}, 30)
+                         .value();
+    io::HttpResponse resp;
+    resp.status_code = 200;
+    resp.body = valid_pkt.to_relay_payload();
+    http.pending.front().cb(std::move(resp));
+    loop.advance_ms(100);
+
+    if (rogue->saved_cbs.on_item) {
+        rogue->saved_cbs.on_item(AddressLookupItem{EndpointInfo(id), "rogue", std::nullopt});
+    }
+    if (rogue->saved_cbs.on_error) {
+        rogue->saved_cbs.on_error(AddressLookupError{"rogue", "late"});
+    }
+    if (rogue->saved_cbs.on_complete) {
+        rogue->saved_cbs.on_complete();
+    }
+
+    EXPECT_EQ(items_called, 0);
+    EXPECT_EQ(done_called, 0);
+}
+
+TEST(AddressLookupServicesTest, CompletedResolveBreaksReferenceCycleAndReleasesClosures) {
+    io::MockEventLoop loop;
+    auto backing = std::make_shared<MemoryLookup>("working");
+    auto peer = SecretKey::generate().public_key();
+    EndpointAddr addr(peer);
+    addr.with_relay_url(RelayUrl::parse("https://good.example/").value());
+    backing->add_endpoint_info(addr);
+
+    AddressLookupServices services;
+    services.add(std::make_shared<DelayedMemoryLookup>(&loop, 50, "working", backing));
+
+    std::weak_ptr<int> weak_item_token;
+    std::weak_ptr<int> weak_done_token;
+    ResolveHandle kept_handle;
+    {
+        auto item_tok = std::make_shared<int>(1);
+        auto done_tok = std::make_shared<int>(2);
+        weak_item_token = item_tok;
+        weak_done_token = done_tok;
+
+        kept_handle = services.resolve(
+            peer, [item_tok](AddressLookupItem) { (void)*item_tok; },
+            [done_tok](Result<void, AddressLookupFailed>) { (void)*done_tok; });
+    }
+
+    // Still pending -> closures are alive.
+    EXPECT_FALSE(weak_item_token.expired());
+    EXPECT_FALSE(weak_done_token.expired());
+
+    // Complete normally WITHOUT calling kept_handle.cancel() -> cycle must NOT keep closures alive!
+    loop.advance_ms(100);
+    EXPECT_TRUE(weak_item_token.expired());
+    EXPECT_TRUE(weak_done_token.expired());
+}
+
+TEST(AddressLookupServicesTest, HangingLookupThatDropsCallbacksIsCancelledByHandleAndDestructor) {
+    struct HangingLookup final : public AddressLookup {
+        std::string_view provenance() const override { return "hanging"; }
+        void publish(const EndpointData&) override {}
+        bool resolve(const EndpointId&, ResolveCallbacks /*dropped*/,
+                     ResolveHandle* out_handle) override {
+            auto st = std::make_shared<ResolveHandle::State>();
+            st->on_cancel = [this]() { ++cancel_count; };
+            if (out_handle) *out_handle = ResolveHandle(st);
+            return true;
+        }
+        int cancel_count = 0;
+    };
+
+    const auto peer = SecretKey::generate().public_key();
+
+    // 1. Explicit ResolveHandle::cancel() must still reach child HangingLookup even when it
+    //    dropped ResolveCallbacks, and must release MergeState + captured closures immediately.
+    {
+        auto hanging = std::make_shared<HangingLookup>();
+        AddressLookupServices services;
+        services.add(hanging);
+
+        std::weak_ptr<int> weak_tok;
+        ResolveHandle handle;
+        {
+            auto tok = std::make_shared<int>(42);
+            weak_tok = tok;
+            handle = services.resolve(
+                peer, [tok](AddressLookupItem) { (void)*tok; },
+                [tok](Result<void, AddressLookupFailed>) { (void)*tok; });
+        }
+        EXPECT_FALSE(weak_tok.expired());
+        EXPECT_EQ(hanging->cancel_count, 0);
+
+        handle.cancel();
+        EXPECT_EQ(hanging->cancel_count, 1);
+        EXPECT_TRUE(weak_tok.expired());
+    }
+
+    // 2. Destroying AddressLookupServices while HangingLookup is in flight must also cancel it.
+    {
+        auto hanging = std::make_shared<HangingLookup>();
+        std::weak_ptr<int> weak_tok;
+        ResolveHandle kept_handle;
+        {
+            AddressLookupServices services;
+            services.add(hanging);
+            auto tok = std::make_shared<int>(99);
+            weak_tok = tok;
+            kept_handle = services.resolve(
+                peer, [tok](AddressLookupItem) { (void)*tok; },
+                [tok](Result<void, AddressLookupFailed>) { (void)*tok; });
+            EXPECT_EQ(hanging->cancel_count, 0);
+        }
+        EXPECT_EQ(hanging->cancel_count, 1);
+        EXPECT_TRUE(weak_tok.expired());
+    }
+}
+
+// Regression tests for DISC-3 (anti-rollback LRU cache) & DISC-4 (max_response_bytes = 1072).
+TEST(PkarrLookupTest, AntiRollbackCacheAndMaxResponseBytesLimit) {
+    MockPkarrHttpClient http;
+    auto sk = SecretKey::generate();
+    auto id = sk.public_key();
+    const std::string url = "https://staging-dns.iroh.link/pkarr/" + id.to_z32();
+
+    auto opts = PkarrResolverOptions::n0_staging();
+    opts.max_cache_entries = 2;
+    PkarrResolver resolver(&http, opts);
+
+    auto make_payload = [](const SecretKey& key, std::string_view relay, uint64_t ts_us) {
+        return dns::SignedPacket::from_txt_strings(
+                   key, "_iroh", {"relay=" + std::string(relay)}, 30,
+                   dns::Timestamp::from_micros(ts_us))
+            .value()
+            .to_relay_payload();
+    };
+
+    auto run_resolve = [&](const EndpointId& target, std::vector<AddressLookupItem>& out_items,
+                           std::vector<AddressLookupError>& out_errs) {
+        out_items.clear();
+        out_errs.clear();
+        bool done = false;
+        resolver.resolve(
+            target,
+            ResolveCallbacks{
+                .on_item = [&](AddressLookupItem item) { out_items.push_back(std::move(item)); },
+                .on_error = [&](AddressLookupError err) { out_errs.push_back(std::move(err)); },
+                .on_complete = [&]() { done = true; },
+            });
+        ASSERT_TRUE(done);
+    };
+
+    std::vector<AddressLookupItem> items;
+    std::vector<AddressLookupError> errs;
+
+    // 1. Initial resolve at ts=2000 succeeds and requests max_response_bytes == 1072 (DISC-4).
+    http.store[url] = make_payload(sk, "https://v2.example/", 2000);
+    run_resolve(id, items, errs);
+    ASSERT_EQ(items.size(), 1u);
+    EXPECT_TRUE(errs.empty());
+    ASSERT_FALSE(http.recorded_requests.empty());
+    EXPECT_EQ(http.recorded_requests.back().max_response_bytes, dns::kMaxSignedPacketSize - 32);
+
+    // 2. Exact replay of current packet at ts=2000 is permitted.
+    run_resolve(id, items, errs);
+    ASSERT_EQ(items.size(), 1u);
+    EXPECT_TRUE(errs.empty());
+
+    // 3. Rollback to strictly older timestamp ts=1000 is rejected!
+    http.store[url] = make_payload(sk, "https://old-v1.example/", 1000);
+    run_resolve(id, items, errs);
+    EXPECT_TRUE(items.empty());
+    ASSERT_EQ(errs.size(), 1u);
+
+    // 4. Advance to ts=3000 with "https://z.example/" succeeds.
+    http.store[url] = make_payload(sk, "https://z.example/", 3000);
+    run_resolve(id, items, errs);
+    ASSERT_EQ(items.size(), 1u);
+    EXPECT_TRUE(errs.empty());
+
+    // 5. Same timestamp ts=3000 with lexicographically smaller DNS ("https://a.example/") rejected.
+    http.store[url] = make_payload(sk, "https://a.example/", 3000);
+    run_resolve(id, items, errs);
+    EXPECT_TRUE(items.empty());
+    ASSERT_EQ(errs.size(), 1u);
+
+    // 6. Bounded LRU capacity (2): inserting 2 other endpoints evicts `id` cleanly.
+    auto sk2 = SecretKey::generate();
+    auto sk3 = SecretKey::generate();
+    http.store["https://staging-dns.iroh.link/pkarr/" + sk2.public_key().to_z32()] =
+        make_payload(sk2, "https://p2.example/", 5000);
+    http.store["https://staging-dns.iroh.link/pkarr/" + sk3.public_key().to_z32()] =
+        make_payload(sk3, "https://p3.example/", 5000);
+    run_resolve(sk2.public_key(), items, errs);
+    ASSERT_EQ(items.size(), 1u);
+    run_resolve(sk3.public_key(), items, errs);
+    ASSERT_EQ(items.size(), 1u);
+    // `id` was evicted -> cache does not grow past max_cache_entries.
+    http.store[url] = make_payload(sk, "https://after-evict.example/", 1000);
+    run_resolve(id, items, errs);
+    ASSERT_EQ(items.size(), 1u);
+}
+
 }  // namespace
 }  // namespace iroh::net

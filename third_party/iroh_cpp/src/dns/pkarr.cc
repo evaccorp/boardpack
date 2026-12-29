@@ -182,6 +182,11 @@ Result<SignedPacket, SignedPacketVerifyError> SignedPacket::from_bytes_unchecked
         return Err(SignedPacketVerifyError{SignedPacketVerifyErrorKind::TooLarge,
                                            "SignedPacket exceeds 1104-byte maximum"});
     }
+    auto pk_res = base::PublicKey::try_from(bytes.subspan(0, 32));
+    if (pk_res.is_err()) {
+        return Err(SignedPacketVerifyError{SignedPacketVerifyErrorKind::InvalidKey,
+                                           pk_res.error().message});
+    }
     auto dns_res = decode_dns_packet(bytes.subspan(kPkarrHeaderSize));
     if (dns_res.is_err()) {
         return Err(SignedPacketVerifyError{SignedPacketVerifyErrorKind::DnsError,
@@ -219,16 +224,27 @@ std::vector<uint8_t> SignedPacket::to_relay_payload() const {
 }
 
 base::PublicKey SignedPacket::public_key() const {
+    if (bytes_.size() < kPkarrHeaderSize) {
+        return base::PublicKey{};
+    }
     auto pk = base::PublicKey::try_from(std::span<const uint8_t>(bytes_.data(), 32));
-    assert(pk.is_ok());
+    if (pk.is_err()) {
+        return base::PublicKey{};
+    }
     return pk.value();
 }
 
 base::Signature SignedPacket::signature() const {
+    if (bytes_.size() < kPkarrHeaderSize) {
+        return base::Signature{};
+    }
     return base::Signature::from_bytes(std::span<const uint8_t, 64>(bytes_.data() + 32, 64));
 }
 
 Timestamp SignedPacket::timestamp() const noexcept {
+    if (bytes_.size() < kPkarrHeaderSize) {
+        return Timestamp{};
+    }
     return Timestamp::from_be_bytes(std::span<const uint8_t, 8>(bytes_.data() + 96, 8));
 }
 
@@ -240,6 +256,7 @@ std::span<const uint8_t> SignedPacket::encoded_packet() const noexcept {
 
 std::vector<std::string> SignedPacket::txt_records(std::string_view name) const {
     std::vector<std::string> out;
+    if (bytes_.size() < kPkarrHeaderSize) return out;
     const std::string origin = public_key().to_z32();
     const std::string normalized = normalize_pkarr_name(origin, name);
     auto parsed = decode_dns_packet(encoded_packet());
@@ -257,6 +274,7 @@ std::vector<std::string> SignedPacket::txt_records(std::string_view name) const 
 
 std::vector<std::pair<std::string, std::string>> SignedPacket::all_txt_records() const {
     std::vector<std::pair<std::string, std::string>> out;
+    if (bytes_.size() < kPkarrHeaderSize) return out;
     const std::string origin = public_key().to_z32();
     auto parsed = decode_dns_packet(encoded_packet());
     if (parsed.is_err()) return out;
@@ -278,6 +296,9 @@ bool SignedPacket::more_recent_than(const SignedPacket& other) const noexcept {
 }
 
 std::string SignedPacket::to_string() const {
+    if (bytes_.size() < kPkarrHeaderSize) {
+        return "SignedPacket (<empty>)\n";
+    }
     std::ostringstream oss;
     oss << "SignedPacket (" << public_key().to_z32() << "):\n";
     oss << "  timestamp: " << timestamp().as_micros() << "us\n";

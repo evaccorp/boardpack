@@ -120,6 +120,10 @@ public:
     [[nodiscard]] Result<void, SignatureError> verify(std::span<const uint8_t> message,
                                                       const Signature& signature) const;
 
+    /// Returns true iff this public key is a small-order (torsion) point ([8]P == identity)
+    /// or fails canonical Edwards25519 point decompression.
+    [[nodiscard]] bool is_small_order() const noexcept;
+
     // Postcard serialization: 32 raw bytes (no length prefix).
     void encode_postcard(PostcardEncoder& enc) const;
     [[nodiscard]] static Result<PublicKey, PostcardError> decode_postcard(PostcardDecoder& dec);
@@ -168,7 +172,7 @@ public:
     bool operator==(const SecretKey& other) const noexcept;
 
 private:
-    explicit SecretKey(std::array<uint8_t, kLength> seed) : seed_(seed) {}
+    explicit SecretKey(const std::array<uint8_t, kLength>& seed) noexcept : seed_(seed) {}
     void zeroize() noexcept;
 
     std::array<uint8_t, kLength> seed_{};

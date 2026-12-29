@@ -1,6 +1,10 @@
 #include "iroh/net/discovery/pkarr_lookup.hpp"
 
+#include <algorithm>
+#include <list>
+#include <map>
 #include <utility>
+#include <vector>
 
 #include "iroh/dns/pkarr.hpp"
 #include "iroh/net/discovery/defaults.hpp"
@@ -58,6 +62,7 @@ PkarrPublisher::~PkarrPublisher() {
 void PkarrPublisher::stop() {
     if (!state_ || state_->stopped) return;
     state_->stopped = true;
+    state_->secret_key = base::SecretKey{};
     state_->active_request.cancel();
     if (state_->event_loop && state_->timer_id != io::kInvalidTimerId) {
         state_->event_loop->cancel_timer(state_->timer_id);
@@ -115,6 +120,7 @@ void PkarrPublisher::trigger_publish(const std::shared_ptr<InternalState>& st) {
     req.url = build_pkarr_url(st->options.pkarr_relay_url, st->endpoint_id);
     req.body = pkt_res.value().to_relay_payload();
     req.timeout_ms = st->options.http_timeout_ms;
+    req.max_response_bytes = 64 * 1024;
 
     st->in_flight = true;
     st->dirty_while_in_flight = false;
@@ -165,6 +171,64 @@ PkarrResolverOptions PkarrResolverOptions::n0_staging() {
 
 // --- PkarrResolver ---
 
+struct PkarrResolver::AntiRollbackCache {
+    explicit AntiRollbackCache(size_t cap) : capacity(cap) {}
+
+    struct Entry {
+        dns::Timestamp timestamp;
+        std::vector<uint8_t> dns_bytes;
+        std::list<base::EndpointId>::iterator lru_it;
+    };
+
+    bool check_and_update(const base::EndpointId& id, const dns::SignedPacket& pkt) {
+        if (capacity == 0) {
+            return true;
+        }
+        const dns::Timestamp ts = pkt.timestamp();
+        const auto dns_span = pkt.encoded_packet();
+
+        auto it = entries.find(id);
+        if (it != entries.end()) {
+            auto& entry = it->second;
+            if (ts < entry.timestamp) {
+                return false;
+            }
+            if (ts == entry.timestamp) {
+                const bool same_bytes =
+                    entry.dns_bytes.size() == dns_span.size() &&
+                    std::equal(dns_span.begin(), dns_span.end(), entry.dns_bytes.begin());
+                if (!same_bytes &&
+                    !std::lexicographical_compare(entry.dns_bytes.begin(), entry.dns_bytes.end(),
+                                                  dns_span.begin(), dns_span.end())) {
+                    return false;
+                }
+                if (!same_bytes) {
+                    entry.dns_bytes.assign(dns_span.begin(), dns_span.end());
+                }
+            } else {
+                entry.timestamp = ts;
+                entry.dns_bytes.assign(dns_span.begin(), dns_span.end());
+            }
+            lru.splice(lru.begin(), lru, entry.lru_it);
+            return true;
+        }
+
+        if (entries.size() >= capacity) {
+            const base::EndpointId& victim = lru.back();
+            entries.erase(victim);
+            lru.pop_back();
+        }
+        lru.push_front(id);
+        entries.emplace(
+            id, Entry{ts, std::vector<uint8_t>(dns_span.begin(), dns_span.end()), lru.begin()});
+        return true;
+    }
+
+    size_t capacity = 1024;
+    std::list<base::EndpointId> lru;
+    std::map<base::EndpointId, Entry> entries;
+};
+
 std::string PkarrResolver::build_pkarr_url(std::string_view base_url, const base::EndpointId& id) {
     std::string url(base_url);
     if (!url.empty() && url.back() == '/') {
@@ -176,7 +240,9 @@ std::string PkarrResolver::build_pkarr_url(std::string_view base_url, const base
 }
 
 PkarrResolver::PkarrResolver(io::HttpClient* http_client, PkarrResolverOptions options)
-    : http_client_(http_client), options_(std::move(options)) {}
+    : http_client_(http_client),
+      options_(std::move(options)),
+      cache_(std::make_shared<AntiRollbackCache>(options_.max_cache_entries)) {}
 
 void PkarrResolver::publish(const dns::EndpointData& /*data*/) {}
 
@@ -190,13 +256,16 @@ bool PkarrResolver::resolve(const base::EndpointId& endpoint_id,
     req.method = io::HttpMethod::kGet;
     req.url = build_pkarr_url(options_.pkarr_relay_url, endpoint_id);
     req.timeout_ms = options_.http_timeout_ms;
+    req.max_response_bytes = dns::kMaxSignedPacketSize - 32;
 
     auto http_handle = std::make_shared<io::RequestHandle>();
     handle_state->on_cancel = [http_handle]() { http_handle->cancel(); };
+    auto cache = cache_;
 
     *http_handle = http_client_->send(
         std::move(req),
-        [endpoint_id, handle_state, cbs = std::move(callbacks)](io::HttpResponse resp) mutable {
+        [endpoint_id, handle_state, cache,
+         cbs = std::move(callbacks)](io::HttpResponse resp) mutable {
             if (handle_state->cancelled.load()) return;
 
             if (!resp.error.ok()) {
@@ -221,6 +290,15 @@ bool PkarrResolver::resolve(const base::EndpointId& endpoint_id,
                 if (cbs.on_error) {
                     cbs.on_error(
                         AddressLookupError{std::string(kProvenance), pkt_res.error().message});
+                }
+                if (cbs.on_complete) cbs.on_complete();
+                return;
+            }
+
+            if (cache && !cache->check_and_update(endpoint_id, pkt_res.value())) {
+                if (cbs.on_error) {
+                    cbs.on_error(AddressLookupError{
+                        std::string(kProvenance), "Pkarr packet timestamp rollback rejected"});
                 }
                 if (cbs.on_complete) cbs.on_complete();
                 return;

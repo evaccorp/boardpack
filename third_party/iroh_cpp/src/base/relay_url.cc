@@ -172,10 +172,50 @@ bool punycode_encode_label(const std::vector<uint32_t>& input, std::string& out)
     return true;
 }
 
+bool is_ascii_domain_label_char(char c) {
+    return is_ascii_alpha(c) || (c >= '0' && c <= '9') || c == '-' || c == '_';
+}
+
+bool has_ctl_or_non_ascii(std::string_view s) {
+    for (char c : s) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20 || uc >= 0x7F) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool has_valid_domain_host(std::string_view host) {
+    if (!host.empty() && host.back() == '.') {
+        host.remove_suffix(1);
+    }
+    if (host.empty() || host.front() == '.' || host.back() == '.') {
+        return false;
+    }
+    return host.find("..") == std::string_view::npos;
+}
+
 Result<std::string, RelayUrlParseError> normalize_domain_idna(std::string_view raw_domain) {
     if (raw_domain.empty()) {
         return Err(RelayUrlParseError{"empty host"});
     }
+    // Reject empty leading or interior labels (e.g. ".example.com", "a..b"), while permitting
+    // bare "." and trailing ".." in parse() so signature_canonical()/transport builders reject them
+    // cleanly (preserving RelayUrlTest::SignatureCanonical parity).
+    if (raw_domain != ".") {
+        if (raw_domain.front() == '.') {
+            return Err(RelayUrlParseError{"empty leading label in domain host"});
+        }
+        std::string_view trimmed = raw_domain;
+        while (!trimmed.empty() && trimmed.back() == '.') {
+            trimmed.remove_suffix(1);
+        }
+        if (trimmed.find("..") != std::string_view::npos) {
+            return Err(RelayUrlParseError{"empty interior label in domain host"});
+        }
+    }
+
     std::string out;
     size_t pos = 0;
     while (pos <= raw_domain.size()) {
@@ -188,8 +228,7 @@ Result<std::string, RelayUrlParseError> normalize_domain_idna(std::string_view r
             unsigned char uc = static_cast<unsigned char>(c);
             if (uc >= 0x80) {
                 has_non_ascii = true;
-            } else if (uc <= 0x20 || uc == 0x7F || c == '/' || c == '\\' || c == '?' ||
-                       c == '#' || c == '@' || c == '[' || c == ']' || c == ':') {
+            } else if (!is_ascii_domain_label_char(c)) {
                 return Err(RelayUrlParseError{"invalid character in domain host"});
             }
         }
@@ -247,12 +286,27 @@ std::string percent_encode_query_component(std::string_view value) {
 }
 
 Result<RelayUrl, RelayUrlParseError> RelayUrl::parse(std::string_view input) {
-    // Trim leading/trailing ASCII whitespace/C0 controls per WHATWG URL spec.
-    while (!input.empty() && static_cast<unsigned char>(input.front()) <= 0x20) {
+    // Reject embedded NUL anywhere before trimming so C-string truncation cannot occur.
+    if (input.find('\0') != std::string_view::npos) {
+        return Err(RelayUrlParseError{"NUL byte not permitted in relay URL"});
+    }
+
+    // Trim leading/trailing ASCII whitespace (SP, HTAB, LF, CR).
+    while (!input.empty() && (input.front() == ' ' || input.front() == '\t' ||
+                              input.front() == '\r' || input.front() == '\n')) {
         input.remove_prefix(1);
     }
-    while (!input.empty() && static_cast<unsigned char>(input.back()) <= 0x20) {
+    while (!input.empty() && (input.back() == ' ' || input.back() == '\t' ||
+                              input.back() == '\r' || input.back() == '\n')) {
         input.remove_suffix(1);
+    }
+
+    // Reject C0 controls, spaces, and DEL anywhere inside the URL.
+    for (char c : input) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20 || uc == 0x7F) {
+            return Err(RelayUrlParseError{"control or whitespace character in relay URL"});
+        }
     }
 
     size_t scheme_end = input.find("://");
@@ -277,15 +331,28 @@ Result<RelayUrl, RelayUrlParseError> RelayUrl::parse(std::string_view input) {
     // Split off fragment (#...)
     std::optional<std::string> fragment;
     if (size_t hash = rest.find('#'); hash != std::string_view::npos) {
-        fragment = std::string(rest.substr(hash + 1));
+        std::string_view frag_sv = rest.substr(hash + 1);
+        if (has_ctl_or_non_ascii(frag_sv)) {
+            return Err(RelayUrlParseError{"invalid character in fragment"});
+        }
+        fragment = std::string(frag_sv);
         rest = rest.substr(0, hash);
     }
 
     // Split off query (?...)
     std::optional<std::string> query;
     if (size_t qmark = rest.find('?'); qmark != std::string_view::npos) {
-        query = std::string(rest.substr(qmark + 1));
+        std::string_view query_sv = rest.substr(qmark + 1);
+        if (has_ctl_or_non_ascii(query_sv)) {
+            return Err(RelayUrlParseError{"invalid character in query"});
+        }
+        query = std::string(query_sv);
         rest = rest.substr(0, qmark);
+    }
+
+    // Reject backslash in authority or path (prevents WHATWG special-scheme authority confusion).
+    if (rest.find('\\') != std::string_view::npos) {
+        return Err(RelayUrlParseError{"backslash not permitted in relay URL authority or path"});
     }
 
     // Split authority and path
@@ -296,6 +363,10 @@ Result<RelayUrl, RelayUrlParseError> RelayUrl::parse(std::string_view input) {
         raw_path = rest.substr(slash);
     }
 
+    if (has_ctl_or_non_ascii(raw_path)) {
+        return Err(RelayUrlParseError{"invalid character in path"});
+    }
+
     if (authority.empty()) {
         return Err(RelayUrlParseError{"empty host in relay URL"});
     }
@@ -304,7 +375,13 @@ Result<RelayUrl, RelayUrlParseError> RelayUrl::parse(std::string_view input) {
     std::optional<std::string> userinfo;
     std::string_view hostport = authority;
     if (size_t at = authority.rfind('@'); at != std::string_view::npos) {
-        userinfo = std::string(authority.substr(0, at));
+        std::string_view ui_sv = authority.substr(0, at);
+        if (has_ctl_or_non_ascii(ui_sv) || ui_sv.find('@') != std::string_view::npos ||
+            ui_sv.find('\\') != std::string_view::npos ||
+            ui_sv.find('/') != std::string_view::npos) {
+            return Err(RelayUrlParseError{"invalid character in userinfo"});
+        }
+        userinfo = std::string(ui_sv);
         hostport = authority.substr(at + 1);
     }
 
@@ -340,7 +417,8 @@ Result<RelayUrl, RelayUrlParseError> RelayUrl::parse(std::string_view input) {
                 uint32_t p = 0;
                 auto [ptr, ec] =
                     std::from_chars(port_str.data(), port_str.data() + port_str.size(), p);
-                if (ec != std::errc{} || ptr != port_str.data() + port_str.size() || p > 65535) {
+                if (ec != std::errc{} || ptr != port_str.data() + port_str.size() || p == 0 ||
+                    p > 65535) {
                     return Err(RelayUrlParseError{"invalid port number"});
                 }
                 port = static_cast<uint16_t>(p);
@@ -355,7 +433,8 @@ Result<RelayUrl, RelayUrlParseError> RelayUrl::parse(std::string_view input) {
                 uint32_t p = 0;
                 auto [ptr, ec] =
                     std::from_chars(port_str.data(), port_str.data() + port_str.size(), p);
-                if (ec != std::errc{} || ptr != port_str.data() + port_str.size() || p > 65535) {
+                if (ec != std::errc{} || ptr != port_str.data() + port_str.size() || p == 0 ||
+                    p > 65535) {
                     return Err(RelayUrlParseError{"invalid port number"});
                 }
                 port = static_cast<uint16_t>(p);
@@ -464,12 +543,12 @@ std::optional<std::string> RelayUrl::signature_canonical() const {
     std::string canon_host;
     switch (host_kind_) {
         case HostKind::Domain: {
+            if (!has_valid_domain_host(host_)) {
+                return std::nullopt;
+            }
             std::string_view d = host_;
             if (!d.empty() && d.back() == '.') {
                 d.remove_suffix(1);
-            }
-            if (d.empty() || d.back() == '.') {
-                return std::nullopt;
             }
             canon_host = std::string(d);
             break;
@@ -504,13 +583,22 @@ Result<std::string, RelayUrlParseError> RelayUrl::join(std::string_view relative
     if (scheme_.empty() || host_.empty()) {
         return Err(RelayUrlParseError{"cannot join onto empty RelayUrl"});
     }
+    if (scheme_ != "http" && scheme_ != "https") {
+        return Err(RelayUrlParseError{"unsupported scheme for HTTP URL join: " + scheme_});
+    }
+    if (userinfo_.has_value()) {
+        return Err(RelayUrlParseError{"userinfo is not permitted in relay transport URL"});
+    }
+    if (host_kind_ == HostKind::Domain && !has_valid_domain_host(host_)) {
+        return Err(RelayUrlParseError{"invalid domain host in RelayUrl"});
+    }
+    if (has_ctl_or_non_ascii(relative_path) ||
+        relative_path.find('\\') != std::string_view::npos) {
+        return Err(RelayUrlParseError{"invalid character in relative path"});
+    }
     std::string out;
     out += scheme_;
     out += "://";
-    if (userinfo_.has_value()) {
-        out += *userinfo_;
-        out += '@';
-    }
     if (host_kind_ == HostKind::Ipv6) {
         out += '[';
         out += host_;
@@ -537,6 +625,16 @@ Result<std::string, RelayUrlParseError> RelayUrl::to_websocket_url(
     if (scheme_.empty() || host_.empty()) {
         return Err(RelayUrlParseError{"cannot build WebSocket URL from empty RelayUrl"});
     }
+    if (userinfo_.has_value()) {
+        return Err(RelayUrlParseError{"userinfo is not permitted in WebSocket URL"});
+    }
+    if (host_kind_ == HostKind::Domain && !has_valid_domain_host(host_)) {
+        return Err(RelayUrlParseError{"invalid domain host in RelayUrl"});
+    }
+    if (has_ctl_or_non_ascii(relative_path) ||
+        relative_path.find('\\') != std::string_view::npos) {
+        return Err(RelayUrlParseError{"invalid character in relative path"});
+    }
     std::string_view ws_scheme;
     if (scheme_ == "http" || scheme_ == "ws") {
         ws_scheme = "ws";
@@ -548,10 +646,6 @@ Result<std::string, RelayUrlParseError> RelayUrl::to_websocket_url(
     std::string out;
     out += ws_scheme;
     out += "://";
-    if (userinfo_.has_value()) {
-        out += *userinfo_;
-        out += '@';
-    }
     if (host_kind_ == HostKind::Ipv6) {
         out += '[';
         out += host_;

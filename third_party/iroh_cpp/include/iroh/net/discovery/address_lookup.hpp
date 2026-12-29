@@ -116,7 +116,13 @@ struct AddressLookupMetrics {
 ///   slower resolvers (regression parity for iroh#4125).
 class AddressLookupServices {
 public:
-    AddressLookupServices() = default;
+    AddressLookupServices();
+    ~AddressLookupServices();
+
+    AddressLookupServices(const AddressLookupServices&) = delete;
+    AddressLookupServices& operator=(const AddressLookupServices&) = delete;
+    AddressLookupServices(AddressLookupServices&&) = delete;
+    AddressLookupServices& operator=(AddressLookupServices&&) = delete;
 
     void add(std::shared_ptr<AddressLookup> service);
     void set_addr_filter(dns::AddrFilter filter);
@@ -134,12 +140,27 @@ public:
         std::function<void(AddressLookupItem)> on_item,
         std::function<void(Result<void, AddressLookupFailed>)> on_done);
 
-    [[nodiscard]] const AddressLookupMetrics& metrics() const noexcept { return metrics_; }
+    [[nodiscard]] const AddressLookupMetrics& metrics() const noexcept { return state_->metrics; }
 
 private:
+    struct ActiveResolve {
+        ResolveHandle handle;
+        // Keeps MergeState strongly alive until completion, explicit cancel, or destruction
+        // even if a child AddressLookup implementation drops its ResolveCallbacks (no cycle,
+        // since MergeState holds weak_ptr<SharedState> and on_cancel holds weak_ptr<MergeState>).
+        std::shared_ptr<void> merge_state;
+    };
+
+    struct SharedState {
+        bool alive = true;
+        AddressLookupMetrics metrics;
+        std::map<uint64_t, ActiveResolve> active_resolves;
+        uint64_t next_resolve_id = 1;
+    };
+
+    std::shared_ptr<SharedState> state_;
     std::vector<std::shared_ptr<AddressLookup>> services_;
     std::optional<dns::AddrFilter> addr_filter_;
-    AddressLookupMetrics metrics_;
 };
 
 }  // namespace iroh::net
