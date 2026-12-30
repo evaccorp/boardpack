@@ -122,7 +122,7 @@
   const elChatChanBar = $('chatChanBar'), elBtnChatMute = $('btnChatMute');
   const elChatMessages = $('chatMessages'), elChatForm = $('chatForm'), elChatInput = $('chatInput'), elBtnChatSend = $('btnChatSend');
   const elModalMount = $('bpOnlineModalMount');
-  const elBtnNew = $('btnNew'), elBtnRematch = $('btnRematch');
+  const elModeGroup = $('modeGroup'), elBtnNew = $('btnNew'), elBtnRematch = $('btnRematch');
   const elBotPickerSingle = $('botPickerSingle'), elBotSingleGroup = $('botSingleGroup');
   const elBotPickerDual = $('botPickerDual'), elLblBotP1 = $('lblBotP1'), elLblBotP2 = $('lblBotP2');
   const elSelBotP1 = $('selBotP1'), elSelBotP2 = $('selBotP2');
@@ -1952,6 +1952,27 @@
     const humanCanAct = !matchOver && !st.autoPass && !searchActive && !replayPlaying &&
       (!onlineState.active || onlineState.canAct !== false) && isLocalHumanSeat(st.turn);
 
+    const liveOnline = isOnlineLive();
+    if (elModeGroup) {
+      elModeGroup.classList.toggle('online-locked', liveOnline);
+      elModeGroup.querySelectorAll('.seg-btn').forEach(b => {
+        b.disabled = liveOnline;
+        if (liveOnline) {
+          b.title = 'Unavailable during a live online match — use Leave to return to offline play';
+        } else {
+          b.removeAttribute('title');
+        }
+      });
+    }
+    if (elBtnNew) {
+      elBtnNew.disabled = liveOnline;
+      if (liveOnline) {
+        elBtnNew.title = 'Unavailable during a live online match — use Leave to return to offline play';
+      } else {
+        elBtnNew.removeAttribute('title');
+      }
+    }
+
     if (onlineState.active) {
       elBtnUndo.disabled = true;
       const canAnalyzeOnline = !fairLocked && !st.terminal && !st.autoPass && !searchActive && !replayPlaying;
@@ -3048,10 +3069,19 @@
     }
   }
 
+  const DETACH_REASON_LABELS = {
+    mode: 'Switching offline mode',
+    new_game: 'Starting a new local game',
+    analyze: 'Analyzing locally',
+    import: 'Loading a transcript',
+    branch: 'Branching into local analysis',
+  };
+
   async function ensureDetachedForLocalAction(reason = 'branch') {
     if (!onlineState.active) return true;
+    const label = DETACH_REASON_LABELS[reason] || reason;
     if (onlineCtrl && typeof onlineCtrl.confirmDetachIfOnline === 'function') {
-      const ok = await onlineCtrl.confirmDetachIfOnline(reason);
+      const ok = await onlineCtrl.confirmDetachIfOnline(label);
       if (!ok) return false;
       if (onlineState.active) {
         if (typeof onlineCtrl.leaveRoom === 'function') {
@@ -3485,7 +3515,7 @@
 
   $('modeGroup').querySelectorAll('.seg-btn').forEach(btn => {
     btn.addEventListener('click', async () => {
-      if (!W) return;
+      if (!W || isOnlineLive()) return;
       if (onlineState.active) {
         if (!(await ensureDetachedForLocalAction('mode'))) return;
       } else if (btn.dataset.mode === gameMode) {
@@ -3510,7 +3540,7 @@
   });
 
   elBtnNew.addEventListener('click', async () => {
-    if (!W) return;
+    if (!W || isOnlineLive()) return;
     if (onlineState.active && !(await ensureDetachedForLocalAction('new_game'))) return;
     startNewGame();
   });

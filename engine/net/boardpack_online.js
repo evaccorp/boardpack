@@ -5104,6 +5104,9 @@
           syncShellOnlineState();
           break;
         case 'GUEST_JOINED':
+          if (activeDialog && activeDialog.dataset?.bpModal === 'invite' && activeDialog.dataset?.autoCloseOnJoin === '1') {
+            closeActiveDialog();
+          }
           hostApi.playSound?.('hint');
           hostApi.setStatus(`Opponent joined — match is live!`, false);
           syncShellOnlineState();
@@ -5520,9 +5523,18 @@
       const nameInp = document.createElement('input');
       nameInp.className = 'bp-onl-inp';
       nameInp.maxLength = 24;
-      nameInp.value = opts.defaultName
-        ? sanitizeDisplayName(opts.defaultName, 'Challenger')
-        : (safeLocalGet('bp_display_name_v1') || 'Challenger');
+      const savedName = safeLocalGet('bp_display_name_v1') || '';
+      const hostNameLower = String(t.hostName || '').toLowerCase();
+      const savedMatchesHost = Boolean(savedName && hostNameLower && savedName.toLowerCase() === hostNameLower);
+      const getDefaultJoinName = (role) => {
+        const roleFallback = role === 'spectator' ? 'Spectator' : 'Challenger';
+        if (opts.defaultName) return sanitizeDisplayName(opts.defaultName, roleFallback);
+        if (!savedName || savedMatchesHost) return roleFallback;
+        return savedName;
+      };
+      const initialRole = (t.allowSpectators && opts.defaultRole === 'spectator') ? 'spectator' : 'player';
+      let lastAutoName = getDefaultJoinName(initialRole);
+      nameInp.value = lastAutoName;
       nameWrap.appendChild(nameLbl);
       nameWrap.appendChild(nameInp);
 
@@ -5581,7 +5593,12 @@
       body.appendChild(seatWrap);
 
       roleSel.addEventListener('change', () => {
-        seatWrap.style.display = roleSel.value === 'spectator' ? 'none' : 'flex';
+        const isSpec = roleSel.value === 'spectator';
+        seatWrap.style.display = isSpec ? 'none' : 'flex';
+        if (!opts.defaultName && (!savedName || savedMatchesHost) && nameInp.value === lastAutoName) {
+          lastAutoName = getDefaultJoinName(roleSel.value);
+          nameInp.value = lastAutoName;
+        }
       });
       seatWrap.style.display = roleSel.value === 'spectator' ? 'none' : 'flex';
 
@@ -5619,13 +5636,15 @@
       btnJoin.addEventListener('click', async () => {
         btnJoin.disabled = true;
         errEl.textContent = '';
-        const chosenName = sanitizeDisplayName(nameInp.value, 'Challenger');
-        safeLocalSet('bp_display_name_v1', chosenName);
+        const isPlayerRole = roleSel.value === 'player';
+        const chosenName = sanitizeDisplayName(nameInp.value, isPlayerRole ? 'Challenger' : 'Spectator');
+        if (!savedMatchesHost || chosenName !== lastAutoName) {
+          safeLocalSet('bp_display_name_v1', chosenName);
+        }
         if (t.isOfficialN0) safeLocalSet(STORAGE_ACK_N0_GUEST, '1');
 
         inFlightJoin = true;
         try {
-          const isPlayerRole = roleSel.value === 'player';
           const seatChoice = isPlayerRole ? parseSeatChoice(seatSel.value) : { seatType: 'human', engineId: null };
           await startClientJoin(t, {
             role: roleSel.value,
@@ -5662,7 +5681,13 @@
         ? `Official n0 · ${hostEngine.relayInfo.regionInfo?.label || hostEngine.relayInfo.hostname}`
         : `Custom Relay · ${hostEngine.relayInfo?.hostname || ''}`;
 
-      const { body, foot } = createModalShell('Room Ready · Waiting for Peers', 'Share Invite Link or Ticket');
+      const hasGuest = Boolean(hostEngine.guestProfile);
+      const { dlg, body, foot } = createModalShell(
+        hasGuest ? 'Room Live · Invite Spectators' : 'Room Ready · Waiting for Peers',
+        'Share Invite Link or Ticket'
+      );
+      dlg.dataset.bpModal = 'invite';
+      dlg.dataset.autoCloseOnJoin = hasGuest ? '0' : '1';
 
       const badgeRow = document.createElement('div');
       const b = document.createElement('span');

@@ -1589,11 +1589,17 @@ body.atmo-connect4 {
   cursor: pointer;
   transition: all 0.16s ease;
 }
-.seg-btn:hover { color: var(--cream); }
+.seg-btn:hover:not(:disabled) { color: var(--cream); }
+.seg-btn:disabled { opacity: 0.42; cursor: not-allowed; }
 .seg-btn.active {
   background: linear-gradient(180deg, rgba(223, 182, 107, 0.22), rgba(223, 182, 107, 0.11));
   color: var(--gold-bright);
   box-shadow: inset 0 0 0 1px rgba(223, 182, 107, 0.42);
+}
+.seg-group.online-locked .seg-btn.active {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--cream-faint);
+  box-shadow: none;
 }
 .seg-group.compact {
   grid-template-columns: repeat(2, 1fr);
