@@ -1,10 +1,63 @@
-load("//bzl:boardpack.bzl", "boardpack_game")
+load(
+    "//bzl:boardpack.bzl",
+    "boardpack_audit_test",
+    "boardpack_fuse",
+    "boardpack_pack",
+    "boardpack_rules_test",
+    "boardpack_wasm",
+)
 
-boardpack_game(
-    name = "hex11",
+# Secondary built-in engine: Poincaré H3 + 2D Loxo-Rel (32 KiB INT8)
+boardpack_fuse(
+    name = "hex11_poincare_fused",
     checkpoint = "model.ctrl1",
-    defines = ["HEX_N=11"],
+    game = "hex11",
     max_batch = 256,
-    model_name = "Poincaré H3",
-    output_html = "hex11_poincare32k.html",
+    out_header = "hex11_bp_fused_config.h",
+    out_js = "hex11_poincare_fused_webgl.js",
+    out_report = "hex11_poincare_fusion_report.json",
+)
+
+boardpack_wasm(
+    name = "hex11_poincare_wasm",
+    defines = ["HEX_N=11"],
+    fused_header = ":hex11_bp_fused_config.h",
+    out = "hex11_poincare.wasm",
+    src = "game.c",
+)
+
+# Unified Hex 11x11 standalone HTML bundling HexODE S7 (default) + Poincaré H3
+boardpack_pack(
+    name = "hex11",
+    board_js = "board.js",
+    checkpoint = "//games/hexode:model.pdec4",
+    extra_checkpoints = ["model.ctrl1"],
+    extra_fused_jss = [":hex11_poincare_fused_webgl.js"],
+    extra_fusion_reports = [":hex11_poincare_fusion_report.json"],
+    extra_ids = ["poincare"],
+    extra_manifests = ["poincare.json"],
+    extra_names = ["Poincaré H3"],
+    extra_wasms = [":hex11_poincare.wasm"],
+    fused_js = "//games/hexode:hexode_fused_webgl.js",
+    fusion_report = "//games/hexode:hexode_fusion_report.json",
+    manifest = "plugin.json",
+    model_name = "HexODE S7",
+    out_html = "hex11.html",
+    out_meta = "hex11_meta.json",
+    tutorial = "tutorial.json",
+    visibility = ["//visibility:public"],
+    wasm = "//games/hexode:hexode.wasm",
+)
+
+boardpack_audit_test(
+    name = "hex11_audit_test",
+    html = ":hex11.html",
+)
+
+boardpack_rules_test(
+    name = "hex11_rules_test",
+    defines = ["HEX_N=11"],
+    deps = ["game.c"],
+    fused_header = ":hex11_bp_fused_config.h",
+    src = "rules_test.c",
 )

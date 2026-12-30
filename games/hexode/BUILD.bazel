@@ -1,5 +1,10 @@
 load("//bzl:boardpack.bzl", "boardpack_game")
 
+exports_files([
+    "model.pdec4",
+    "plugin.json",
+])
+
 boardpack_game(
     name = "hexode",
     checkpoint = "model.pdec4",
@@ -9,7 +14,7 @@ boardpack_game(
     ]),
     max_batch = 64,
     model_name = "HexODE S7",
-    output_html = "hexode_128k.html",
+    pack_html = False,
     rules_test = "rules_test.cpp",
     src = "game.cpp",
 )

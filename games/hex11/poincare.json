@@ -1,0 +1,17 @@
+{
+  "name": "hex11",
+  "display_name": "Hex 11×11",
+  "engine_id": "poincare",
+  "calibration_key": "hex11",
+  "rows": 11,
+  "cols": 11,
+  "c_in": 3,
+  "default_model_name": "Poincaré H3",
+  "mcts_max_legal": 123,
+  "solver_label": "Tactical Check",
+  "margin_stat_label": "Win Split",
+  "gpu_batch": 256,
+  "default_speed": 51000,
+  "c_puct": 1.5,
+  "fpu_red": 0.25
+}

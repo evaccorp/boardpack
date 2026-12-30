@@ -472,28 +472,59 @@ window.BoardAdapter = (() => {
     }
   }
 
-  function prepareMctsReset(reuse) { return W.wasm_game_reset_mcts(reuse ? 1 : 0); }
-  function prepareRootEval() { W.wasm_game_prepare_root_eval(); }
+  function prepareMctsReset(reuse, wasmInst) {
+    const ww = wasmInst || W;
+    return ww.wasm_game_reset_mcts(reuse ? 1 : 0);
+  }
+  function prepareRootEval(wasmInst) {
+    const ww = wasmInst || W;
+    ww.wasm_game_prepare_root_eval();
+  }
 
-  function trySolver(solverMode, state, evalOneFn) {
+  function applyMoveToWasm(wasmInst, mv) {
+    if (!wasmInst || typeof mv !== 'number' || !Number.isInteger(mv)) return false;
+    if (mv === HEX_SWAP) return !!wasmInst.wasm_game_swap();
+    if (mv < 0 || mv >= CELLS) return false;
+    return !!wasmInst.wasm_game_play(mv);
+  }
+
+  function replayToWasm(wasmInst, moveIds) {
+    if (!wasmInst) return false;
+    wasmInst.wasm_game_reset();
+    for (const mv of moveIds) {
+      if (!applyMoveToWasm(wasmInst, mv)) return false;
+    }
+    return true;
+  }
+
+  function trySolver(solverMode, state, evalOneFn, wasmInst) {
+    const ww = wasmInst || W;
     if (solverMode <= 0 || state.terminal) return { found: false };
-    const raw = W.wasm_game_try_solver(solverMode);
+    const raw = ww.wasm_game_try_solver(solverMode);
     if (raw < 0) return { found: false };
-    const isBlock = raw >= CELLS;
-    const sq = isBlock ? (raw - CELLS) : raw;
-    let evalP1 = state.turn === 1 ? 0.99 : -0.99;
+    const tier = Math.floor(raw / CELLS);
+    const sq = raw % CELLS;
+    const isBlock = (tier === 1);
+    let evalP1 = state.turn === 1 ? 0.995 : -0.995;
     if (isBlock && evalOneFn) {
-      prepareRootEval();
+      prepareRootEval(ww);
       evalOneFn();
-      const qSide = new Float32Array(W.memory.buffer, W.wasm_get_ptr(104), 1)[0];
+      const qSide = new Float32Array(ww.memory.buffer, ww.wasm_get_ptr(104), 1)[0];
       evalP1 = evalFromP1(Math.max(-0.99, Math.min(0.99, qSide)), state);
     }
+    const labels = [
+      '1-Ply Winning Connection!',
+      'Forced Must-Play Block',
+      '184-T H-Search Winning VC!',
+      'MoveCache df-pn Exact Proof!',
+    ];
+    const margins = ['1-Ply Win', 'Forced Block', 'Proven VC Win', 'df-pn Proven Win'];
     return {
       found: true,
       move: sq,
-      label: isBlock ? 'Forced Bridge Block' : '1-Ply Winning Connection!',
+      label: labels[tier] || 'Exact Proof',
       evalP1,
-      marginText: isBlock ? 'Forced Block' : '1-Ply Win',
+      marginText: margins[tier] || 'Proven',
     };
   }
 
@@ -504,18 +535,19 @@ window.BoardAdapter = (() => {
     return `Red ${pct}% · Blue ${100 - pct}%`;
   }
 
-  function runParityTest(gpu) {
-    prepareRootEval();
-    W.wasm_eval_batch_cpu(1);
-    const cpuVal = new Float32Array(W.memory.buffer, W.wasm_get_ptr(104), 1)[0];
-    const cpuMar = new Float32Array(W.memory.buffer, W.wasm_get_ptr(105), 1)[0];
-    const cpuLg  = new Float32Array(W.memory.buffer, W.wasm_get_ptr(103), CELLS).slice();
-    prepareRootEval();
+  function runParityTest(gpu, wasmInst) {
+    const ww = wasmInst || W;
+    prepareRootEval(ww);
+    ww.wasm_eval_batch_cpu(1);
+    const cpuVal = new Float32Array(ww.memory.buffer, ww.wasm_get_ptr(104), 1)[0];
+    const cpuMar = new Float32Array(ww.memory.buffer, ww.wasm_get_ptr(105), 1)[0];
+    const cpuLg  = new Float32Array(ww.memory.buffer, ww.wasm_get_ptr(103), CELLS).slice();
+    prepareRootEval(ww);
     gpu.evalBatch(1);
     const glErr = gpu.gl.getError();
-    const gpuVal = new Float32Array(W.memory.buffer, W.wasm_get_ptr(104), 1)[0];
-    const gpuMar = new Float32Array(W.memory.buffer, W.wasm_get_ptr(105), 1)[0];
-    const gpuLg  = new Float32Array(W.memory.buffer, W.wasm_get_ptr(103), CELLS);
+    const gpuVal = new Float32Array(ww.memory.buffer, ww.wasm_get_ptr(104), 1)[0];
+    const gpuMar = new Float32Array(ww.memory.buffer, ww.wasm_get_ptr(105), 1)[0];
+    const gpuLg  = new Float32Array(ww.memory.buffer, ww.wasm_get_ptr(103), CELLS);
     let maxD = 0;
     for (let i = 0; i < CELLS; i++) maxD = Math.max(maxD, Math.abs(gpuLg[i] - cpuLg[i]));
     const dV = Math.abs(gpuVal - cpuVal), dM = Math.abs(gpuMar - cpuMar);
@@ -528,6 +560,7 @@ window.BoardAdapter = (() => {
 
   return {
     init, reset, getState, playMove, replayHistory, render, formatMove,
+    applyMoveToWasm, replayToWasm,
     prepareMctsReset, prepareRootEval, trySolver, evalFromP1, formatMargin, runParityTest,
   };
 })();

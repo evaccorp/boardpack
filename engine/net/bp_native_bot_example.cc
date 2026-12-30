@@ -280,7 +280,7 @@ std::optional<GameShape> LookupGameShape(std::string_view game_id) {
   if (game_id == "go9" || game_id == "hex9") return GameShape{9, 9};
   if (game_id == "go13") return GameShape{13, 13};
   if (game_id == "go19") return GameShape{19, 19};
-  if (game_id == "hex11" || game_id == "hexode") return GameShape{11, 11};
+  if (game_id == "hex11") return GameShape{11, 11};
   if (game_id == "connect4") return GameShape{6, 7};
   if (game_id == "tak" || game_id == "santorini") return GameShape{5, 5};
   return std::nullopt;
@@ -374,7 +374,7 @@ std::optional<int32_t> SelectLegalMove(std::string_view game_id,
     return std::nullopt;
   }
 
-  if (game_id == "hex9" || game_id == "hex11" || game_id == "hexode") {
+  if (game_id == "hex9" || game_id == "hex11") {
     const int cells = shape.rows * shape.cols;
     std::unordered_set<int32_t> occupied;
     for (size_t i = 0; i < history.size(); ++i) {

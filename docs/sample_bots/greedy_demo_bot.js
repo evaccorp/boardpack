@@ -259,7 +259,7 @@ function selectMove(msg) {
   if (g === 'chess') return chooseChessMove(legal, msg.state);
   if (g === 'connect4') return chooseConnect4Move(legal, msg.state, msg.turn);
   if (g === 'hex9') return chooseHexMove(legal, 9, msg.state);
-  if (g === 'hex11' || g === 'hexode') return chooseHexMove(legal, 11, msg.state);
+  if (g === 'hex11') return chooseHexMove(legal, 11, msg.state);
   if (g === 'go9') return chooseGoMove(legal, 9, msg.state, msg.turn);
   if (g === 'go13') return chooseGoMove(legal, 13, msg.state, msg.turn);
   if (g === 'go19') return chooseGoMove(legal, 19, msg.state, msg.turn);
