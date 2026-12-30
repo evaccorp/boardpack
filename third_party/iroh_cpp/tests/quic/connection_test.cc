@@ -2065,5 +2065,385 @@ TEST(QuicSecurityRegressionTest, Ep5ConnectPerConnectionTransportConfigOverride)
     EXPECT_EQ(c_conn->negotiated_group(), "X25519");
 }
 
+// ============================================================================
+// Stage 2B Security Audit Regression Tests
+// ============================================================================
+
+TEST(QuicSecurityRegressionTest, VerifyEp1HandlePacketOutcomes) {
+    auto pair = PeerPair::create(base::SecretKey::generate(), base::SecretKey::generate());
+
+    // Empty and garbage packets -> Dropped.
+    EXPECT_EQ(pair.server->handle_packet(make_peer_addr(90), {}, pair.now_ns).outcome,
+              PacketHandleOutcome::Dropped);
+    const std::vector<uint8_t> garbage = {0x01, 0x02, 0x03, 0x04};
+    EXPECT_EQ(pair.server->handle_packet(make_peer_addr(90), garbage, pair.now_ns).outcome,
+              PacketHandleOutcome::Dropped);
+
+    // IncomingAction::Ignore -> Dropped.
+    pair.server->set_incoming_filter(
+        [](const IncomingInitialInfo&) { return IncomingAction::Ignore; });
+    auto c_ign = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, false).value();
+    pair.now_ns += 5 * kMs;
+    auto ign_pkts = pair.client->poll_transmit(pair.now_ns);
+    ASSERT_FALSE(ign_pkts.empty());
+    EXPECT_EQ(pair.server->handle_packet(pair.client->local_addr(), ign_pkts[0].bytes, pair.now_ns).outcome,
+              PacketHandleOutcome::Dropped);
+    c_ign->close(0, "");
+    (void)pair.client->poll_transmit(pair.now_ns);
+
+    // IncomingAction::Reject -> StatelessClose.
+    pair.server->set_incoming_filter(
+        [](const IncomingInitialInfo&) { return IncomingAction::Reject; });
+    auto c_rej = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, false).value();
+    pair.now_ns += 5 * kMs;
+    auto rej_pkts = pair.client->poll_transmit(pair.now_ns);
+    ASSERT_FALSE(rej_pkts.empty());
+    EXPECT_EQ(pair.server->handle_packet(pair.client->local_addr(), rej_pkts[0].bytes, pair.now_ns).outcome,
+              PacketHandleOutcome::StatelessClose);
+    c_rej->close(0, "");
+    (void)pair.client->poll_transmit(pair.now_ns);
+    (void)pair.server->poll_transmit(pair.now_ns);
+
+    // IncomingAction::Retry -> StatelessRetry.
+    pair.server->set_incoming_filter([](const IncomingInitialInfo& info) {
+        return info.remote_addr_validated ? IncomingAction::Accept : IncomingAction::Retry;
+    });
+    auto c_rty = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, false).value();
+    pair.now_ns += 5 * kMs;
+    auto rty_pkts = pair.client->poll_transmit(pair.now_ns);
+    ASSERT_FALSE(rty_pkts.empty());
+    EXPECT_EQ(pair.server->handle_packet(pair.client->local_addr(), rty_pkts[0].bytes, pair.now_ns).outcome,
+              PacketHandleOutcome::StatelessRetry);
+    auto rty_resp = pair.server->poll_transmit(pair.now_ns);
+    ASSERT_FALSE(rty_resp.empty());
+    auto cli_rty_res = pair.client->handle_packet(pair.server->local_addr(), rty_resp[0].bytes, pair.now_ns);
+    EXPECT_EQ(cli_rty_res.outcome, PacketHandleOutcome::MatchedAuthenticated);
+    EXPECT_EQ(cli_rty_res.conn_id, c_rty->stable_id());
+
+    // Validated Initial after Retry -> AcceptedNewConnection with conn_id.
+    pair.now_ns += 5 * kMs;
+    auto rty2_pkts = pair.client->poll_transmit(pair.now_ns);
+    ASSERT_FALSE(rty2_pkts.empty());
+    auto acc_res = pair.server->handle_packet(pair.client->local_addr(), rty2_pkts[0].bytes, pair.now_ns);
+    EXPECT_EQ(acc_res.outcome, PacketHandleOutcome::AcceptedNewConnection);
+    ASSERT_TRUE(acc_res.conn_id.has_value());
+    QuicConnection* s_conn = pair.server->accept();
+    ASSERT_NE(s_conn, nullptr);
+    EXPECT_EQ(s_conn->stable_id(), *acc_res.conn_id);
+
+    // Complete handshake and check forged short-header packet returns Dropped.
+    pair.pump_until([&]() { return c_rty->is_established() && s_conn->is_established(); });
+    ASSERT_TRUE(c_rty->send_datagram(to_bytes("d")).is_ok());
+    pair.now_ns += 5 * kMs;
+    auto dgram_pkts = pair.client->poll_transmit(pair.now_ns);
+    ASSERT_FALSE(dgram_pkts.empty());
+    std::vector<uint8_t> forged(dgram_pkts[0].bytes);
+    forged.back() ^= 0xff;
+    EXPECT_EQ(pair.server->handle_packet(make_peer_addr(91), forged, pair.now_ns).outcome,
+              PacketHandleOutcome::Dropped);
+    // Authentic packet returns MatchedAuthenticated with matching conn_id.
+    auto ok_pkt = pair.server->handle_packet(pair.client->local_addr(), dgram_pkts[0].bytes, pair.now_ns);
+    EXPECT_EQ(ok_pkt.outcome, PacketHandleOutcome::MatchedAuthenticated);
+    EXPECT_EQ(ok_pkt.conn_id, s_conn->stable_id());
+}
+
+TEST(QuicSecurityRegressionTest, Quic10ZeroByteDatagramsBoundedAndSendCapEnforced) {
+    QuicTransportConfig cfg;
+    cfg.datagram_send_buffer_size = 64;
+    cfg.datagram_receive_buffer_size = 64;
+    auto pair = PeerPair::create(
+        base::SecretKey::generate(), base::SecretKey::generate(), {kTestAlpn}, cfg, cfg);
+
+    auto c_res = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, false);
+    ASSERT_TRUE(c_res.is_ok());
+    QuicConnection* c_conn = c_res.value();
+    QuicConnection* s_conn = nullptr;
+    pair.pump_until([&]() {
+        if (!s_conn) s_conn = pair.server->accept();
+        return c_conn->is_established() && s_conn && s_conn->is_established();
+    });
+
+    // Datagram larger than datagram_send_buffer_size fails with TooLarge.
+    std::vector<uint8_t> too_big(65, 0x42);
+    auto ov = c_conn->send_datagram(too_big);
+    ASSERT_TRUE(ov.is_err());
+    EXPECT_EQ(ov.error().kind, DatagramErrorKind::TooLarge);
+
+    // Queue 1500 0-byte datagrams on TX: must stay capped at 1024.
+    for (int i = 0; i < 1500; ++i) {
+        ASSERT_TRUE(c_conn->send_datagram({}).is_ok());
+    }
+    pair.pump_idle(30);
+    size_t popped_rx = 0;
+    while (s_conn->pop_datagram().has_value()) {
+        ++popped_rx;
+    }
+    EXPECT_LE(popped_rx, 1024u);
+
+    // Zero send buffer cap rejects even 0-byte datagrams with TooLarge.
+    QuicTransportConfig zero_cfg;
+    zero_cfg.datagram_send_buffer_size = 0;
+    zero_cfg.datagram_receive_buffer_size = 0;
+    auto pair2 = PeerPair::create(
+        base::SecretKey::generate(), base::SecretKey::generate(), {kTestAlpn}, zero_cfg, zero_cfg);
+    auto c2 = pair2.client->connect(
+        pair2.server->local_id(), pair2.server->local_addr(), {kTestAlpn}, pair2.now_ns, false).value();
+    QuicConnection* s2 = nullptr;
+    pair2.pump_until([&]() {
+        if (!s2) s2 = pair2.server->accept();
+        return c2->is_established() && s2 && s2->is_established();
+    });
+    auto zres = c2->send_datagram({});
+    ASSERT_TRUE(zres.is_err());
+    EXPECT_EQ(zres.error().kind, DatagramErrorKind::TooLarge);
+}
+
+TEST(QuicSecurityRegressionTest, Quic26StopSendingAndResetRetainSentChunksAndZeroBufferedTx) {
+    QuicTransportConfig cfg;
+    cfg.initial_max_stream_data = 256 * 1024;
+    cfg.initial_max_data = 512 * 1024;
+    auto pair = PeerPair::create(
+        base::SecretKey::generate(), base::SecretKey::generate(), {kTestAlpn}, cfg, cfg);
+    auto c_conn = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, false).value();
+    QuicConnection* s_conn = nullptr;
+    pair.pump_until([&]() {
+        if (!s_conn) s_conn = pair.server->accept();
+        return c_conn->is_established() && c_conn->is_handshake_confirmed() && s_conn &&
+               s_conn->is_established();
+    });
+
+    // 1. STOP_SENDING with both sent chunks and unsent tail chunks.
+    auto sid = c_conn->open_bi().value();
+    std::vector<uint8_t> big(192 * 1024, 0x33);
+    ASSERT_EQ(c_conn->stream_write(sid, big).value(), big.size());
+    // Send just one poll_transmit so only part of tx_chunks has been sent while tail is unsent.
+    pair.now_ns += 5 * kMs;
+    auto first_pkts = pair.client->poll_transmit(pair.now_ns);
+    ASSERT_FALSE(first_pkts.empty());
+    for (const auto& pkt : first_pkts) {
+        pair.server->handle_packet(pair.client->local_addr(), pkt.bytes, pair.now_ns, pkt.ecn);
+    }
+    auto s_sid = s_conn->accept_bi();
+    ASSERT_TRUE(s_sid.has_value());
+    ASSERT_TRUE(s_conn->stream_stop_sending(*s_sid, 42).is_ok());
+    // Pump several rounds so server receives retransmits if any, client processes STOP_SENDING,
+    // shuts down stream write, and ACKs arrive cleanly without UAF.
+    bool saw_stop = false;
+    c_conn->set_on_stream_stopped([&](StreamId id, uint64_t code) {
+        if (id == sid && code == 42) saw_stop = true;
+    });
+    pair.pump_until([&]() { return saw_stop; });
+    EXPECT_TRUE(saw_stop);
+    EXPECT_EQ(c_conn->stream_buffered_tx(sid), 0u);  // ASTRA63-QUIC-8
+    pair.pump_idle(10);
+
+    // 2. stream_reset with unsent tail and in-flight sent chunk.
+    auto sid2 = c_conn->open_bi().value();
+    ASSERT_EQ(c_conn->stream_write(sid2, big).value(), big.size());
+    pair.now_ns += 5 * kMs;
+    auto p2 = pair.client->poll_transmit(pair.now_ns);
+    ASSERT_FALSE(p2.empty());
+    ASSERT_TRUE(c_conn->stream_reset(sid2, 77).is_ok());
+    EXPECT_EQ(c_conn->stream_buffered_tx(sid2), 0u);
+    pair.pump_idle(10);
+}
+
+TEST(QuicSecurityRegressionTest, Quic4On0RttReadyFiresOnceOnResumedServer) {
+    auto pair = PeerPair::create(base::SecretKey::generate(), base::SecretKey::generate());
+    run_first_handshake_echo(pair, *pair.client, *pair.server);
+
+    pair.server->set_incoming_filter(
+        [](const IncomingInitialInfo&) { return IncomingAction::AcceptZeroRtt; });
+    int ready_calls = 0;
+    pair.server->set_on_incoming_connection([&](QuicConnection* s) {
+        s->set_on_0rtt_ready([&]() { ++ready_calls; });
+    });
+
+    auto c_conn = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, true).value();
+    ASSERT_EQ(c_conn->state(), ConnectionState::ZeroRtt);
+
+    pair.now_ns += 5 * kMs;
+    auto flight1 = pair.client->poll_transmit(pair.now_ns);
+    ASSERT_FALSE(flight1.empty());
+    // Feed each Initial packet separately to model PQ-hybrid ClientHello arriving in 2 reads.
+    for (const auto& pkt : flight1) {
+        pair.server->handle_packet(pair.client->local_addr(), pkt.bytes, pair.now_ns, pkt.ecn);
+    }
+    EXPECT_EQ(ready_calls, 1);
+
+    pair.pump_until([&]() { return c_conn->is_established(); });
+    EXPECT_EQ(ready_calls, 1);
+}
+
+TEST(QuicSecurityRegressionTest, Quic6And7ZeroByteReadAndStoppedLocallyRead) {
+    auto pair = PeerPair::create(base::SecretKey::generate(), base::SecretKey::generate());
+    auto c_conn = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, false).value();
+    QuicConnection* s_conn = nullptr;
+    pair.pump_until([&]() {
+        if (!s_conn) s_conn = pair.server->accept();
+        return c_conn->is_established() && s_conn && s_conn->is_established();
+    });
+
+    // QUIC-6: stream_read(id, 0) must NOT report fin=true while unread bytes remain.
+    auto sid = c_conn->open_bi().value();
+    ASSERT_TRUE(c_conn->stream_write(sid, to_bytes("abc")).is_ok());
+    ASSERT_TRUE(c_conn->stream_finish(sid).is_ok());
+    StreamId s_sid = -1;
+    pair.pump_until([&]() {
+        if (s_sid < 0) {
+            if (auto acc = s_conn->accept_bi()) s_sid = *acc;
+        }
+        return s_sid >= 0 && s_conn->stream_readable_bytes(s_sid) == 3u;
+    });
+    auto r0 = s_conn->stream_read(s_sid, 0);
+    ASSERT_TRUE(r0.is_ok());
+    EXPECT_TRUE(r0.value().data.empty());
+    EXPECT_FALSE(r0.value().fin);
+    auto r_all = s_conn->stream_read(s_sid, 16);
+    ASSERT_TRUE(r_all.is_ok());
+    EXPECT_EQ(to_str(r_all.value().data), "abc");
+    EXPECT_TRUE(r_all.value().fin);
+
+    // QUIC-7: stream_read after local stop_sending returns NotReadable.
+    auto sid2 = c_conn->open_bi().value();
+    ASSERT_TRUE(c_conn->stream_write(sid2, to_bytes("xyz")).is_ok());
+    StreamId s_sid2 = -1;
+    pair.pump_until([&]() {
+        if (s_sid2 < 0) {
+            if (auto acc = s_conn->accept_bi()) s_sid2 = *acc;
+        }
+        return s_sid2 >= 0;
+    });
+    ASSERT_TRUE(s_conn->stream_stop_sending(s_sid2, 11).is_ok());
+    auto r_stopped = s_conn->stream_read(s_sid2);
+    ASSERT_TRUE(r_stopped.is_err());
+    EXPECT_EQ(r_stopped.error().kind, StreamErrorKind::NotReadable);
+}
+
+TEST(QuicSecurityRegressionTest, Quic9MaxDatagramSizeVarintAnd0RttLongHeader) {
+    QuicTransportConfig srv_cfg;
+    srv_cfg.max_datagram_frame_size = 66;  // Varint boundary: 1+1+63=65 <= 66, 1+2+64=67 > 66 -> 63!
+    auto pair = PeerPair::create(
+        base::SecretKey::generate(), base::SecretKey::generate(), {kTestAlpn}, {}, srv_cfg);
+    auto c_conn = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, false).value();
+    pair.pump_until([&]() { return c_conn->is_established(); });
+    ASSERT_TRUE(c_conn->max_datagram_size().has_value());
+    EXPECT_EQ(*c_conn->max_datagram_size(), 63u);
+
+    // 0-RTT Long Header overhead subtracted from max_datagram_size().
+    auto pair2 = PeerPair::create(base::SecretKey::generate(), base::SecretKey::generate());
+    run_first_handshake_echo(pair2, *pair2.client, *pair2.server);
+    pair2.server->set_incoming_filter(
+        [](const IncomingInitialInfo&) { return IncomingAction::AcceptZeroRtt; });
+    auto c0 = pair2.client->connect(
+        pair2.server->local_id(), pair2.server->local_addr(), {kTestAlpn}, pair2.now_ns, true).value();
+    ASSERT_EQ(c0->state(), ConnectionState::ZeroRtt);
+    auto sz_0rtt = c0->max_datagram_size();
+    ASSERT_TRUE(sz_0rtt.has_value());
+    pair2.pump_until([&]() { return c0->is_established(); });
+    auto sz_1rtt = c0->max_datagram_size();
+    ASSERT_TRUE(sz_1rtt.has_value());
+    EXPECT_LT(*sz_0rtt, *sz_1rtt);
+}
+
+TEST(QuicSecurityRegressionTest, Quic13VarIntErrorCodesAndQuic15OutboundCap) {
+    QuicTransportConfig cfg;
+    cfg.max_concurrent_connections = 1;
+    auto pair = PeerPair::create(
+        base::SecretKey::generate(), base::SecretKey::generate(), {kTestAlpn}, cfg, {});
+    auto c1 = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, false);
+    ASSERT_TRUE(c1.is_ok());
+
+    // QUIC-15: 2nd outbound connect exceeds max_concurrent_connections == 1.
+    auto c2 = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, false);
+    EXPECT_TRUE(c2.is_err());
+
+    pair.pump_until([&]() { return c1.value()->is_established(); });
+
+    // QUIC-13: reject > kMaxQuicVarInt in stream_reset / stream_stop_sending; clamp in close().
+    auto sid = c1.value()->open_bi().value();
+    EXPECT_TRUE(c1.value()->stream_reset(sid, kMaxQuicVarInt + 1).is_err());
+    EXPECT_TRUE(c1.value()->stream_stop_sending(sid, kMaxQuicVarInt + 1).is_err());
+    c1.value()->close(UINT64_MAX, "clamp");
+    EXPECT_EQ(c1.value()->close_reason().error_code, kMaxQuicVarInt);
+}
+
+TEST(QuicSecurityRegressionTest, Quic17And18And19PathGuardsAndReplaceableWatcher) {
+    auto pair = PeerPair::create(base::SecretKey::generate(), base::SecretKey::generate());
+    auto c_conn = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, false).value();
+    pair.pump_until([&]() { return c_conn->is_established(); });
+
+    auto initial_paths = c_conn->paths();
+    ASSERT_EQ(initial_paths.size(), 1u);
+    const PathId selected_id = initial_paths[0].id;
+    const PathId spare_id = c_conn->open_path(base::SocketAddr::parse("127.0.0.1:4444").value());
+    ASSERT_NE(spare_id, 0u);
+
+    // QUIC-17: closing selected path is refused even when another open path exists.
+    EXPECT_TRUE(c_conn->close_path(selected_id).is_err());
+    EXPECT_TRUE(c_conn->close_path(spare_id).is_ok());
+
+    // QUIC-19: set_on_change replaces single slot rather than duplicating notifications.
+    PathWatcher watcher = c_conn->watch_paths();
+    int calls_a = 0;
+    int calls_b = 0;
+    watcher.set_on_change([&]() { ++calls_a; });
+    watcher.set_on_change([&]() { ++calls_b; });
+    (void)c_conn->open_path(base::SocketAddr::parse("127.0.0.1:5555").value());
+    EXPECT_EQ(calls_a, 0);
+    EXPECT_EQ(calls_b, 1);
+
+    // QUIC-19: clearing callback unsubscribes.
+    watcher.set_on_change(nullptr);
+    (void)c_conn->open_path(base::SocketAddr::parse("127.0.0.1:6666").value());
+    EXPECT_EQ(calls_b, 1);
+
+    // QUIC-18: open_path returns 0 once closing; destructor marks watcher closed silently.
+    c_conn->close(0, "bye");
+    EXPECT_EQ(c_conn->open_path(base::SocketAddr::parse("127.0.0.1:7777").value()), 0u);
+    EXPECT_TRUE(watcher.is_closed());
+
+    // Separate connection destroyed without explicit close().
+    auto pair2 = PeerPair::create(base::SecretKey::generate(), base::SecretKey::generate());
+    auto c2 = pair2.client->connect(
+        pair2.server->local_id(), pair2.server->local_addr(), {kTestAlpn}, pair2.now_ns, false).value();
+    PathWatcher w2 = c2->watch_paths();
+    int dtor_cb_calls = 0;
+    w2.set_on_change([&]() { ++dtor_cb_calls; });
+    pair2.client.reset();
+    EXPECT_TRUE(w2.is_closed());
+    EXPECT_EQ(dtor_cb_calls, 0);
+}
+
+TEST(QuicSecurityRegressionTest, Quic27AcceptWithoutZeroRttDisablesEarlyData) {
+    auto pair = PeerPair::create(base::SecretKey::generate(), base::SecretKey::generate());
+    run_first_handshake_echo(pair, *pair.client, *pair.server);
+
+    pair.server->set_incoming_filter(
+        [](const IncomingInitialInfo&) { return IncomingAction::Accept; });
+
+    auto c_conn = pair.client->connect(
+        pair.server->local_id(), pair.server->local_addr(), {kTestAlpn}, pair.now_ns, true).value();
+    QuicConnection* s_conn = nullptr;
+    pair.pump_until([&]() {
+        if (!s_conn) s_conn = pair.server->accept();
+        return c_conn->is_established() && s_conn && s_conn->is_established();
+    });
+    ASSERT_NE(s_conn, nullptr);
+    EXPECT_FALSE(s_conn->is_0rtt_accepted());
+    EXPECT_FALSE(c_conn->is_0rtt_accepted());
+}
+
 }  // namespace
 }  // namespace iroh::quic

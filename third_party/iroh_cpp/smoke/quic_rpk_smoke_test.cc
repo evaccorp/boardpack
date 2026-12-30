@@ -20,6 +20,7 @@ TEST(QuicRpkSmokeTest, FullBlake3Ed25519QuicRpkHandshakeAndTransfer) {
 
   ASSERT_TRUE(report.ok) << report.error;
   EXPECT_EQ(report.negotiated_tls_version, "TLSv1.3");
+  EXPECT_EQ(report.negotiated_group, "X25519MLKEM768");
   EXPECT_EQ(report.negotiated_alpn, "iroh/smoke");
   EXPECT_EQ(report.negotiated_client_cert_type, 2);  // RFC 7250 RawPublicKey
   EXPECT_EQ(report.negotiated_server_cert_type, 2);  // RFC 7250 RawPublicKey

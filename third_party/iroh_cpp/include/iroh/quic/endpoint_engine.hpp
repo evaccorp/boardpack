@@ -50,6 +50,21 @@ struct IncomingInitialInfo {
 /// Filter callback deciding how to handle each new incoming QUIC Initial packet.
 using IncomingFilter = std::function<IncomingAction(const IncomingInitialInfo&)>;
 
+/// Outcome of processing an incoming packet in `QuicEndpoint::handle_packet`.
+enum class PacketHandleOutcome {
+    Dropped,
+    StatelessClose,
+    StatelessRetry,
+    MatchedAuthenticated,
+    AcceptedNewConnection,
+};
+
+/// Result returned by `QuicEndpoint::handle_packet`.
+struct PacketHandleResult {
+    PacketHandleOutcome outcome = PacketHandleOutcome::Dropped;
+    std::optional<ConnectionId> conn_id;
+};
+
 /// Sans-I/O multi-connection QUIC endpoint engine managing client & server connections
 /// keyed by QUIC Destination/Source Connection IDs (DCID/SCID).
 ///
@@ -105,10 +120,10 @@ public:
     ///
     /// Routes to an existing `QuicConnection` by DCID, or processes a new QUIC Initial packet
     /// through `IncomingFilter` (supporting Accept, AcceptZeroRtt, Reject, Retry, Ignore).
-    void handle_packet(const base::SocketAddr& remote_mapped_addr,
-                       std::span<const uint8_t> packet_bytes,
-                       uint64_t now_ns,
-                       EcnCodepoint ecn = EcnCodepoint::None);
+    PacketHandleResult handle_packet(const base::SocketAddr& remote_mapped_addr,
+                                     std::span<const uint8_t> packet_bytes,
+                                     uint64_t now_ns,
+                                     EcnCodepoint ecn = EcnCodepoint::None);
 
     /// Drains all outgoing packets (stateless Retry / CONNECTION_REFUSED packets and packets
     /// from all active `QuicConnection`s) ready to transmit at `now_ns`.

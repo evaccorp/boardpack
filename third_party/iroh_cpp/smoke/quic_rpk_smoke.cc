@@ -186,8 +186,11 @@ bool VerifyEd25519Primitives(EVP_PKEY* key, const EndpointId& expected_pub,
                              msg.size())
           : -1;
   EVP_MD_CTX_free(bad_ctx);
-  if (bad_res == 1) {
-    *err = "Ed25519 unexpectedly verified tampered signature";
+  if (bad_res != 0) {
+    *err = (bad_res == 1)
+               ? "Ed25519 unexpectedly verified tampered signature"
+               : ("Ed25519 verify errored on tampered signature: " +
+                  LastOpenSslError());
     return false;
   }
   ERR_clear_error();
@@ -195,6 +198,18 @@ bool VerifyEd25519Primitives(EVP_PKEY* key, const EndpointId& expected_pub,
 }
 
 bool VerifyBlake3(SmokeReport* report) {
+  // Independent official BLAKE3 KAT: hash("") (BLAKE3-team/BLAKE3 test_vectors.json).
+  std::array<uint8_t, BLAKE3_OUT_LEN> empty_hash{};
+  blake3_hasher hk;
+  blake3_hasher_init(&hk);
+  blake3_hasher_finalize(&hk, empty_hash.data(), empty_hash.size());
+  static constexpr std::string_view kBlake3EmptyKatHex =
+      "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
+  if (HexEncode(empty_hash.data(), empty_hash.size()) != kBlake3EmptyKatHex) {
+    report->error = "BLAKE3 empty-input KAT vector mismatch";
+    return false;
+  }
+
   std::array<uint8_t, 16> challenge{};
   for (size_t i = 0; i < challenge.size(); ++i) {
     challenge[i] = static_cast<uint8_t>(i + 1);
@@ -342,13 +357,11 @@ bool ConfigureRpkSslCtx(bool is_server, EVP_PKEY* local_key,
     return false;
   }
 
-  // Prefer PQ hybrid X25519MLKEM768 with X25519 fallback (matches iroh 1.7.0).
+  // Require PQ hybrid X25519MLKEM768 with X25519 fallback (matches iroh 1.7.0).
   if (SSL_CTX_set1_groups_list(ctx.get(), "X25519MLKEM768:X25519") != 1) {
-    ERR_clear_error();
-    if (SSL_CTX_set1_groups_list(ctx.get(), "X25519") != 1) {
-      *err = "SSL_CTX_set1_groups_list failed: " + LastOpenSslError();
-      return false;
-    }
+    *err = "SSL_CTX_set1_groups_list(X25519MLKEM768:X25519) failed: " +
+           LastOpenSslError();
+    return false;
   }
 
   // Load raw Ed25519 private key ONLY (zero X.509 certificates).
@@ -888,8 +901,24 @@ HandshakeOutcome RunInMemoryQuicExchange(EVP_PKEY* client_key,
     if (!progressed) {
       // Advance clock for timers if idle.
       now_ns += 25 * NGTCP2_MILLISECONDS;
-      if (client.conn) ngtcp2_conn_handle_expiry(client.conn.get(), now_ns);
-      if (server.conn) ngtcp2_conn_handle_expiry(server.conn.get(), now_ns);
+      if (client.conn) {
+        int rv = ngtcp2_conn_handle_expiry(client.conn.get(), now_ns);
+        if (rv < 0) {
+          client.handshake_failed = true;
+          client.fail_reason = std::string("client handle_expiry failed: ") +
+                               ngtcp2_strerror(rv);
+          break;
+        }
+      }
+      if (server.conn) {
+        int rv = ngtcp2_conn_handle_expiry(server.conn.get(), now_ns);
+        if (rv < 0) {
+          server.handshake_failed = true;
+          server.fail_reason = std::string("server handle_expiry failed: ") +
+                               ngtcp2_strerror(rv);
+          break;
+        }
+      }
     }
   }
 

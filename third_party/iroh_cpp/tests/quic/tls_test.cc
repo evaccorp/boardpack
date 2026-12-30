@@ -82,6 +82,18 @@ TEST(TlsConfigTest, EncodeAlpnWireValidation) {
     ASSERT_TRUE(wire.is_ok());
     const std::vector<uint8_t> expected = {2, 'a', 'b', 3, 'c', 'd', 'e'};
     EXPECT_EQ(wire.value(), expected);
+
+    // ASTRA63-QUIC-1: RFC 7301 §3.1 65535-byte aggregate ProtocolNameList limit.
+    // 256 entries of 255 bytes = 256 * 256 = 65536 > 65535 -> must fail.
+    std::vector<std::vector<uint8_t>> too_many(256, std::vector<uint8_t>(255, 'x'));
+    EXPECT_TRUE(TlsContext::encode_alpn_wire(too_many).is_err());
+
+    // Exact boundary: 255 * 256 + (1 + 254) = 65535 -> must succeed.
+    std::vector<std::vector<uint8_t>> exact_max(255, std::vector<uint8_t>(255, 'x'));
+    exact_max.emplace_back(254, 'y');
+    auto exact_wire = TlsContext::encode_alpn_wire(exact_max);
+    ASSERT_TRUE(exact_wire.is_ok());
+    EXPECT_EQ(exact_wire.value().size(), 65535u);
 }
 
 TEST(SessionTicketStoreTest, LruEvictionAndBucketIsolation) {
@@ -351,6 +363,39 @@ TEST(TlsConfigTest, ValidateRejectsInvalidDurationsVarintsAndZeroCaps) {
     QuicTransportConfig huge_win;
     huge_win.initial_max_stream_data = 1ULL << 34;  // 16 GiB (> 32-bit SIZE_MAX)
     EXPECT_GT(huge_win.effective_stream_send_buffer_limit(), 0u);
+    EXPECT_EQ(huge_win.effective_max_pending_write_bytes_per_stream(), 8ULL * 1024ULL * 1024ULL);
+
+    huge_win.initial_max_data = (1ULL << 62) - 1;
+    EXPECT_EQ(huge_win.effective_max_pending_write_bytes_per_connection(),
+              16ULL * 1024ULL * 1024ULL);
+
+    // ASTRA6-CROSS-3: write queue config validation and auto-derivation.
+    QuicTransportConfig bad_ops;
+    bad_ops.max_pending_write_ops_per_stream = 0;
+    EXPECT_TRUE(bad_ops.validate().is_err());
+
+    QuicTransportConfig default_cfg;
+    EXPECT_EQ(default_cfg.max_pending_write_ops_per_stream, 1024u);
+    EXPECT_EQ(default_cfg.effective_max_pending_write_bytes_per_stream(),
+              4ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(default_cfg.effective_max_pending_write_bytes_per_connection(),
+              5ULL * 1024ULL * 1024ULL);
+
+    QuicTransportConfig small_cfg;
+    small_cfg.initial_max_stream_data = 128ULL * 1024ULL;
+    small_cfg.initial_max_data = 256ULL * 1024ULL;
+    EXPECT_EQ(small_cfg.effective_max_pending_write_bytes_per_stream(), 512ULL * 1024ULL);
+    EXPECT_EQ(small_cfg.effective_max_pending_write_bytes_per_connection(), 1024ULL * 1024ULL);
+}
+
+TEST(TlsContextTest, ServerSessionCacheIsOff) {
+    TlsContextConfig srv_cfg;
+    srv_cfg.secret_key = base::SecretKey::generate();
+    srv_cfg.server_alpns = {{'t', 'e', 's', 't'}};
+    auto srv_tls = TlsContext::create(std::move(srv_cfg));
+    ASSERT_TRUE(srv_tls.is_ok());
+    EXPECT_EQ(SSL_CTX_get_session_cache_mode(srv_tls.value()->raw_server_ctx()),
+              SSL_SESS_CACHE_OFF);
 }
 
 // QUIC-2: Small-order Ed25519 torsion RPK (e.g. identity [0x01, 0, ...]) with forged signature

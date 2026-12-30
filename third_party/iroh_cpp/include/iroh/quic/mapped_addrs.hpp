@@ -237,6 +237,40 @@ class AddrMap {
 public:
     explicit AddrMap(size_t max_entries = kDefaultAddrMapCapacity) : max_entries_(max_entries) {}
 
+    AddrMap(const AddrMap&) = delete;
+    AddrMap& operator=(const AddrMap&) = delete;
+
+    AddrMap(AddrMap&& other) noexcept : max_entries_(other.max_entries_) {
+        lru_.splice(lru_.end(), other.lru_);
+        forward_ = std::move(other.forward_);
+        reverse_ = std::move(other.reverse_);
+        pin_counts_ = std::move(other.pin_counts_);
+        other.forward_.clear();
+        other.reverse_.clear();
+        other.pin_counts_.clear();
+        other.lru_.clear();
+    }
+
+    AddrMap& operator=(AddrMap&& other) noexcept {
+        if (this == &other) {
+            return *this;
+        }
+        forward_.clear();
+        reverse_.clear();
+        pin_counts_.clear();
+        lru_.clear();
+        max_entries_ = other.max_entries_;
+        lru_.splice(lru_.end(), other.lru_);
+        forward_ = std::move(other.forward_);
+        reverse_ = std::move(other.reverse_);
+        pin_counts_ = std::move(other.pin_counts_);
+        other.forward_.clear();
+        other.reverse_.clear();
+        other.pin_counts_.clear();
+        other.lru_.clear();
+        return *this;
+    }
+
     /// Returns the mapped address for `key`, generating a unique random one if absent and
     /// evicting the least-recently-used entry when `size() >= capacity()`.
     [[nodiscard]] V get(const K& key) {
@@ -289,6 +323,38 @@ public:
         return reverse_.find(addr) != reverse_.end();
     }
 
+    bool pin_key(const K& key) {
+        if (forward_.find(key) == forward_.end()) {
+            return false;
+        }
+        ++pin_counts_[key];
+        return true;
+    }
+
+    bool unpin_key(const K& key) {
+        auto it = pin_counts_.find(key);
+        if (it == pin_counts_.end() || it->second == 0) {
+            return false;
+        }
+        if (--it->second == 0) {
+            pin_counts_.erase(it);
+            evict_to_fit(max_entries_);
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool is_pinned(const K& key) const {
+        auto it = pin_counts_.find(key);
+        return it != pin_counts_.end() && it->second > 0;
+    }
+
+    [[nodiscard]] size_t pin_count(const K& key) const {
+        auto it = pin_counts_.find(key);
+        return it != pin_counts_.end() ? it->second : 0;
+    }
+
+    [[nodiscard]] size_t pinned_size() const noexcept { return pin_counts_.size(); }
+
     bool remove_by_key(const K& key) {
         auto it = forward_.find(key);
         if (it == forward_.end()) {
@@ -297,6 +363,7 @@ public:
         reverse_.erase(it->second.first);
         lru_.erase(it->second.second);
         forward_.erase(it);
+        pin_counts_.erase(key);
         return true;
     }
 
@@ -309,6 +376,7 @@ public:
             lru_.erase(fit->second.second);
             forward_.erase(fit);
         }
+        pin_counts_.erase(it->second);
         reverse_.erase(it);
         return true;
     }
@@ -325,6 +393,7 @@ public:
     void clear() {
         forward_.clear();
         reverse_.clear();
+        pin_counts_.clear();
         lru_.clear();
     }
 
@@ -332,13 +401,17 @@ private:
     using LruList = std::list<K>;
 
     void evict_to_fit(size_t target_size) {
-        while (forward_.size() > target_size && !lru_.empty()) {
-            const K& oldest_key = lru_.back();
-            if (auto fit = forward_.find(oldest_key); fit != forward_.end()) {
+        auto it = lru_.end();
+        while (forward_.size() > target_size && it != lru_.begin()) {
+            --it;
+            if (is_pinned(*it)) {
+                continue;
+            }
+            if (auto fit = forward_.find(*it); fit != forward_.end()) {
                 reverse_.erase(fit->second.first);
                 forward_.erase(fit);
             }
-            lru_.pop_back();
+            it = lru_.erase(it);
         }
     }
 
@@ -346,6 +419,7 @@ private:
     mutable LruList lru_;
     std::map<K, std::pair<V, typename LruList::iterator>> forward_;
     std::unordered_map<V, K> reverse_;
+    std::map<K, size_t> pin_counts_;
 };
 
 }  // namespace iroh::quic

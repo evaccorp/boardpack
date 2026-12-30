@@ -104,6 +104,7 @@ enum class StreamErrorKind {
     StoppedByPeer,
     ZeroRttRejected,
     StreamLimitBlocked,
+    WriteQueueFull,
     ConnectionClosed,
     Internal,
 };
@@ -215,6 +216,7 @@ private:
     void refresh_from_shared();
 
     std::shared_ptr<SharedState> shared_;
+    std::shared_ptr<std::function<void()>> on_change_slot_;
     uint64_t seen_version_ = 0;
     uint64_t event_cursor_ = 0;
     bool has_pending_snapshot_ = false;
@@ -385,6 +387,7 @@ public:
     void set_on_stream_stopped(std::function<void(StreamId, uint64_t app_error_code)> cb);
     void set_on_datagram(std::function<void(std::span<const uint8_t>)> cb);
     void set_on_handshake_completed(std::function<void()> cb);
+    void set_on_0rtt_ready(std::function<void()> cb);
     void set_on_closed(std::function<void(const CloseReason&)> cb);
     void set_on_path_event(std::function<void(const PathEvent&)> cb);
 
@@ -430,10 +433,10 @@ private:
         const std::array<uint8_t, 32>& stateless_reset_secret,
         CidCallbacks cid_cbs);
 
-    void handle_packet(const base::SocketAddr& remote_addr,
-                       std::span<const uint8_t> packet_bytes,
-                       uint64_t now_ns,
-                       EcnCodepoint ecn = EcnCodepoint::None);
+    [[nodiscard]] bool handle_packet(const base::SocketAddr& remote_addr,
+                                     std::span<const uint8_t> packet_bytes,
+                                     uint64_t now_ns,
+                                     EcnCodepoint ecn = EcnCodepoint::None);
     void poll_transmit(uint64_t now_ns, std::vector<OutgoingPacket>& out_packets);
     void handle_expiry(uint64_t now_ns);
     [[nodiscard]] std::vector<std::vector<uint8_t>> active_local_cids() const;

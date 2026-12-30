@@ -1,6 +1,7 @@
 #include "iroh/quic/mapped_addrs.hpp"
 
 #include <set>
+#include <type_traits>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -189,6 +190,110 @@ TEST(MappedAddrsTest, RejectsNonFakePortAndDetectsReservedUlaPrefix) {
 
     auto real_v6 = base::SocketAddr::parse("[2001:db8::1]:4433").value();
     EXPECT_FALSE(is_iroh_mapped_ula(real_v6));
+}
+
+TEST(MappedAddrsTest, AddrMapMoveSemanticsKeepLruIteratorsValid) {
+    static_assert(!std::is_copy_constructible_v<AddrMap<int, RelayMappedAddr>>);
+    static_assert(!std::is_copy_assignable_v<AddrMap<int, RelayMappedAddr>>);
+    static_assert(std::is_move_constructible_v<AddrMap<int, RelayMappedAddr>>);
+    static_assert(std::is_move_assignable_v<AddrMap<int, RelayMappedAddr>>);
+
+    AddrMap<int, RelayMappedAddr> map1(3);
+    auto a1 = map1.get(1);
+    auto a2 = map1.get(2);
+    auto a3 = map1.get(3);
+    ASSERT_TRUE(map1.pin_key(1));
+
+    // Move construction.
+    AddrMap<int, RelayMappedAddr> map2(std::move(map1));
+    EXPECT_TRUE(map1.empty());
+    EXPECT_EQ(map1.pinned_size(), 0u);
+    EXPECT_EQ(map2.size(), 3u);
+    EXPECT_TRUE(map2.is_pinned(1));
+    // Touching moved entries exercises spliced LRU iterators.
+    EXPECT_EQ(map2.find(2), a2);
+    EXPECT_EQ(map2.lookup(a1), 1);
+    EXPECT_EQ(map2.lookup(a3), 3);
+
+    // Move assignment (including self-move guard).
+    AddrMap<int, RelayMappedAddr> map3(2);
+    (void)map3.get(99);
+    map3 = std::move(map2);
+    EXPECT_TRUE(map2.empty());
+    EXPECT_EQ(map3.capacity(), 3u);
+    EXPECT_EQ(map3.size(), 3u);
+    EXPECT_TRUE(map3.is_pinned(1));
+    EXPECT_EQ(map3.find(1), a1);
+    EXPECT_EQ(map3.find(2), a2);
+    EXPECT_EQ(map3.find(3), a3);
+
+    auto& self_ref = map3;
+    map3 = std::move(self_ref);
+    EXPECT_EQ(map3.size(), 3u);
+    EXPECT_TRUE(map3.is_pinned(1));
+}
+
+TEST(MappedAddrsTest, AddrMapRefCountedPinningAndEvictionTermination) {
+    AddrMap<int, RelayMappedAddr> map(2);
+    auto a1 = map.get(1);
+    auto a2 = map.get(2);
+
+    EXPECT_FALSE(map.pin_key(999));
+    EXPECT_FALSE(map.unpin_key(1));
+    EXPECT_EQ(map.pin_count(1), 0u);
+    EXPECT_EQ(map.pinned_size(), 0u);
+
+    // Ref-counted pins on key 1.
+    ASSERT_TRUE(map.pin_key(1));
+    ASSERT_TRUE(map.pin_key(1));
+    EXPECT_TRUE(map.is_pinned(1));
+    EXPECT_EQ(map.pin_count(1), 2u);
+    EXPECT_EQ(map.pinned_size(), 1u);
+
+    // Inserting key 3 evicts unpinned key 2 (not pinned key 1, even though 1 is older).
+    auto a3 = map.get(3);
+    EXPECT_TRUE(map.contains_key(1));
+    EXPECT_FALSE(map.contains_key(2));
+    EXPECT_FALSE(map.contains_addr(a2));
+    EXPECT_TRUE(map.contains_key(3));
+    EXPECT_EQ(map.size(), 2u);
+
+    // Pin key 3 as well: now ALL slots are pinned; inserting key 4 must terminate cleanly!
+    ASSERT_TRUE(map.pin_key(3));
+    EXPECT_EQ(map.pinned_size(), 2u);
+    auto a4 = map.get(4);
+    EXPECT_EQ(map.size(), 3u);
+    EXPECT_TRUE(map.contains_key(1));
+    EXPECT_TRUE(map.contains_key(3));
+    EXPECT_TRUE(map.contains_key(4));
+    EXPECT_EQ(map.lookup(a4), 4);
+
+    // First unpin on key 1 leaves pin_count == 1, no eviction yet.
+    EXPECT_TRUE(map.unpin_key(1));
+    EXPECT_TRUE(map.is_pinned(1));
+    EXPECT_EQ(map.size(), 3u);
+
+    // Second unpin drops pin_count to 0 and triggers evict_to_fit(2), evicting key 1!
+    EXPECT_TRUE(map.unpin_key(1));
+    EXPECT_FALSE(map.is_pinned(1));
+    EXPECT_EQ(map.size(), 2u);
+    EXPECT_FALSE(map.contains_key(1));
+    EXPECT_FALSE(map.contains_addr(a1));
+    EXPECT_TRUE(map.contains_key(3));
+    EXPECT_TRUE(map.contains_key(4));
+
+    // remove_by_key / remove_by_addr / clear clean up pin state.
+    ASSERT_TRUE(map.pin_key(4));
+    EXPECT_TRUE(map.remove_by_key(4));
+    EXPECT_EQ(map.pin_count(4), 0u);
+    EXPECT_TRUE(map.remove_by_addr(a3));
+    EXPECT_EQ(map.pinned_size(), 0u);
+    EXPECT_TRUE(map.empty());
+
+    (void)map.get(10);
+    ASSERT_TRUE(map.pin_key(10));
+    map.clear();
+    EXPECT_EQ(map.pinned_size(), 0u);
 }
 
 }  // namespace

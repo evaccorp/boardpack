@@ -70,6 +70,20 @@ struct QuicTransportConfig {
     /// Defaults to 0, meaning use `initial_max_stream_data`.
     size_t stream_send_buffer_limit = 0;
 
+    /// Maximum queued application write operations per stream before rejecting with
+    /// `StreamErrorKind::WriteQueueFull` (default: 1024).
+    size_t max_pending_write_ops_per_stream = 1024;
+
+    /// Maximum queued application write bytes per stream before rejecting with
+    /// `StreamErrorKind::WriteQueueFull`. Defaults to 0 (auto-derived as
+    /// `clamp(4 * effective_stream_send_buffer_limit(), 256 KiB, 8 MiB)`).
+    size_t max_pending_write_bytes_per_stream = 0;
+
+    /// Maximum queued application write bytes per connection before rejecting with
+    /// `StreamErrorKind::WriteQueueFull`. Defaults to 0 (auto-derived as
+    /// `clamp(4 * initial_max_data, 512 KiB, 16 MiB)`).
+    size_t max_pending_write_bytes_per_connection = 0;
+
     /// Maximum queued outgoing datagram bytes before dropping oldest (default: 1 MiB).
     size_t datagram_send_buffer_size = 1024ULL * 1024ULL;
 
@@ -148,6 +162,9 @@ struct QuicTransportConfig {
         if (max_handshaking_connections == 0) {
             return make_err(Error("max_handshaking_connections must be at least 1"));
         }
+        if (max_pending_write_ops_per_stream == 0) {
+            return make_err(Error("max_pending_write_ops_per_stream must be at least 1"));
+        }
         return Result<void, Error>::ok();
     }
 
@@ -160,6 +177,42 @@ struct QuicTransportConfig {
                                                                 : 65536ULL;
         const uint64_t max_sz = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
         return static_cast<size_t>(std::min<uint64_t>(base_limit, max_sz));
+    }
+
+    /// Returns the effective per-stream pending application write byte cap
+    /// (overflow-safe in uint64_t and saturated to SIZE_MAX on 32-bit WASM).
+    [[nodiscard]] size_t effective_max_pending_write_bytes_per_stream() const noexcept {
+        if (max_pending_write_bytes_per_stream > 0) {
+            return max_pending_write_bytes_per_stream;
+        }
+        const uint64_t base = static_cast<uint64_t>(effective_stream_send_buffer_limit());
+        const uint64_t sat_mul4 =
+            (base > std::numeric_limits<uint64_t>::max() / 4ULL)
+                ? std::numeric_limits<uint64_t>::max()
+                : (base * 4ULL);
+        constexpr uint64_t kMinBytes = 256ULL * 1024ULL;
+        constexpr uint64_t kMaxBytes = 8ULL * 1024ULL * 1024ULL;
+        const uint64_t clamped = std::clamp<uint64_t>(sat_mul4, kMinBytes, kMaxBytes);
+        const uint64_t max_sz = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+        return static_cast<size_t>(std::min<uint64_t>(clamped, max_sz));
+    }
+
+    /// Returns the effective per-connection pending application write byte cap
+    /// (overflow-safe in uint64_t and saturated to SIZE_MAX on 32-bit WASM).
+    [[nodiscard]] size_t effective_max_pending_write_bytes_per_connection() const noexcept {
+        if (max_pending_write_bytes_per_connection > 0) {
+            return max_pending_write_bytes_per_connection;
+        }
+        const uint64_t base = initial_max_data;
+        const uint64_t sat_mul4 =
+            (base > std::numeric_limits<uint64_t>::max() / 4ULL)
+                ? std::numeric_limits<uint64_t>::max()
+                : (base * 4ULL);
+        constexpr uint64_t kMinBytes = 512ULL * 1024ULL;
+        constexpr uint64_t kMaxBytes = 16ULL * 1024ULL * 1024ULL;
+        const uint64_t clamped = std::clamp<uint64_t>(sat_mul4, kMinBytes, kMaxBytes);
+        const uint64_t max_sz = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+        return static_cast<size_t>(std::min<uint64_t>(clamped, max_sz));
     }
 };
 

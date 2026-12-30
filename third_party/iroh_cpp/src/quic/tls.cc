@@ -26,12 +26,13 @@ namespace iroh::quic {
 
 namespace {
 
-void ensure_ossl_initialized() {
+bool ensure_ossl_initialized() {
     struct Initializer {
-        Initializer() { (void)ngtcp2_crypto_ossl_init(); }
+        bool ok = false;
+        Initializer() : ok(ngtcp2_crypto_ossl_init() == 0) {}
     };
     static Initializer init;
-    (void)init;
+    return init.ok;
 }
 
 std::string last_openssl_error() {
@@ -162,7 +163,7 @@ int verify_peer_rpk_cb(X509_STORE_CTX* xctx, void* /*arg*/) {
     if (!peer_key || peer_key.value().is_small_order()) {
         state->rejected = true;
         state->reject_reason =
-            "peer Ed25519 RPK is not a valid prime-order Edwards25519 curve point";
+            "peer Ed25519 RPK is not a valid non-small-order Edwards25519 curve point";
         X509_STORE_CTX_set_error(xctx, X509_V_ERR_RPK_UNTRUSTED);
         return 0;
     }
@@ -434,6 +435,9 @@ struct TlsContext::Impl {
         auto ver_val = static_cast<uint32_t>(
             reinterpret_cast<uintptr_t>(
                 SSL_get_ex_data(ssl, TlsContext::quic_version_ex_data_index())));
+        if (ver_val == 0) {
+            return 0;
+        }
 
         std::array<uint8_t, kTicketNonceLen> nonce{};
         if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1) {
@@ -496,7 +500,7 @@ struct TlsContext::Impl {
         const auto current_ver = static_cast<uint32_t>(
             reinterpret_cast<uintptr_t>(
                 SSL_get_ex_data(ssl, TlsContext::quic_version_ex_data_index())));
-        if (current_ver != 0 && ticket_ver != current_ver) {
+        if (current_ver == 0 || ticket_ver == 0 || ticket_ver != current_ver) {
             return SSL_TICKET_RETURN_IGNORE_RENEW;
         }
 
@@ -665,6 +669,7 @@ Result<std::vector<uint8_t>, Error> TlsContext::encode_alpn_wire(
     if (alpns.empty()) {
         return make_err(Error("ALPN list must not be empty"));
     }
+    constexpr size_t kMaxAlpnWireBytes = 65535;
     std::vector<uint8_t> wire;
     for (const auto& alpn : alpns) {
         if (alpn.empty()) {
@@ -673,6 +678,9 @@ Result<std::vector<uint8_t>, Error> TlsContext::encode_alpn_wire(
         if (alpn.size() > 255) {
             return make_err(Error("ALPN entry exceeds 255 bytes"));
         }
+        if (kMaxAlpnWireBytes - wire.size() < 1 + alpn.size()) {
+            return make_err(Error("Encoded ALPN list exceeds RFC 7301 65535-byte limit"));
+        }
         wire.push_back(static_cast<uint8_t>(alpn.size()));
         wire.insert(wire.end(), alpn.begin(), alpn.end());
     }
@@ -680,12 +688,16 @@ Result<std::vector<uint8_t>, Error> TlsContext::encode_alpn_wire(
 }
 
 Result<std::unique_ptr<TlsContext>, Error> TlsContext::create(TlsContextConfig config) {
-    ensure_ossl_initialized();
+    if (!ensure_ossl_initialized()) {
+        return make_err(Error("ngtcp2_crypto_ossl_init failed"));
+    }
 
     // Ensure OpenSSL ex_data indices are allocated up front.
-    (void)peer_verify_ex_data_index();
-    (void)ticket_handler_ex_data_index();
-    (void)quic_version_ex_data_index();
+    if (peer_verify_ex_data_index() < 0 || ticket_handler_ex_data_index() < 0 ||
+        quic_version_ex_data_index() < 0) {
+        return make_err(Error("Failed to allocate OpenSSL SSL ex_data index: " +
+                              last_openssl_error()));
+    }
 
     auto impl = std::make_unique<Impl>(config.max_tls_tickets);
     impl->local_id = config.secret_key.public_key();
@@ -752,18 +764,30 @@ Result<std::unique_ptr<TlsContext>, Error> TlsContext::create(TlsContextConfig c
         return make_err(Error("SSL_CTX_set_session_id_context failed: " + last_openssl_error()));
     }
 
+    // Disable OpenSSL's internal stateful session cache; resumption is strictly stateless via
+    // our single-use ticket strike register (`Impl::consumed_tickets`).
+    SSL_CTX_set_session_cache_mode(impl->server_ctx.get(), SSL_SESS_CACHE_OFF);
+
     if (config.enable_0rtt) {
-        SSL_CTX_set_max_early_data(impl->server_ctx.get(), UINT32_MAX);
+        if (SSL_CTX_set_max_early_data(impl->server_ctx.get(), UINT32_MAX) != 1) {
+            return make_err(Error("SSL_CTX_set_max_early_data failed: " + last_openssl_error()));
+        }
         // OpenSSL's internal anti-replay only covers stateful session cache entries; single-use
         // 0-RTT anti-replay is enforced authoritatively by `Impl::consumed_tickets`.
         SSL_CTX_set_options(impl->server_ctx.get(), SSL_OP_NO_ANTI_REPLAY);
-        SSL_CTX_set_session_ticket_cb(impl->server_ctx.get(),
-                                      &Impl::server_gen_ticket_cb,
-                                      &Impl::server_decrypt_ticket_cb,
-                                      impl.get());
+        if (SSL_CTX_set_session_ticket_cb(impl->server_ctx.get(),
+                                          &Impl::server_gen_ticket_cb,
+                                          &Impl::server_decrypt_ticket_cb,
+                                          impl.get()) != 1) {
+            return make_err(Error("SSL_CTX_set_session_ticket_cb failed: " + last_openssl_error()));
+        }
     } else {
-        SSL_CTX_set_max_early_data(impl->server_ctx.get(), 0);
-        SSL_CTX_set_num_tickets(impl->server_ctx.get(), 0);
+        if (SSL_CTX_set_max_early_data(impl->server_ctx.get(), 0) != 1) {
+            return make_err(Error("SSL_CTX_set_max_early_data(0) failed: " + last_openssl_error()));
+        }
+        if (SSL_CTX_set_num_tickets(impl->server_ctx.get(), 0) != 1) {
+            return make_err(Error("SSL_CTX_set_num_tickets(0) failed: " + last_openssl_error()));
+        }
     }
 
     return std::unique_ptr<TlsContext>(new TlsContext(std::move(impl)));

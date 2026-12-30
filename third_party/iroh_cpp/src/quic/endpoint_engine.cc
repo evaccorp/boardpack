@@ -422,6 +422,21 @@ Result<QuicConnection*, Error> QuicEndpoint::connect(
     const QuicTransportConfig& effective_cfg =
         transport_config_override.has_value() ? *transport_config_override : impl_->config;
 
+    // Enforce max_concurrent_connections on outbound connect(), reaping closed
+    // non-dispatching connections first when not inside a dispatch callback.
+    if (impl_->dispatch_depth == 0) {
+        impl_->reap_closed_impl();
+    }
+    size_t active_conns = 0;
+    for (const auto& [_, existing] : impl_->connections) {
+        if (!existing->is_closed()) {
+            ++active_conns;
+        }
+    }
+    if (active_conns >= impl_->config.max_concurrent_connections) {
+        return make_err(Error("max_concurrent_connections limit reached"));
+    }
+
     const ConnectionId cid = impl_->next_conn_id++;
     auto conn_res = QuicConnection::create_client(cid,
                                                   *impl_->tls_ctx,
@@ -442,12 +457,12 @@ Result<QuicConnection*, Error> QuicEndpoint::connect(
     return raw;
 }
 
-void QuicEndpoint::handle_packet(const base::SocketAddr& remote_mapped_addr,
-                                 std::span<const uint8_t> packet_bytes,
-                                 uint64_t now_ns,
-                                 EcnCodepoint ecn) {
+PacketHandleResult QuicEndpoint::handle_packet(const base::SocketAddr& remote_mapped_addr,
+                                               std::span<const uint8_t> packet_bytes,
+                                               uint64_t now_ns,
+                                               EcnCodepoint ecn) {
     if (packet_bytes.empty()) {
-        return;
+        return {PacketHandleOutcome::Dropped, std::nullopt};
     }
     Impl::ScopedEndpointDispatch ep_dispatch(*impl_);
 
@@ -456,25 +471,28 @@ void QuicEndpoint::handle_packet(const base::SocketAddr& remote_mapped_addr,
         &vc, packet_bytes.data(), packet_bytes.size(), kLocalCidLen);
     if (rv == NGTCP2_ERR_VERSION_NEGOTIATION) {
         // Unsupported QUIC version — silently ignore for now.
-        return;
+        return {PacketHandleOutcome::Dropped, std::nullopt};
     }
     if (rv != 0) {
-        return;
+        return {PacketHandleOutcome::Dropped, std::nullopt};
     }
 
     // 1. Route to existing connection by Destination Connection ID.
     CidKey dcid_key = CidKey::from_span(std::span<const uint8_t>(vc.dcid, vc.dcidlen));
     if (auto it = impl_->cid_to_conn.find(dcid_key); it != impl_->cid_to_conn.end()) {
         if (auto cit = impl_->connections.find(it->second); cit != impl_->connections.end()) {
-            cit->second->handle_packet(remote_mapped_addr, packet_bytes, now_ns, ecn);
-            return;
+            const ConnectionId matched_cid = it->second;
+            if (cit->second->handle_packet(remote_mapped_addr, packet_bytes, now_ns, ecn)) {
+                return {PacketHandleOutcome::MatchedAuthenticated, matched_cid};
+            }
+            return {PacketHandleOutcome::Dropped, std::nullopt};
         }
     }
 
     // 2. Unknown DCID: check if this is an acceptable QUIC Initial packet.
     ngtcp2_pkt_hd hd{};
     if (ngtcp2_accept(&hd, packet_bytes.data(), packet_bytes.size()) != 0) {
-        return;
+        return {PacketHandleOutcome::Dropped, std::nullopt};
     }
 
     // 3. Validate Retry token if present.
@@ -490,7 +508,7 @@ void QuicEndpoint::handle_packet(const base::SocketAddr& remote_mapped_addr,
         if (!retry_odcid.has_value()) {
             // Invalid, forged, wrong-address, or expired Retry token: RFC 9000 §8.1.3.
             impl_->enqueue_stateless_close(remote_mapped_addr, hd, NGTCP2_INVALID_TOKEN);
-            return;
+            return {PacketHandleOutcome::StatelessClose, std::nullopt};
         }
         addr_validated = true;
     }
@@ -509,18 +527,18 @@ void QuicEndpoint::handle_packet(const base::SocketAddr& remote_mapped_addr,
 
     switch (action) {
         case IncomingAction::Ignore:
-            return;
+            return {PacketHandleOutcome::Dropped, std::nullopt};
         case IncomingAction::Reject:
             impl_->enqueue_stateless_close(remote_mapped_addr, hd, NGTCP2_CONNECTION_REFUSED);
-            return;
+            return {PacketHandleOutcome::StatelessClose, std::nullopt};
         case IncomingAction::Retry:
             if (addr_validated) {
                 // Already validated by a valid Retry token; refuse duplicate retry loop.
                 impl_->enqueue_stateless_close(remote_mapped_addr, hd, NGTCP2_INVALID_TOKEN);
-                return;
+                return {PacketHandleOutcome::StatelessClose, std::nullopt};
             }
             impl_->enqueue_stateless_retry(remote_mapped_addr, hd, now_ns);
-            return;
+            return {PacketHandleOutcome::StatelessRetry, std::nullopt};
         case IncomingAction::Accept:
         case IncomingAction::AcceptZeroRtt:
             break;
@@ -543,7 +561,7 @@ void QuicEndpoint::handle_packet(const base::SocketAddr& remote_mapped_addr,
     if (active_conns >= impl_->config.max_concurrent_connections ||
         handshaking_server_conns >= impl_->config.max_handshaking_connections) {
         impl_->enqueue_stateless_close(remote_mapped_addr, hd, NGTCP2_CONNECTION_REFUSED);
-        return;
+        return {PacketHandleOutcome::StatelessClose, std::nullopt};
     }
 
     // 6. Create new server QuicConnection and feed this Initial (+ any coalesced 0-RTT) packet.
@@ -564,7 +582,7 @@ void QuicEndpoint::handle_packet(const base::SocketAddr& remote_mapped_addr,
         impl_->make_cid_callbacks());
     if (!conn_res) {
         impl_->enqueue_stateless_close(remote_mapped_addr, hd, NGTCP2_INTERNAL_ERROR);
-        return;
+        return {PacketHandleOutcome::StatelessClose, std::nullopt};
     }
 
     QuicConnection* raw = conn_res.value().get();
@@ -579,8 +597,9 @@ void QuicEndpoint::handle_packet(const base::SocketAddr& remote_mapped_addr,
 
     // Re-lookup `cid` in case `on_incoming_connection` mutated `impl_->connections`.
     if (auto cit = impl_->connections.find(cid); cit != impl_->connections.end()) {
-        cit->second->handle_packet(remote_mapped_addr, packet_bytes, now_ns, ecn);
+        (void)cit->second->handle_packet(remote_mapped_addr, packet_bytes, now_ns, ecn);
     }
+    return {PacketHandleOutcome::AcceptedNewConnection, cid};
 }
 
 std::vector<OutgoingPacket> QuicEndpoint::poll_transmit(uint64_t now_ns) {

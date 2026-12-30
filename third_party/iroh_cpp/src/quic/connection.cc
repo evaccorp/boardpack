@@ -35,6 +35,34 @@ namespace iroh::quic {
 namespace {
 
 constexpr size_t kLocalCidLen = 16;
+constexpr size_t kMaxQueuedDatagrams = 1024;
+
+/// Computes the exact conservative RFC 9221 DATAGRAM payload max P such that
+/// `1 + quic_varint_len(P) + P <= max_frame_size`.
+constexpr uint64_t max_datagram_payload_for_frame_size(uint64_t max_frame_size) noexcept {
+    if (max_frame_size <= 1) {
+        return 0;
+    }
+    if (max_frame_size <= 65) {
+        return max_frame_size - 2;
+    }
+    if (max_frame_size == 66) {
+        return 63;
+    }
+    if (max_frame_size <= 16386) {
+        return max_frame_size - 3;
+    }
+    if (max_frame_size <= 16388) {
+        return 16383;
+    }
+    if (max_frame_size <= 1073741828ULL) {
+        return max_frame_size - 5;
+    }
+    if (max_frame_size <= 1073741832ULL) {
+        return 1073741823ULL;
+    }
+    return max_frame_size - 9;
+}
 
 struct SslDeleter {
     void operator()(SSL* p) const { SSL_free(p); }
@@ -216,14 +244,24 @@ struct PathWatcher::SharedState {
     std::vector<PathInfo> open_paths;
     std::deque<PathEvent> events;
     bool closed = false;
-    std::vector<std::function<void()>> listeners;
+    std::vector<std::weak_ptr<std::function<void()>>> listeners;
 
     void notify_all() {
         ++version;
-        // Copy listeners so callbacks may safely mutate or register listeners.
-        auto cbs = listeners;
-        for (auto& cb : cbs) {
-            if (cb) {
+        // Lock live slots and prune expired watchers before invoking callbacks so callbacks
+        // may safely replace, clear, or register listeners without iterator invalidation.
+        std::vector<std::shared_ptr<std::function<void()>>> live;
+        live.reserve(listeners.size());
+        for (auto it = listeners.begin(); it != listeners.end();) {
+            if (auto sp = it->lock()) {
+                live.push_back(std::move(sp));
+                ++it;
+            } else {
+                it = listeners.erase(it);
+            }
+        }
+        for (auto& slot : live) {
+            if (auto cb = *slot) {
                 cb();
             }
         }
@@ -330,8 +368,15 @@ std::optional<PathEvent> PathWatcher::pop_event() {
 }
 
 void PathWatcher::set_on_change(std::function<void()> cb) {
-    if (shared_ && cb) {
-        shared_->listeners.push_back(std::move(cb));
+    if (!shared_ || !cb) {
+        on_change_slot_.reset();
+        return;
+    }
+    if (!on_change_slot_) {
+        on_change_slot_ = std::make_shared<std::function<void()>>(std::move(cb));
+        shared_->listeners.push_back(on_change_slot_);
+    } else {
+        *on_change_slot_ = std::move(cb);
     }
 }
 
@@ -425,7 +470,11 @@ struct StreamState {
     bool stream_credit_replenished = false;
 
     [[nodiscard]] size_t buffered_tx_bytes() const noexcept {
-        return static_cast<size_t>(write_offset - acked_offset);
+        if (tx_chunks.empty() || tx_reset || tx_stopped_by_peer || zero_rtt_rejected ||
+            ngtcp2_closed) {
+            return 0;
+        }
+        return write_offset >= acked_offset ? static_cast<size_t>(write_offset - acked_offset) : 0;
     }
 
     [[nodiscard]] bool has_unsent_tx() const noexcept {
@@ -476,6 +525,7 @@ struct QuicConnection::Impl {
     bool early_data_accepted = false;
     bool session_resumed = false;
     bool client_used_cached_ticket = false;
+    bool zero_rtt_ready_notified = false;
     bool closed_notified = false;
     uint32_t quic_version = NGTCP2_PROTO_VER_V1;
 
@@ -544,13 +594,23 @@ struct QuicConnection::Impl {
     std::function<void(StreamId, uint64_t)> on_stream_stopped;
     std::function<void(std::span<const uint8_t>)> on_datagram;
     std::function<void()> on_handshake_completed;
+    std::function<void()> on_0rtt_ready;
     std::function<void(const CloseReason&)> on_closed;
     std::function<void(const PathEvent&)> on_path_event;
 
     ~Impl() {
+        // Mark path_state closed without firing user callbacks from destructor.
+        if (path_state && !path_state->closed) {
+            path_state->closed = true;
+            path_state->open_paths.clear();
+            ++path_state->version;
+        }
         // Clear all OpenSSL ex_data/app_data pointers BEFORE freeing SSL or ngtcp2_conn
         // (required by ngtcp2_crypto_ossl_configure_*_session documentation).
         if (ssl) {
+            // RFC 9001 §4.2 forbids TLS close_notify in QUIC; mark shutdown so SSL_free() does
+            // not treat normal QUIC teardown as a bad session and flip `not_resumable = 1`.
+            SSL_set_shutdown(ssl.get(), SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
             SSL_set_app_data(ssl.get(), nullptr);
             SSL_set_ex_data(ssl.get(), TlsContext::peer_verify_ex_data_index(), nullptr);
             SSL_set_ex_data(ssl.get(), TlsContext::ticket_handler_ex_data_index(), nullptr);
@@ -561,6 +621,22 @@ struct QuicConnection::Impl {
         ossl_ctx.reset();
         ssl.reset();
         OPENSSL_cleanse(stateless_reset_secret.data(), stateless_reset_secret.size());
+    }
+
+    void drop_unsent_tx_tail(StreamState& st) {
+        size_t dropped_bytes = 0;
+        while (!st.tx_chunks.empty() && st.tx_chunks.back().sent_len == 0) {
+            dropped_bytes += st.tx_chunks.back().data.size();
+            st.tx_chunks.pop_back();
+        }
+        if (dropped_bytes <= st.write_offset) {
+            st.write_offset -= dropped_bytes;
+        } else {
+            st.write_offset = st.sent_offset;
+        }
+        if (st.write_offset < st.acked_offset) {
+            st.acked_offset = st.write_offset;
+        }
     }
 
     void sync_tx_ready(const StreamState& st) {
@@ -691,9 +767,15 @@ struct QuicConnection::Impl {
                             bool mark_selected,
                             bool mark_validated,
                             std::optional<base::TransportAddr> taddr = std::nullopt) {
-        for (auto& p : path_state->open_paths) {
+        auto ps = path_state;
+        if (!ps || ps->closed) {
+            return 0;
+        }
+        for (auto& p : ps->open_paths) {
             if (p.remote_addr == rem && p.local_addr == loc) {
+                const PathId id = p.id;
                 bool changed = false;
+                std::optional<PathInfo> selected_snapshot;
                 if (taddr.has_value() && !p.transport_addr.has_value()) {
                     p.transport_addr = taddr;
                     changed = true;
@@ -703,26 +785,25 @@ struct QuicConnection::Impl {
                     changed = true;
                 }
                 if (mark_selected && !p.is_selected) {
-                    for (auto& other : path_state->open_paths) {
+                    for (auto& other : ps->open_paths) {
                         other.is_selected = false;
                     }
                     p.is_selected = true;
-                    selected_path_id = p.id;
+                    selected_path_id = id;
                     p.rtt_us = current_rtt_us();
-                    emit_path_event(PathEvent{PathEventKind::Selected, p});
+                    selected_snapshot = p;
                     changed = true;
                 }
-                if (changed) {
-                    path_state->notify_all();
+                if (selected_snapshot.has_value()) {
+                    emit_path_event(PathEvent{PathEventKind::Selected, *selected_snapshot});
                 }
-                return p.id;
+                if (changed && !ps->closed) {
+                    ps->notify_all();
+                }
+                return id;
             }
         }
 
-        auto ps = path_state;
-        if (!ps) {
-            return 0;
-        }
         while (ps->open_paths.size() >= PathWatcher::SharedState::kMaxTrackedOpenPaths) {
             auto evict_it = std::find_if(
                 ps->open_paths.begin(), ps->open_paths.end(),
@@ -738,6 +819,13 @@ struct QuicConnection::Impl {
             PathInfo evicted = *evict_it;
             ps->open_paths.erase(evict_it);
             emit_path_event(PathEvent{PathEventKind::Closed, evicted});
+            if (ps->closed) {
+                return 0;
+            }
+        }
+
+        if (ps->closed) {
+            return 0;
         }
 
         PathInfo info;
@@ -756,13 +844,16 @@ struct QuicConnection::Impl {
             selected_path_id = info.id;
         }
 
+        const PathId id = info.id;
         ps->open_paths.push_back(info);
         emit_path_event(PathEvent{PathEventKind::Opened, info});
-        if (mark_selected) {
+        if (mark_selected && !ps->closed) {
             emit_path_event(PathEvent{PathEventKind::Selected, info});
         }
-        ps->notify_all();
-        return info.id;
+        if (!ps->closed) {
+            ps->notify_all();
+        }
+        return id;
     }
 
     void close_all_paths_on_conn_close() {
@@ -860,7 +951,10 @@ struct QuicConnection::Impl {
             return;
         }
 
-        if (SSL_SESSION_up_ref(session) != 1) {
+        // Duplicate the SSL_SESSION so teardown of this connection's SSL* can never mutate
+        // `not_resumable` on the ticket stored in SessionTicketStore.
+        SSL_SESSION* dup_session = SSL_SESSION_dup(session);
+        if (!dup_session) {
             return;
         }
 
@@ -869,7 +963,7 @@ struct QuicConnection::Impl {
         entry.alpn = negotiated_alpn;
         entry.quic_0rtt_transport_params.assign(tp_buf.data(), tp_buf.data() + tp_len);
         entry.session = std::shared_ptr<ssl_session_st>(
-            session, [](ssl_session_st* p) { SSL_SESSION_free(p); });
+            dup_session, [](ssl_session_st* p) { SSL_SESSION_free(p); });
 
         tls_ctx->session_ticket_store().put(*verify_state.expected_peer, std::move(entry));
         (void)s;
@@ -1219,17 +1313,34 @@ struct QuicConnection::Impl {
         return 0;
     }
 
-    static int cb_recv_stop_sending(ngtcp2_conn* /*c*/,
+    static int cb_recv_stop_sending(ngtcp2_conn* c,
                                     int64_t stream_id,
                                     uint64_t app_error_code,
                                     void* user_data,
                                     void* /*stream_user_data*/) {
         auto* self = static_cast<Impl*>(user_data);
+        bool should_shutdown = false;
         auto it = self->streams.find(stream_id);
         if (it != self->streams.end()) {
-            it->second.tx_stopped_by_peer = true;
-            it->second.tx_stop_error_code = app_error_code;
-            it->second.tx_chunks.clear();
+            auto& st = it->second;
+            st.tx_stopped_by_peer = true;
+            st.tx_stop_error_code = app_error_code;
+            self->sync_tx_ready(st);
+            should_shutdown = !st.tx_reset && !st.ngtcp2_closed;
+        }
+        if (should_shutdown && c) {
+            int rv = ngtcp2_conn_shutdown_stream_write(c, 0, stream_id, app_error_code);
+            if (rv != 0 && rv != NGTCP2_ERR_STREAM_NOT_FOUND &&
+                rv != NGTCP2_ERR_STREAM_SHUT_WR) {
+                return NGTCP2_ERR_CALLBACK_FAILURE;
+            }
+            // Re-lookup in case cb_stream_close2 fired synchronously during shutdown.
+            it = self->streams.find(stream_id);
+        } else {
+            it = self->streams.find(stream_id);
+        }
+        if (it != self->streams.end()) {
+            self->drop_unsent_tx_tail(it->second);
             self->sync_tx_ready(it->second);
         }
         if (auto cb = self->on_stream_stopped) {
@@ -1287,7 +1398,8 @@ struct QuicConnection::Impl {
         const size_t max_buf = self->config.datagram_receive_buffer_size;
         if (max_buf > 0 && datalen <= max_buf) {
             while (!self->rx_datagrams.empty() &&
-                   self->rx_datagram_bytes + datalen > max_buf) {
+                   (self->rx_datagrams.size() >= kMaxQueuedDatagrams ||
+                    self->rx_datagram_bytes > max_buf - datalen)) {
                 self->rx_datagram_bytes -= self->rx_datagrams.front().size();
                 self->rx_datagrams.pop_front();
             }
@@ -1443,16 +1555,26 @@ Result<std::unique_ptr<QuicConnection>, Error> QuicConnection::create_client(
     }
 
     // Attach per-connection verification & ticket handlers via SSL ex_data.
-    SSL_set_ex_data(impl->ssl.get(), TlsContext::peer_verify_ex_data_index(), &impl->verify_state);
+    if (SSL_set_ex_data(impl->ssl.get(),
+                        TlsContext::peer_verify_ex_data_index(),
+                        &impl->verify_state) != 1) {
+        return make_err(Error("SSL_set_ex_data(peer_verify) failed: " + last_openssl_error()));
+    }
     Impl* raw_impl = impl.get();
     impl->client_ticket_cb = [raw_impl](SSL* s, SSL_SESSION* sess) {
         raw_impl->handle_new_session_ticket(s, sess);
     };
-    SSL_set_ex_data(
-        impl->ssl.get(), TlsContext::ticket_handler_ex_data_index(), &impl->client_ticket_cb);
-    SSL_set_ex_data(impl->ssl.get(),
-                    TlsContext::quic_version_ex_data_index(),
-                    reinterpret_cast<void*>(static_cast<uintptr_t>(NGTCP2_PROTO_VER_V1)));
+    if (SSL_set_ex_data(impl->ssl.get(),
+                        TlsContext::ticket_handler_ex_data_index(),
+                        &impl->client_ticket_cb) != 1) {
+        return make_err(Error("SSL_set_ex_data(ticket_handler) failed: " + last_openssl_error()));
+    }
+    if (SSL_set_ex_data(impl->ssl.get(),
+                        TlsContext::quic_version_ex_data_index(),
+                        reinterpret_cast<void*>(static_cast<uintptr_t>(NGTCP2_PROTO_VER_V1))) !=
+        1) {
+        return make_err(Error("SSL_set_ex_data(quic_version) failed: " + last_openssl_error()));
+    }
 
     // Check SessionTicketStore for a cached 0-RTT ticket in this peer's local bucket.
     std::optional<CachedSessionTicket> cached_ticket;
@@ -1461,7 +1583,10 @@ Result<std::unique_ptr<QuicConnection>, Error> QuicConnection::create_client(
         if (cached_ticket.has_value() && cached_ticket->session != nullptr) {
             if (SSL_set_session(impl->ssl.get(), cached_ticket->session.get()) == 1 &&
                 SSL_SESSION_get_max_early_data(cached_ticket->session.get()) > 0) {
-                SSL_set_quic_tls_early_data_enabled(impl->ssl.get(), 1);
+                if (SSL_set_quic_tls_early_data_enabled(impl->ssl.get(), 1) != 1) {
+                    return make_err(Error("SSL_set_quic_tls_early_data_enabled(1) failed: " +
+                                          last_openssl_error()));
+                }
                 impl->early_data_attempted = true;
                 impl->client_used_cached_ticket = true;
             } else {
@@ -1478,7 +1603,9 @@ Result<std::unique_ptr<QuicConnection>, Error> QuicConnection::create_client(
 
     impl->conn_ref.get_conn = &Impl::get_conn_cb;
     impl->conn_ref.user_data = impl.get();
-    SSL_set_app_data(impl->ssl.get(), &impl->conn_ref);
+    if (SSL_set_app_data(impl->ssl.get(), &impl->conn_ref) != 1) {
+        return make_err(Error("SSL_set_app_data failed: " + last_openssl_error()));
+    }
 
     ngtcp2_callbacks cb{};
     impl->populate_common_callbacks(cb);
@@ -1539,7 +1666,10 @@ Result<std::unique_ptr<QuicConnection>, Error> QuicConnection::create_client(
             impl->state = ConnectionState::ZeroRtt;
         } else {
             impl->early_data_attempted = false;
-            SSL_set_quic_tls_early_data_enabled(impl->ssl.get(), 0);
+            if (SSL_set_quic_tls_early_data_enabled(impl->ssl.get(), 0) != 1) {
+                return make_err(Error("SSL_set_quic_tls_early_data_enabled(0) failed: " +
+                                      last_openssl_error()));
+            }
         }
     }
 
@@ -1589,14 +1719,31 @@ Result<std::unique_ptr<QuicConnection>, Error> QuicConnection::create_server(
         return make_err(Error("ngtcp2_crypto_ossl_configure_server_session failed"));
     }
     SSL_set_accept_state(impl->ssl.get());
-    if (config.enable_0rtt && tls_ctx.is_0rtt_enabled()) {
-        SSL_set_quic_tls_early_data_enabled(impl->ssl.get(), 1);
+    const bool server_can_issue_0rtt_tickets = config.enable_0rtt && tls_ctx.is_0rtt_enabled();
+    const int server_0rtt_enabled = (accept_0rtt && server_can_issue_0rtt_tickets) ? 1 : 0;
+    if (SSL_set_quic_tls_early_data_enabled(impl->ssl.get(), server_0rtt_enabled) != 1) {
+        return make_err(Error("SSL_set_quic_tls_early_data_enabled failed: " +
+                              last_openssl_error()));
+    }
+    if (!server_0rtt_enabled && server_can_issue_0rtt_tickets) {
+        // Keep `early_data_state == SSL_EARLY_DATA_NONE` so incoming 0-RTT is rejected on this
+        // connection (`IncomingAction::Accept`), while restoring `max_early_data = UINT32_MAX`
+        // so post-handshake NewSessionTickets remain usable for future `AcceptZeroRtt` handshakes.
+        if (SSL_set_max_early_data(impl->ssl.get(), UINT32_MAX) != 1) {
+            return make_err(Error("SSL_set_max_early_data failed: " + last_openssl_error()));
+        }
     }
 
-    SSL_set_ex_data(impl->ssl.get(), TlsContext::peer_verify_ex_data_index(), &impl->verify_state);
-    SSL_set_ex_data(impl->ssl.get(),
-                    TlsContext::quic_version_ex_data_index(),
-                    reinterpret_cast<void*>(static_cast<uintptr_t>(quic_version)));
+    if (SSL_set_ex_data(impl->ssl.get(),
+                        TlsContext::peer_verify_ex_data_index(),
+                        &impl->verify_state) != 1) {
+        return make_err(Error("SSL_set_ex_data(peer_verify) failed: " + last_openssl_error()));
+    }
+    if (SSL_set_ex_data(impl->ssl.get(),
+                        TlsContext::quic_version_ex_data_index(),
+                        reinterpret_cast<void*>(static_cast<uintptr_t>(quic_version))) != 1) {
+        return make_err(Error("SSL_set_ex_data(quic_version) failed: " + last_openssl_error()));
+    }
 
     ngtcp2_crypto_ossl_ctx* raw_ossl_ctx = nullptr;
     if (ngtcp2_crypto_ossl_ctx_new(&raw_ossl_ctx, impl->ssl.get()) != 0) {
@@ -1606,7 +1753,9 @@ Result<std::unique_ptr<QuicConnection>, Error> QuicConnection::create_server(
 
     impl->conn_ref.get_conn = &Impl::get_conn_cb;
     impl->conn_ref.user_data = impl.get();
-    SSL_set_app_data(impl->ssl.get(), &impl->conn_ref);
+    if (SSL_set_app_data(impl->ssl.get(), &impl->conn_ref) != 1) {
+        return make_err(Error("SSL_set_app_data failed: " + last_openssl_error()));
+    }
 
     ngtcp2_callbacks cb{};
     impl->populate_common_callbacks(cb);
@@ -1679,12 +1828,12 @@ Result<std::unique_ptr<QuicConnection>, Error> QuicConnection::create_server(
 
 // --- Packet I/O & Timers ---
 
-void QuicConnection::handle_packet(const base::SocketAddr& remote_addr,
+bool QuicConnection::handle_packet(const base::SocketAddr& remote_addr,
                                    std::span<const uint8_t> packet_bytes,
                                    uint64_t now_ns,
                                    EcnCodepoint ecn) {
     if (!impl_->conn || impl_->state == ConnectionState::Closed || impl_->in_ngtcp2_io) {
-        return;
+        return false;
     }
     Impl::ScopedDispatchGuard dispatch_guard(*impl_);
     impl_->last_now_ns = now_ns;
@@ -1725,13 +1874,17 @@ void QuicConnection::handle_packet(const base::SocketAddr& remote_addr,
 
     ngtcp2_conn_info ci_after{};
     ngtcp2_conn_get_conn_info2(impl_->conn.get(), &ci_after);
+    const bool authenticated =
+        (ci_after.pkt_recv > ci_before.pkt_recv) &&
+        (rv == 0 || rv == NGTCP2_ERR_DRAINING || rv == NGTCP2_ERR_CLOSING);
 
     // Refresh live negotiated metadata and enforce QUIC-1 server 0-RTT PSK invariant:
     // Once OpenSSL finishes parsing ClientHello, if PSK session resumption was NOT accepted
     // (`SSL_session_reused(ssl) != 1`), clear `ticket_peer` and demote `ZeroRtt` -> `Connecting`.
+    bool client_hello_processed = false;
     if (impl_->ssl) {
         const OSSL_HANDSHAKE_STATE hst = SSL_get_state(impl_->ssl.get());
-        const bool client_hello_processed =
+        client_hello_processed =
             (hst != TLS_ST_BEFORE && hst != TLS_ST_SR_CLNT_HELLO);
         if (impl_->state == ConnectionState::ZeroRtt ||
             impl_->state == ConnectionState::Established ||
@@ -1763,14 +1916,26 @@ void QuicConnection::handle_packet(const base::SocketAddr& remote_addr,
             impl_->populate_close_reason_from_ccerr(ngtcp2_conn_get_ccerr2(impl_->conn.get()));
             impl_->enter_closed_or_draining(
                 ConnectionState::Draining, impl_->close_reason, now_ns);
+            return authenticated;
         }
-        return;
+        if (impl_->side == ConnectionSide::Server && client_hello_processed &&
+            !impl_->zero_rtt_ready_notified &&
+            impl_->state == ConnectionState::ZeroRtt &&
+            impl_->session_resumed &&
+            impl_->verify_state.ticket_peer.has_value() &&
+            !impl_->handshake_completed) {
+            impl_->zero_rtt_ready_notified = true;
+            if (auto cb = impl_->on_0rtt_ready) {
+                cb();
+            }
+        }
+        return authenticated;
     }
 
     if (rv == NGTCP2_ERR_DRAINING) {
         impl_->populate_close_reason_from_ccerr(ngtcp2_conn_get_ccerr2(impl_->conn.get()));
         impl_->enter_closed_or_draining(ConnectionState::Draining, impl_->close_reason, now_ns);
-        return;
+        return authenticated;
     }
 
     if (rv == NGTCP2_ERR_CLOSING) {
@@ -1778,7 +1943,7 @@ void QuicConnection::handle_packet(const base::SocketAddr& remote_addr,
             impl_->populate_close_reason_from_ccerr(ngtcp2_conn_get_ccerr2(impl_->conn.get()));
             impl_->enter_closed_or_draining(ConnectionState::Closing, impl_->close_reason, now_ns);
         }
-        return;
+        return authenticated;
     }
 
     if (rv == NGTCP2_ERR_DROP_CONN) {
@@ -1786,7 +1951,7 @@ void QuicConnection::handle_packet(const base::SocketAddr& remote_addr,
         cr.kind = impl_->handshake_completed ? CloseKind::Transport : CloseKind::HandshakeFailed;
         cr.reason = ngtcp2_strerror(rv);
         impl_->enter_closed_or_draining(ConnectionState::Closed, cr, now_ns);
-        return;
+        return false;
     }
 
     // Fatal protocol or TLS/RPK error: schedule CONNECTION_CLOSE so peer learns immediately.
@@ -1810,6 +1975,7 @@ void QuicConnection::handle_packet(const base::SocketAddr& remote_addr,
     }
     impl_->pending_close = true;
     impl_->enter_closed_or_draining(ConnectionState::Closing, cr, now_ns);
+    return false;
 }
 
 void QuicConnection::poll_transmit(uint64_t now_ns, std::vector<OutgoingPacket>& out_packets) {
@@ -1833,14 +1999,17 @@ void QuicConnection::poll_transmit(uint64_t now_ns, std::vector<OutgoingPacket>&
         ngtcp2_ssize nwrite = ngtcp2_conn_write_connection_close(
             impl_->conn.get(), &ps.path, &pi, buf.data(), buf.size(), &impl_->pending_ccerr,
             now_ns);
-        impl_->close_pkt_sent = true;
         if (nwrite > 0) {
+            impl_->close_pkt_sent = true;
             OutgoingPacket pkt;
             pkt.remote_mapped_addr =
                 sockaddr_to_socket_addr(ps.path.remote.addr, ps.path.remote.addrlen);
             pkt.bytes.assign(buf.data(), buf.data() + nwrite);
             pkt.ecn = ecn_from_ngtcp2(pi.ecn);
             out_packets.push_back(std::move(pkt));
+        } else if (nwrite < 0 && ngtcp2_err_is_fatal(static_cast<int>(nwrite))) {
+            impl_->close_pkt_sent = true;
+            impl_->enter_closed_or_draining(ConnectionState::Closed, impl_->close_reason, now_ns);
         }
         return;
     }
@@ -1910,10 +2079,26 @@ void QuicConnection::poll_transmit(uint64_t now_ns, std::vector<OutgoingPacket>&
                     }
                     continue;
                 }
-                // Drop oversized/unsendable datagram instead of killing the connection.
-                impl_->tx_datagram_bytes -= impl_->tx_datagrams.front().size();
-                impl_->tx_datagrams.pop_front();
-                continue;
+                const int err = static_cast<int>(nwrite);
+                if (!ngtcp2_err_is_fatal(err)) {
+                    // Drop oversized/unsendable datagram instead of killing the connection.
+                    impl_->tx_datagram_bytes -= impl_->tx_datagrams.front().size();
+                    impl_->tx_datagrams.pop_front();
+                    continue;
+                }
+                CloseReason cr;
+                cr.is_local = true;
+                cr.kind = impl_->handshake_completed ? CloseKind::Transport : CloseKind::HandshakeFailed;
+                cr.error_code = ngtcp2_err_infer_quic_transport_error_code(err);
+                cr.reason = ngtcp2_strerror(err);
+                if (err == NGTCP2_ERR_PKT_NUM_EXHAUSTED) {
+                    impl_->enter_closed_or_draining(ConnectionState::Closed, cr, now_ns);
+                } else {
+                    ngtcp2_ccerr_set_liberr(&impl_->pending_ccerr, err, nullptr, 0);
+                    impl_->pending_close = true;
+                    impl_->enter_closed_or_draining(ConnectionState::Closing, cr, now_ns);
+                }
+                break;
             }
             if (accepted) {
                 impl_->tx_datagram_bytes -= impl_->tx_datagrams.front().size();
@@ -2107,14 +2292,17 @@ void QuicConnection::poll_transmit(uint64_t now_ns, std::vector<OutgoingPacket>&
         ngtcp2_ssize nwrite = ngtcp2_conn_write_connection_close(
             impl_->conn.get(), &ps.path, &pi, buf.data(), buf.size(), &impl_->pending_ccerr,
             now_ns);
-        impl_->close_pkt_sent = true;
         if (nwrite > 0) {
+            impl_->close_pkt_sent = true;
             OutgoingPacket pkt;
             pkt.remote_mapped_addr =
                 sockaddr_to_socket_addr(ps.path.remote.addr, ps.path.remote.addrlen);
             pkt.bytes.assign(buf.data(), buf.data() + nwrite);
             pkt.ecn = ecn_from_ngtcp2(pi.ecn);
             out_packets.push_back(std::move(pkt));
+        } else if (nwrite < 0 && ngtcp2_err_is_fatal(static_cast<int>(nwrite))) {
+            impl_->close_pkt_sent = true;
+            impl_->enter_closed_or_draining(ConnectionState::Closed, impl_->close_reason, now_ns);
         }
     }
 }
@@ -2497,6 +2685,10 @@ Result<void, StreamError> QuicConnection::stream_reset(StreamId id, uint64_t app
     if (!impl_->conn) {
         return make_err(StreamError{StreamErrorKind::ConnectionClosed, 0, "connection closed"});
     }
+    if (app_error_code > kMaxQuicVarInt) {
+        return make_err(StreamError{StreamErrorKind::Internal, 0,
+                                    "app_error_code exceeds QUIC 62-bit varint limit"});
+    }
     auto it = impl_->streams.find(id);
     if (it == impl_->streams.end()) {
         return make_err(StreamError{StreamErrorKind::NotFound, 0, "stream not found"});
@@ -2506,15 +2698,20 @@ Result<void, StreamError> QuicConnection::stream_reset(StreamId id, uint64_t app
         return make_err(
             StreamError{StreamErrorKind::NotWritable, 0, "remote uni stream cannot be reset"});
     }
-    if (!st.zero_rtt_rejected && !st.ngtcp2_closed) {
+    if (!st.zero_rtt_rejected && !st.ngtcp2_closed && !st.tx_reset && !st.tx_stopped_by_peer) {
         int rv = ngtcp2_conn_shutdown_stream_write(impl_->conn.get(), 0, id, app_error_code);
-        if (rv != 0) {
+        if (rv != 0 && rv != NGTCP2_ERR_STREAM_NOT_FOUND && rv != NGTCP2_ERR_STREAM_SHUT_WR) {
             return make_err(StreamError{StreamErrorKind::Internal, 0, ngtcp2_strerror(rv)});
         }
+        // Re-lookup in case cb_stream_close2 fired synchronously during shutdown.
+        it = impl_->streams.find(id);
+        if (it == impl_->streams.end()) {
+            return Result<void, StreamError>::ok();
+        }
     }
-    st.tx_reset = true;
-    st.tx_error_code = app_error_code;
-    st.tx_chunks.clear();
+    it->second.tx_reset = true;
+    it->second.tx_error_code = app_error_code;
+    impl_->drop_unsent_tx_tail(it->second);
     impl_->tx_ready_streams.erase(id);
     impl_->maybe_finalize_stream(id);
     return Result<void, StreamError>::ok();
@@ -2533,6 +2730,11 @@ Result<StreamReadResult, StreamError> QuicConnection::stream_read(StreamId id, s
     if (!st.is_bidi && st.is_local) {
         return make_err(
             StreamError{StreamErrorKind::NotReadable, 0, "local uni stream is write-only"});
+    }
+    if (st.rx_stopped_locally) {
+        return make_err(
+            StreamError{StreamErrorKind::NotReadable, st.rx_stop_error_code,
+                        "stream read side stopped locally"});
     }
     impl_->mark_remote_stream_accepted(st);
 
@@ -2568,7 +2770,7 @@ Result<StreamReadResult, StreamError> QuicConnection::stream_read(StreamId id, s
         return res;
     }
 
-    if (st.rx_fin) {
+    if (st.rx_fin && st.rx_buf.empty()) {
         st.rx_fin_delivered = true;
         impl_->maybe_finalize_stream(id);
         return StreamReadResult{{}, true};
@@ -2588,6 +2790,10 @@ Result<void, StreamError> QuicConnection::stream_stop_sending(StreamId id,
                                                               uint64_t app_error_code) {
     if (!impl_->conn) {
         return make_err(StreamError{StreamErrorKind::ConnectionClosed, 0, "connection closed"});
+    }
+    if (app_error_code > kMaxQuicVarInt) {
+        return make_err(StreamError{StreamErrorKind::Internal, 0,
+                                    "app_error_code exceeds QUIC 62-bit varint limit"});
     }
     auto it = impl_->streams.find(id);
     if (it == impl_->streams.end()) {
@@ -2647,14 +2853,28 @@ std::optional<size_t> QuicConnection::max_datagram_size() const noexcept {
     const size_t pkt_max = ngtcp2_conn_get_path_max_tx_udp_payload_size2(impl_->conn.get());
     const ngtcp2_cid* dcid = ngtcp2_conn_get_dcid2(impl_->conn.get());
     const size_t dcid_len = dcid ? dcid->datalen : 20;
-    // Short header: 1B flags + dcid + 4B pkt num + 16B AEAD tag + 1B frame type + 2B length varint.
-    const size_t overhead = 1 + dcid_len + 4 + 16 + 3;
+    // Short header: 1B flags + dcid + 4B pkt num + 16B AEAD tag.
+    size_t overhead = 1 + dcid_len + 4 + 16;
+    if (impl_->state == ConnectionState::ZeroRtt && !impl_->handshake_completed) {
+        // 0-RTT Long Header adds: 4B version + 2B CID lengths + scid_len + 2B pkt length varint.
+        size_t scid_len =
+            !impl_->local_cids.empty() ? impl_->local_cids.front().size() : NGTCP2_MAX_CIDLEN;
+        const size_t n_scids = ngtcp2_conn_get_scid2(impl_->conn.get(), nullptr);
+        if (n_scids > 0 && n_scids <= 16) {
+            std::array<ngtcp2_cid, 16> scids{};
+            ngtcp2_conn_get_scid2(impl_->conn.get(), scids.data());
+            scid_len = scids[0].datalen;
+        }
+        overhead += 4 + 2 + scid_len + 2;
+    }
     if (pkt_max <= overhead) {
         return static_cast<size_t>(0);
     }
-    const size_t max_in_pkt = pkt_max - overhead;
-    return static_cast<size_t>(
-        std::min<uint64_t>(rp->max_datagram_frame_size, static_cast<uint64_t>(max_in_pkt)));
+    const uint64_t pkt_avail = static_cast<uint64_t>(pkt_max - overhead);
+    const uint64_t frame_budget = std::min<uint64_t>(rp->max_datagram_frame_size, pkt_avail);
+    const uint64_t payload_max = max_datagram_payload_for_frame_size(frame_budget);
+    const uint64_t max_sz = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+    return static_cast<size_t>(std::min<uint64_t>(payload_max, max_sz));
 }
 
 Result<void, DatagramError> QuicConnection::send_datagram(std::span<const uint8_t> data) {
@@ -2677,7 +2897,13 @@ Result<void, DatagramError> QuicConnection::send_datagram(std::span<const uint8_
     }
 
     const size_t cap = impl_->config.datagram_send_buffer_size;
-    while (!impl_->tx_datagrams.empty() && impl_->tx_datagram_bytes + data.size() > cap) {
+    if (cap == 0 || data.size() > cap) {
+        return make_err(DatagramError{DatagramErrorKind::TooLarge,
+                                      "datagram exceeds datagram_send_buffer_size"});
+    }
+    while (!impl_->tx_datagrams.empty() &&
+           (impl_->tx_datagrams.size() >= kMaxQueuedDatagrams ||
+            impl_->tx_datagram_bytes > cap - data.size())) {
         impl_->tx_datagram_bytes -= impl_->tx_datagrams.front().size();
         impl_->tx_datagrams.pop_front();
     }
@@ -2712,6 +2938,12 @@ std::vector<PathInfo> QuicConnection::paths() const {
 PathId QuicConnection::open_path(const base::SocketAddr& remote_addr,
                                  std::optional<base::SocketAddr> local_addr,
                                  std::optional<base::TransportAddr> transport_addr) {
+    if (!impl_->path_state || impl_->path_state->closed ||
+        impl_->state == ConnectionState::Closing ||
+        impl_->state == ConnectionState::Draining ||
+        impl_->state == ConnectionState::Closed) {
+        return 0;
+    }
     Impl::ScopedDispatchGuard dispatch_guard(*impl_);
     const base::SocketAddr loc = local_addr.value_or(impl_->local_addr);
     return impl_->ensure_path_open(
@@ -2720,35 +2952,38 @@ PathId QuicConnection::open_path(const base::SocketAddr& remote_addr,
 }
 
 Result<void, Error> QuicConnection::close_path(PathId path_id) {
+    if (impl_->in_ngtcp2_io) {
+        return make_err(Error("cannot close path reentrantly during QUIC packet processing"));
+    }
     Impl::ScopedDispatchGuard dispatch_guard(*impl_);
-    if (impl_->path_state->closed) {
+    auto ps = impl_->path_state;
+    if (!ps || ps->closed) {
         return make_err(Error("connection is closed"));
     }
-    if (impl_->path_state->open_paths.size() <= 1) {
+    if (ps->open_paths.size() <= 1) {
         return make_err(Error("cannot close the last open path on a connection"));
     }
-    auto& list = impl_->path_state->open_paths;
+    auto& list = ps->open_paths;
     auto it = std::find_if(
         list.begin(), list.end(), [path_id](const PathInfo& p) { return p.id == path_id; });
     if (it == list.end()) {
         return make_err(Error("path not found"));
     }
+    if (it->is_selected) {
+        return make_err(Error("cannot close selected path; migrate_path first"));
+    }
     PathInfo closed_info = *it;
     closed_info.rtt_us = impl_->current_rtt_us();
-    const bool was_selected = closed_info.is_selected;
+    if (impl_->pending_probe_path.has_value() &&
+        impl_->pending_probe_path->first == closed_info.remote_addr &&
+        impl_->pending_probe_path->second == closed_info.local_addr) {
+        impl_->pending_probe_path.reset();
+    }
     list.erase(it);
     impl_->emit_path_event(PathEvent{PathEventKind::Closed, closed_info});
-
-    if (was_selected && !list.empty()) {
-        list.front().is_selected = true;
-        impl_->selected_path_id = list.front().id;
-        impl_->remote_addr = list.front().remote_addr;
-        impl_->local_addr = list.front().local_addr;
-        socket_addr_to_sockaddr(impl_->local_addr, impl_->local_sa, impl_->local_salen);
-        socket_addr_to_sockaddr(impl_->remote_addr, impl_->remote_sa, impl_->remote_salen);
-        impl_->emit_path_event(PathEvent{PathEventKind::Selected, list.front()});
+    if (!ps->closed) {
+        ps->notify_all();
     }
-    impl_->path_state->notify_all();
     return Result<void, Error>::ok();
 }
 
@@ -2847,6 +3082,7 @@ void QuicConnection::close(uint64_t app_error_code, std::string_view reason) {
         return;
     }
     Impl::ScopedDispatchGuard dispatch_guard(*impl_);
+    const uint64_t clamped_code = std::min<uint64_t>(app_error_code, kMaxQuicVarInt);
     // ngtcp2_ccerr_set_application_error retains a non-owning pointer to reason until
     // poll_transmit() serializes CONNECTION_CLOSE; store an owned copy in Impl.
     impl_->pending_close_reason.assign(reason.data(), reason.size());
@@ -2855,12 +3091,12 @@ void QuicConnection::close(uint64_t app_error_code, std::string_view reason) {
             ? nullptr
             : reinterpret_cast<const uint8_t*>(impl_->pending_close_reason.data());
     ngtcp2_ccerr_set_application_error(
-        &impl_->pending_ccerr, app_error_code, reason_ptr, impl_->pending_close_reason.size());
+        &impl_->pending_ccerr, clamped_code, reason_ptr, impl_->pending_close_reason.size());
     impl_->pending_close = true;
 
     CloseReason cr;
     cr.kind = CloseKind::LocallyClosed;
-    cr.error_code = app_error_code;
+    cr.error_code = clamped_code;
     cr.reason = impl_->pending_close_reason;
     cr.is_local = true;
     impl_->enter_closed_or_draining(ConnectionState::Closing, cr, impl_->last_now_ns);
@@ -2888,6 +3124,9 @@ void QuicConnection::set_on_datagram(std::function<void(std::span<const uint8_t>
 }
 void QuicConnection::set_on_handshake_completed(std::function<void()> cb) {
     impl_->on_handshake_completed = std::move(cb);
+}
+void QuicConnection::set_on_0rtt_ready(std::function<void()> cb) {
+    impl_->on_0rtt_ready = std::move(cb);
 }
 void QuicConnection::set_on_closed(std::function<void(const CloseReason&)> cb) {
     impl_->on_closed = std::move(cb);
