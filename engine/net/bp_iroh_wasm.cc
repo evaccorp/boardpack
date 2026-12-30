@@ -30,7 +30,11 @@ namespace {
 
 constexpr uint32_t kMaxFrameReadBytes = 65536U;
 constexpr int kMaxStreamWriteBytes = 1024 * 1024;
+constexpr size_t kMaxPendingStreamWriteOps = 128;
+constexpr size_t kMaxPendingStreamWriteBytes = 2U * 1024U * 1024U;
 constexpr size_t kMaxClosedEndpointsHistory = 256;
+
+void RejectPromise(uint32_t promise_id, const std::string& msg);
 
 struct BpWasmRuntime {
   iroh::io::WasmEventLoop loop;
@@ -64,6 +68,10 @@ struct BpWasmRuntime {
     uint32_t conn_id = 0;
     iroh::endpoint::SendStream send;
     iroh::endpoint::RecvStream recv;
+    bool finish_called = false;
+    std::vector<uint32_t> pending_promises;
+    size_t pending_write_ops = 0;
+    size_t pending_write_bytes = 0;
   };
 
   std::unordered_map<uint32_t, std::shared_ptr<EndpointSlot>> endpoints;
@@ -115,11 +123,25 @@ struct BpWasmRuntime {
         ++it;
       }
     }
+    std::vector<std::shared_ptr<BiStreamSlot>> doomed_streams;
     for (auto it = bistreams.begin(); it != bistreams.end();) {
       if (it->second && it->second->ep_id == ep_id) {
+        doomed_streams.push_back(std::move(it->second));
         it = bistreams.erase(it);
       } else {
         ++it;
+      }
+    }
+    for (const auto& ds : doomed_streams) {
+      if (!ds) continue;
+      auto pids = std::move(ds->pending_promises);
+      ds->pending_promises.clear();
+      (void)ds->recv.stop(0);
+      if (!ds->finish_called) {
+        (void)ds->send.reset(0);
+      }
+      for (uint32_t pid : pids) {
+        RejectPromise(pid, "Endpoint closed");
       }
     }
     for (auto it = connections.begin(); it != connections.end();) {
@@ -149,15 +171,21 @@ const char* ReturnScratch(std::string value) {
   return rt.scratch_str.c_str();
 }
 
-// Promise resolution bridge into boardpack_online.js (globalThis.__bpIrohPromises).
+// Promise resolution bridge into boardpack_online.js (per-module registry with
+// globalThis.__bpIrohPromises fallback).
 // kind: 0 = void, 1 = u32 handle, 2 = bytes (Uint8Array copy), 3 = utf8 string
 EM_JS(void, bp_iroh_settle_promise,
       (uint32_t promise_id, int ok, int kind, uint32_t val_u32,
        const char* str_ptr, const uint8_t* bytes_ptr, uint32_t bytes_len),
       {
-        const map = globalThis.__bpIrohPromises;
-        if (!map) return;
         const pid = promise_id >>> 0;
+        const localMap = typeof Module !== 'undefined' &&
+                         Module["__bpIrohPromises"] &&
+                         Module["__bpIrohPromises"].map;
+        const map = (localMap && localMap.has(pid))
+                        ? localMap
+                        : globalThis.__bpIrohPromises;
+        if (!map) return;
         const p = map.get(pid);
         if (!p) return;
         map.delete(pid);
@@ -209,6 +237,20 @@ void ResolveBytes(uint32_t promise_id, std::span<const uint8_t> bytes) {
 
 void ResolveString(uint32_t promise_id, const std::string& s) {
   bp_iroh_settle_promise(promise_id, 1, 3, 0, s.c_str(), nullptr, 0);
+}
+
+void DestroyBiStreamSlot(const std::shared_ptr<BpWasmRuntime::BiStreamSlot>& slot,
+                         const std::string& reason) {
+  if (!slot) return;
+  auto pids = std::move(slot->pending_promises);
+  slot->pending_promises.clear();
+  (void)slot->recv.stop(0);
+  if (!slot->finish_called) {
+    (void)slot->send.reset(0);
+  }
+  for (uint32_t pid : pids) {
+    RejectPromise(pid, reason);
+  }
 }
 
 enum class OfficialN0Tier {
@@ -288,6 +330,58 @@ OfficialN0Tier ClassifyOfficialN0Relay(const iroh::base::RelayUrl& url) {
   return tier;
 }
 
+class OfficialN0PkarrFilterLookup final : public iroh::net::AddressLookup {
+ public:
+  OfficialN0PkarrFilterLookup(std::shared_ptr<iroh::net::AddressLookup> inner,
+                              OfficialN0Tier required_tier)
+      : inner_(std::move(inner)), required_tier_(required_tier) {}
+
+  std::string_view provenance() const override {
+    return inner_ ? inner_->provenance() : std::string_view("pkarr");
+  }
+
+  void publish(const iroh::dns::EndpointData&) override {}
+
+  bool resolve(const iroh::base::EndpointId& endpoint_id,
+               iroh::net::ResolveCallbacks callbacks,
+               iroh::net::ResolveHandle* out_handle = nullptr) override {
+    if (!inner_) return false;
+    const OfficialN0Tier required = required_tier_;
+    auto orig_on_item = std::move(callbacks.on_item);
+    auto orig_on_error = callbacks.on_error;
+    const std::string prov(provenance());
+    callbacks.on_item = [required, orig_on_item = std::move(orig_on_item),
+                         orig_on_error, prov](iroh::net::AddressLookupItem item) {
+      std::vector<iroh::base::TransportAddr> filtered;
+      if (required != OfficialN0Tier::kNone) {
+        for (const auto& addr : item.endpoint_info.data.addrs()) {
+          if (addr.is_relay() &&
+              ClassifyOfficialN0Relay(addr.as_relay()) == required) {
+            filtered.push_back(addr);
+          }
+        }
+      }
+      if (!filtered.empty()) {
+        iroh::dns::EndpointData new_data(std::move(filtered));
+        new_data.set_user_data(item.endpoint_info.data.user_data());
+        item.endpoint_info.data = std::move(new_data);
+        if (orig_on_item) {
+          orig_on_item(std::move(item));
+        }
+      } else if (orig_on_error) {
+        orig_on_error(iroh::net::AddressLookupError{
+            prov,
+            "Pkarr record contained no official n0 relay matching required tier"});
+      }
+    };
+    return inner_->resolve(endpoint_id, std::move(callbacks), out_handle);
+  }
+
+ private:
+  std::shared_ptr<iroh::net::AddressLookup> inner_;
+  OfficialN0Tier required_tier_ = OfficialN0Tier::kNone;
+};
+
 std::vector<std::string_view> SplitCustomUrlTokens(std::string_view raw) {
   std::vector<std::string_view> out;
   size_t i = 0;
@@ -343,7 +437,7 @@ EMSCRIPTEN_KEEPALIVE uint32_t bp_iroh_bind(const char* relay_mode_cstr,
                                            const char* custom_relay_url_cstr,
                                            const char* alpn_cstr,
                                            const char* secret_key_hex_cstr,
-                                           int enable_pkarr,
+                                           int pkarr_flags,
                                            int minimal_net_report,
                                            int enforce_v3) {
   auto& rt = Runtime();
@@ -458,20 +552,25 @@ EMSCRIPTEN_KEEPALIVE uint32_t bp_iroh_bind(const char* relay_mode_cstr,
   builder.transport_config(qcfg);
 
   std::shared_ptr<iroh::net::PkarrPublisher> pkarr_pub;
-  if (enable_pkarr != 0 && pkarr_tier != OfficialN0Tier::kNone) {
+  if (pkarr_flags != 0 && pkarr_tier != OfficialN0Tier::kNone) {
     const bool use_staging = (pkarr_tier == OfficialN0Tier::kStaging);
-    auto pub_opts = use_staging
-                        ? iroh::net::PkarrPublisherOptions::n0_staging()
-                        : iroh::net::PkarrPublisherOptions::n0_prod();
-    auto res_opts = use_staging
-                        ? iroh::net::PkarrResolverOptions::n0_staging()
-                        : iroh::net::PkarrResolverOptions::n0_prod();
-    pkarr_pub = std::make_shared<iroh::net::PkarrPublisher>(
-        secret_key, &rt.http, &rt.loop, std::move(pub_opts));
-    auto pkarr_res = std::make_shared<iroh::net::PkarrResolver>(
-        &rt.http, std::move(res_opts));
-    builder.address_lookup(pkarr_pub);
-    builder.address_lookup(std::move(pkarr_res));
+    if ((pkarr_flags & 1) != 0) {
+      auto pub_opts = use_staging
+                          ? iroh::net::PkarrPublisherOptions::n0_staging()
+                          : iroh::net::PkarrPublisherOptions::n0_prod();
+      pkarr_pub = std::make_shared<iroh::net::PkarrPublisher>(
+          secret_key, &rt.http, &rt.loop, std::move(pub_opts));
+      builder.address_lookup(pkarr_pub);
+    }
+    if ((pkarr_flags & 2) != 0) {
+      auto res_opts = use_staging
+                          ? iroh::net::PkarrResolverOptions::n0_staging()
+                          : iroh::net::PkarrResolverOptions::n0_prod();
+      auto pkarr_res = std::make_shared<iroh::net::PkarrResolver>(
+          &rt.http, std::move(res_opts));
+      builder.address_lookup(std::make_shared<OfficialN0PkarrFilterLookup>(
+          std::move(pkarr_res), pkarr_tier));
+    }
   }
 
   auto ep_res = builder.bind(rt.loop, rt.http, rt.ws);
@@ -814,6 +913,8 @@ EMSCRIPTEN_KEEPALIVE uint32_t bp_iroh_conn_open_bi(uint32_t conn_id) {
   }
   const uint32_t sid = rt.alloc_handle();
   if (sid == 0) {
+    (void)bi_res.value().first.reset(0);
+    (void)bi_res.value().second.stop(0);
     rt.last_error = "WASM handle table exhausted";
     return 0;
   }
@@ -847,11 +948,15 @@ EMSCRIPTEN_KEEPALIVE void bp_iroh_conn_accept_bi(uint32_t conn_id,
         }
         auto& runtime = Runtime();
         if (runtime.connections.find(conn_id) == runtime.connections.end()) {
+          (void)res.value().first.reset(0);
+          (void)res.value().second.stop(0);
           RejectPromise(promise_id, "Connection destroyed while accepting bi-stream");
           return;
         }
         const uint32_t sid = runtime.alloc_handle();
         if (sid == 0) {
+          (void)res.value().first.reset(0);
+          (void)res.value().second.stop(0);
           RejectPromise(promise_id, "WASM handle table exhausted");
           return;
         }
@@ -877,12 +982,17 @@ EMSCRIPTEN_KEEPALIVE void bp_iroh_conn_close(uint32_t conn_id,
 
 EMSCRIPTEN_KEEPALIVE void bp_iroh_conn_destroy(uint32_t conn_id) {
   auto& rt = Runtime();
+  std::vector<std::shared_ptr<BpWasmRuntime::BiStreamSlot>> doomed_streams;
   for (auto it = rt.bistreams.begin(); it != rt.bistreams.end();) {
     if (it->second && it->second->conn_id == conn_id) {
+      doomed_streams.push_back(std::move(it->second));
       it = rt.bistreams.erase(it);
     } else {
       ++it;
     }
+  }
+  for (const auto& ds : doomed_streams) {
+    DestroyBiStreamSlot(ds, "Connection destroyed");
   }
   auto it = rt.connections.find(conn_id);
   if (it != rt.connections.end()) {
@@ -907,13 +1017,37 @@ EMSCRIPTEN_KEEPALIVE void bp_iroh_stream_write_all(uint32_t sid,
     RejectPromise(promise_id, "Invalid write buffer or length in bp_iroh_stream_write_all");
     return;
   }
+  auto slot = it->second;
+  const size_t write_len = static_cast<size_t>(len);
+  if (slot->pending_write_ops >= kMaxPendingStreamWriteOps ||
+      write_len > kMaxPendingStreamWriteBytes - slot->pending_write_bytes) {
+    RejectPromise(promise_id, "Too many pending stream writes");
+    return;
+  }
   std::vector<uint8_t> data;
   if (len > 0) {
     data.assign(ptr, ptr + len);
   }
-  it->second->send.write_all(
+  ++slot->pending_write_ops;
+  slot->pending_write_bytes += write_len;
+  slot->pending_promises.push_back(promise_id);
+  std::weak_ptr<BpWasmRuntime::BiStreamSlot> weak_slot = slot;
+  slot->send.write_all(
       std::move(data),
-      [promise_id](iroh::Result<void, iroh::quic::StreamError> res) {
+      [weak_slot, promise_id, write_len](
+          iroh::Result<void, iroh::quic::StreamError> res) {
+        auto s = weak_slot.lock();
+        if (!s) return;
+        if (s->pending_write_ops > 0) --s->pending_write_ops;
+        if (s->pending_write_bytes >= write_len) {
+          s->pending_write_bytes -= write_len;
+        } else {
+          s->pending_write_bytes = 0;
+        }
+        auto pid_it = std::find(s->pending_promises.begin(),
+                                s->pending_promises.end(), promise_id);
+        if (pid_it == s->pending_promises.end()) return;
+        s->pending_promises.erase(pid_it);
         if (res.is_err()) {
           RejectPromise(promise_id, "write_all failed: " + res.error().message);
           return;
@@ -938,10 +1072,19 @@ EMSCRIPTEN_KEEPALIVE void bp_iroh_stream_read_exact(uint32_t sid,
     RejectPromise(promise_id, "Invalid stream handle");
     return;
   }
-  it->second->recv.read_exact(
+  auto slot = it->second;
+  slot->pending_promises.push_back(promise_id);
+  std::weak_ptr<BpWasmRuntime::BiStreamSlot> weak_slot = slot;
+  slot->recv.read_exact(
       static_cast<size_t>(num_bytes),
-      [promise_id](
+      [weak_slot, promise_id](
           iroh::Result<std::vector<uint8_t>, iroh::quic::StreamError> res) {
+        auto s = weak_slot.lock();
+        if (!s) return;
+        auto pid_it = std::find(s->pending_promises.begin(),
+                                s->pending_promises.end(), promise_id);
+        if (pid_it == s->pending_promises.end()) return;
+        s->pending_promises.erase(pid_it);
         if (res.is_err()) {
           RejectPromise(promise_id,
                         "read_exact failed: " + res.error().message);
@@ -964,11 +1107,17 @@ EMSCRIPTEN_KEEPALIVE int bp_iroh_stream_finish(uint32_t sid) {
     rt.last_error = "finish failed: " + res.error().message;
     return 0;
   }
+  it->second->finish_called = true;
   return 1;
 }
 
 EMSCRIPTEN_KEEPALIVE void bp_iroh_stream_destroy(uint32_t sid) {
-  Runtime().bistreams.erase(sid);
+  auto& rt = Runtime();
+  auto it = rt.bistreams.find(sid);
+  if (it == rt.bistreams.end()) return;
+  auto slot = std::move(it->second);
+  rt.bistreams.erase(it);
+  DestroyBiStreamSlot(slot, "Stream destroyed");
 }
 
 }  // extern "C"

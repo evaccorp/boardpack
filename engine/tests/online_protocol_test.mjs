@@ -766,4 +766,616 @@ await runTest('10. Opaque-iframe CSP3 srcdoc, Worker Bot timeout/illegal fallbac
   }
 });
 
+// -----------------------------------------------------------------------------
+// 11. Pkarr Gating, Bitmask ABI & Resolve-Only Fallback (CROSS-1 / 10 / 46)
+// -----------------------------------------------------------------------------
+await runTest('11. Pinned n0 host emits pk=0, reload preserves enablePkarr, guest fallback is resolve-only', async () => {
+  const bindCalls = [];
+  let onlineCallsOnFallback = 0;
+  let shouldFailDirect = false;
+  const baseTransport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+  const spyTransport = {
+    async bind(opts) {
+      bindCalls.push({ ...opts });
+      const ep = await baseTransport.bind(opts);
+      const origOnline = ep.online;
+      ep.online = async () => {
+        if (opts.enablePkarrResolve) onlineCallsOnFallback++;
+        return origOnline();
+      };
+      const origConnect = ep.connect;
+      ep.connect = async (peerId, relayUrl, alpn) => {
+        if (shouldFailDirect && relayUrl) {
+          shouldFailDirect = false;
+          throw new Error('simulated direct relay dial failure');
+        }
+        return origConnect(peerId, relayUrl, alpn);
+      };
+      return ep;
+    },
+  };
+
+  // Host with enablePkarr=false on official n0 pinned relay must emit pk: 0
+  const host1 = new Online.MatchRoomHost({
+    transport: spyTransport, gameId: 'connect4', R: 6, C: 7, boardDriver: makeFakeBoardDriver('connect4'), hostSeat: 1,
+  });
+  const info1 = await host1.start({
+    relayMode: 'custom',
+    customRelayUrl: 'https://euc1-1.relay.n0.iroh.link/',
+    enablePkarr: false,
+  });
+  const dec1 = Online.decodeTicket(info1.ticket);
+  assert.equal(dec1.ok, true);
+  assert.equal(dec1.ticket.enablePkarr, false);
+  assert.equal(bindCalls[0].enablePkarrPublish, false);
+  assert.equal(bindCalls[0].enablePkarrResolve, false);
+  const saved1 = host1.exportPersistedState();
+  assert.equal(saved1.enablePkarr, false);
+  await host1.close();
+
+  // Host reload restores enablePkarr=false
+  const host2 = new Online.MatchRoomHost({
+    transport: spyTransport, gameId: 'connect4', R: 6, C: 7, boardDriver: makeFakeBoardDriver('connect4'), hostSeat: 1,
+  });
+  host2.restorePersistedState(saved1);
+  assert.equal(host2.enablePkarr, false);
+  const info2 = await host2.start({
+    relayMode: 'custom',
+    customRelayUrl: saved1.relayUrl,
+    secretKeyHex: saved1.secretKeyHex,
+    enablePkarr: saved1.enablePkarr,
+  });
+  assert.equal(Online.decodeTicket(info2.ticket).ticket.enablePkarr, false);
+  await host2.close();
+
+  // Host with enablePkarr=true emits pk: 1 (publish-only)
+  const host3 = new Online.MatchRoomHost({
+    transport: spyTransport, gameId: 'connect4', R: 6, C: 7, boardDriver: makeFakeBoardDriver('connect4'), hostSeat: 1,
+  });
+  const info3 = await host3.start({
+    relayMode: 'custom',
+    customRelayUrl: 'https://use1-1.relay.n0.iroh.link/',
+    enablePkarr: true,
+  });
+  const host3Bind = bindCalls[bindCalls.length - 1];
+  assert.equal(host3Bind.enablePkarrPublish, true);
+  assert.equal(host3Bind.enablePkarrResolve, false);
+  const dec3 = Online.decodeTicket(info3.ticket);
+  assert.equal(dec3.ticket.enablePkarr, true);
+
+  // Guest connects: initial bind has publish=false, resolve=false; fallback bind is resolve-only & minimalNetReport=true without online()
+  const preGuestIdx = bindCalls.length;
+  shouldFailDirect = true;
+  const guest = new Online.MatchPeerClient({
+    transport: spyTransport, ticket: dec3.ticket, role: 'player', displayName: 'FallbackGuest', boardDriver: makeFakeBoardDriver('connect4'),
+  });
+  await guest.connect();
+  assert.equal(bindCalls[preGuestIdx].enablePkarrPublish, false);
+  assert.equal(bindCalls[preGuestIdx].enablePkarrResolve, false);
+  const fbBind = bindCalls[preGuestIdx + 1];
+  assert.equal(fbBind.relayMode, 'custom');
+  assert.equal(fbBind.customRelayUrl, dec3.ticket.relayUrl);
+  assert.equal(fbBind.enablePkarrPublish, false);
+  assert.equal(fbBind.enablePkarrResolve, true);
+  assert.equal(fbBind.minimalNetReport, true);
+  assert.equal(onlineCallsOnFallback, 0, 'Pkarr fallback must not call endpoint.online()');
+  await guest.close();
+  await host3.close();
+});
+
+// -----------------------------------------------------------------------------
+// 12. Sanitization, Byte Budget, Flat DESYNC_RESYNC & Transactional Attach (CROSS-2 / 4)
+// -----------------------------------------------------------------------------
+await runTest('12. {toString:null} safe, chat trimmed <64KiB, flat DESYNC_RESYNC, transactional attach', async () => {
+  // {toString:null} in ticket version must not throw
+  const badObj = Object.create(null);
+  badObj.v = { toString: null };
+  badObj.g = 'connect4';
+  const badJson = Buffer.from('{"v":{"toString":null},"g":"connect4"}', 'utf8').toString('base64url');
+  const decBadV = Online.decodeTicket('bp1_' + badJson);
+  assert.equal(decBadV.ok, false);
+  assert.match(decBadV.error, /Unsupported ticket protocol version/);
+
+  // Direct sanitizeDisplayName with null-prototype / {toString:null}
+  assert.equal(Online.sanitizeDisplayName({ toString: null }, 'Fallback'), 'Fallback');
+  assert.equal(Online.sanitizeChatText({ toString: null }), '');
+
+  // Host transactional _attachPlayer with {toString:null} HELLO name
+  const transport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+  const hBoard = makeFakeBoardDriver('connect4');
+  const host = new Online.MatchRoomHost({
+    transport, gameId: 'connect4', R: 6, C: 7, boardDriver: hBoard, hostSeat: 1, policy: 'fair',
+  });
+  const info = await host.start();
+  const rawEp = await transport.bind({ relayMode: 'custom', customRelayUrl: info.relayUrl });
+  const rawConn = await rawEp.connect(info.endpointId, info.relayUrl, Online.ALPN);
+  const rawStream = await rawConn.openBi();
+  await rawStream.writeAll(Online.encodeFrame({
+    type: 'HELLO', proto: 1, gameId: 'connect4', R: 6, C: 7, role: 'player', seatType: 'human', name: { toString: null },
+  }));
+  const snap = await Online.readNextFrame(rawStream);
+  assert.equal(snap.type, 'ROOM_SNAPSHOT');
+  assert.equal(host.guestProfile.name, 'Challenger');
+  rawConn.close(0, 'done');
+  await rawEp.close();
+
+  // Oversized chat trims below MAX_FRAME_BYTES - 512 in snapshot and unlock payload
+  const bigText = 'X'.repeat(280);
+  for (let i = 0; i < 40; i++) {
+    host.chat.matchChat.push({ id: i + 1, matchId: 1, channel: 'match', from: 'A'.repeat(24), role: 'player', seat: 1, text: bigText.repeat(7), ts: i });
+    host.chat.spectatorChat.push({ id: i + 100, matchId: 1, channel: 'spectator', from: 'S'.repeat(24), role: 'spectator', seat: 0, text: bigText.repeat(7), ts: i });
+  }
+  const trimmedSnap = host.buildRoomSnapshot('spectator', 0, false);
+  const snapBytes = new TextEncoder().encode(JSON.stringify(trimmedSnap)).byteLength;
+  assert.ok(snapBytes <= Online.MAX_FRAME_BYTES - 512, `Snapshot exceeded budget: ${snapBytes}`);
+  const unlock = host.chat.buildUnlockPayload(1);
+  const unlockBytes = new TextEncoder().encode(JSON.stringify({ type: 'SPECTATOR_CHAT_UNLOCK', matchId: 1, spectatorChat: unlock })).byteLength;
+  assert.ok(unlockBytes <= Online.MAX_FRAME_BYTES - 512, `Unlock exceeded budget: ${unlockBytes}`);
+
+  // Transactional _attachSpectator does not strand slots on encode error
+  const specCountBefore = host.spectators.size;
+  const origGetHash = hBoard.getStateHash;
+  hBoard.getStateHash = () => 123n; // BigInt throws in JSON.stringify inside encodeFrame
+  const fakeSpecConn = { remoteId: () => 'b'.repeat(64), close: () => {}, destroy: () => {}, onClosed: () => new Promise(() => {}) };
+  const fakeSpecStream = { writeAll: async () => {}, destroy: () => {} };
+  await assert.rejects(() => host._attachSpectator(fakeSpecConn, fakeSpecStream, { name: 'BadSpec' }));
+  assert.equal(host.spectators.size, specCountBefore);
+  hBoard.getStateHash = origGetHash;
+
+  // Flat DESYNC_RESYNC (no nested .snapshot)
+  const captured = [];
+  const resyncHost = new Online.MatchRoomHost({
+    transport, gameId: 'connect4', R: 6, C: 7, boardDriver: makeFakeBoardDriver('connect4'), hostSeat: 1,
+  });
+  resyncHost.guestProfile = { name: 'G', seatType: 'human' };
+  resyncHost.guestSeat = 2;
+  const fakePeer = {
+    connSeq: 1,
+    conn: { rttUs: () => 20000 },
+    out: { enqueue: (m) => { captured.push(m); return true; } },
+  };
+  resyncHost.boardDriver.applyMove(3, { side: 1 });
+  resyncHost._processMoveFromSeat(2, {
+    matchId: resyncHost.matchId,
+    stateEpoch: resyncHost.stateEpoch,
+    ply: 2,
+    moveId: 4,
+    stateHash: '0000000000000000',
+  }, true, fakePeer);
+  const desync = captured.find((m) => m.type === 'DESYNC_RESYNC');
+  assert.ok(desync, 'Expected DESYNC_RESYNC frame');
+  assert.equal(desync.snapshot, undefined, 'DESYNC_RESYNC must be flat with no nested .snapshot');
+  assert.equal(desync.reason, 'STATE_HASH_MISMATCH');
+  assert.equal(desync.matchId, resyncHost.matchId);
+
+  await resyncHost.close();
+  await host.close();
+});
+
+// -----------------------------------------------------------------------------
+// 13. Bounded Player Write Queue & REQ_SNAPSHOT Throttling/Coalescing (CROSS-3)
+// -----------------------------------------------------------------------------
+await runTest('13. Bounded player OutboundStreamQueue disconnects stalled peer; REQ_SNAPSHOT throttled/coalesced', async () => {
+  const transport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+  const host = new Online.MatchRoomHost({
+    transport, gameId: 'connect4', R: 6, C: 7, boardDriver: makeFakeBoardDriver('connect4'), hostSeat: 1,
+  });
+  await host.start();
+
+  let closedCode = null;
+  let releaseWrite;
+  const stalledStream = {
+    writeAll: () => new Promise((r) => { releaseWrite = r; }),
+    destroy: () => {},
+  };
+  const stalledConn = {
+    remoteId: () => 'c'.repeat(64),
+    rttUs: () => 10000,
+    onClosed: () => new Promise(() => {}),
+    close: (code) => { closedCode = code; },
+    destroy: () => {},
+  };
+  await host._attachPlayer(stalledConn, stalledStream, { seatType: 'human', name: 'Stalled' });
+  assert.notEqual(host.guestPeer, null);
+  const peer = host.guestPeer;
+
+  // Coalesce burst REQ_SNAPSHOT frames on Host
+  const qLenBefore = peer.out._queue.length;
+  for (let i = 0; i < 10; i++) {
+    host._handleGuestFrame(peer, { type: 'REQ_SNAPSHOT' });
+  }
+  assert.ok(peer.out._queue.length - qLenBefore <= 1, 'REQ_SNAPSHOT burst was not coalesced/throttled');
+
+  // Overflow player queue (> 128 frames) -> closes stalled peer
+  for (let i = 0; i < 200; i++) {
+    peer.out.enqueue({ type: 'ROOM_META', matchId: 1, spectatorCount: i });
+  }
+  assert.equal(host.guestPeer, null, 'Overflowed stalled guestPeer must be torn down');
+  assert.equal(closedCode, Online.ERR_CODES.RATE_LIMIT);
+  if (releaseWrite) releaseWrite();
+  await host.close();
+});
+
+// -----------------------------------------------------------------------------
+// 14. %2e Rejection & AutoPass Timer Preservation (CROSS-5 / CROSS-6)
+// -----------------------------------------------------------------------------
+await runTest('14. %2e dot-segments rejected by validateRelayUrl; illegal move does not cancel Othello autoPass', async () => {
+  for (const bad of [
+    'https://relay.custom.org/%2e%2e/evil',
+    'https://relay.custom.org/%2E%2E/evil',
+    'https://use1-1.relay.n0.iroh.link/%2e/',
+  ]) {
+    assert.equal(Online.validateRelayUrl(bad).ok, false, `Expected rejection for ${bad}`);
+  }
+
+  const transport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+  const hBoard = makeFakeBoardDriver('othello');
+  hBoard.setForceAutoPassPlies([1]);
+  const host = new Online.MatchRoomHost({
+    transport, gameId: 'othello', R: 8, C: 8, boardDriver: hBoard, hostSeat: 1,
+  });
+  await host.start();
+  host.guestProfile = { name: 'Bot', seatType: 'native_bot' };
+  host.guestPeer = {
+    connSeq: 1,
+    conn: { rttUs: () => 10000, close: () => {}, destroy: () => {} },
+    stream: { destroy: () => {} },
+    out: { enqueue: () => true, close: () => {} },
+  };
+  // Host plays move 2 -> schedules 380ms autoPass timer for seat 2
+  assert.equal(host.submitHostMove(2).ok, true);
+  assert.notEqual(host._autoPassTimer, null);
+
+  // Send stale stateEpoch and wrong matchId with moveId=-1 -> MUST NOT cancel _autoPassTimer!
+  const staleRes = host._processMoveFromSeat(2, {
+    matchId: 999,
+    stateEpoch: host.stateEpoch,
+    ply: 2,
+    moveId: -1,
+  }, true, host.guestPeer);
+  assert.equal(staleRes.ok, false);
+  assert.notEqual(host._autoPassTimer, null, 'Stale move cancelled Othello autoPass timer!');
+
+  const badEpochRes = host._processMoveFromSeat(2, {
+    matchId: host.matchId,
+    stateEpoch: host.stateEpoch - 1,
+    ply: 2,
+    moveId: -1,
+  }, true, host.guestPeer);
+  assert.equal(badEpochRes.ok, false);
+  assert.notEqual(host._autoPassTimer, null, 'Wrong-epoch move cancelled Othello autoPass timer!');
+
+  await waitUntil(() => hBoard.getMoveHistory().length === 2, 1500, 'autoPass still fired');
+  assert.equal(hBoard.getMoveHistory()[1].moveId, -1);
+  await host.close();
+});
+
+// -----------------------------------------------------------------------------
+// 15. Stale Conn Guard, Strict Frame Validation & Duplicate MOVE_EVENT (CROSS-11..14)
+// -----------------------------------------------------------------------------
+await runTest('15. EOF closes conn, stale conn ignored, duplicate MOVE_EVENT keeps pendingUnackedMove, strict frames', async () => {
+  // Host EOF closes peer.conn even without ProtocolFrameError
+  const transport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+  const host = new Online.MatchRoomHost({
+    transport, gameId: 'connect4', R: 6, C: 7, boardDriver: makeFakeBoardDriver('connect4'), hostSeat: 1,
+  });
+  await host.start();
+  let eofClosed = false;
+  const eofConn = {
+    remoteId: () => 'd'.repeat(64),
+    rttUs: () => 10000,
+    onClosed: () => new Promise(() => {}),
+    close: () => { eofClosed = true; },
+    destroy: () => {},
+  };
+  const eofStream = {
+    writeAll: async () => {},
+    readExact: () => Promise.reject(new Error('EOF')),
+    destroy: () => {},
+  };
+  await host._attachPlayer(eofConn, eofStream, { seatType: 'human', name: 'EOFPeer' });
+  await waitUntil(() => eofClosed, 1000, 'EOF closed conn');
+
+  // Strict host control validation: missing matchId / bad offerId / non-boolean accept / wrong matchId
+  const p = { connSeq: 99, conn: { rttUs: () => 10000, close: () => {}, destroy: () => {} }, stream: { destroy: () => {} }, out: { enqueue: () => true, close: () => {} } };
+  host.guestPeer = p;
+  host.guestProfile = { name: 'G', seatType: 'human' };
+  const moveNoMatchId = host._processMoveFromSeat(2, { stateEpoch: host.stateEpoch, ply: 1, moveId: 3 }, true, p);
+  assert.equal(moveNoMatchId.ok, false);
+  const drawNoMatchId = host._processDrawOffer(2, undefined);
+  assert.equal(drawNoMatchId.ok, false);
+  const tbNoMatchId = host._processTakebackRequest(2, {});
+  assert.equal(tbNoMatchId.ok, false);
+  host.pendingDraw = { offerId: 'abc123', bySeat: 1, atPly: 0, timer: setTimeout(() => {}, 5000) };
+  host._processDrawResponse(2, { matchId: host.matchId, offerId: '', accept: true });
+  assert.notEqual(host.pendingDraw, null, 'Empty offerId must not accept draw');
+  host._processDrawResponse(2, { matchId: host.matchId, offerId: 'abc123', accept: 'yes' });
+  assert.notEqual(host.pendingDraw, null, 'Non-boolean accept must not resolve draw');
+  clearTimeout(host.pendingDraw.timer);
+  host.pendingDraw = null;
+  await host.close();
+
+  // Client stale conn disconnect ignored; duplicate MOVE_EVENT does not roll back pendingUnackedMove; REMATCH_START requires > matchId
+  const gBoard = makeFakeBoardDriver('connect4');
+  const ticket = Online.decodeTicket(Online.encodeTicket({ g: 'connect4', id: 'a'.repeat(64), r: 'https://use1-1.relay.n0.iroh.link/' })).ticket;
+  const client = new Online.MatchPeerClient({ transport, ticket, role: 'player', boardDriver: gBoard, autoReconnect: false });
+  const oldConn = { tag: 'old', destroy: () => {}, close: () => {} };
+  const curConn = { tag: 'cur', destroy: () => {}, close: () => {} };
+  client.conn = curConn;
+  client._handleDisconnect('stale_err', oldConn);
+  assert.equal(client.conn, curConn, 'Stale connection disconnect killed active connection!');
+
+  // Apply initial snapshot (seat 1 to move) and submit local move (ply 1 pending)
+  client._applySnapshot({
+    roomId: 'r1', matchId: 1, stateEpoch: 0, assignedSeat: 1, policy: 'fair', moveHistory: [], stateHash: gBoard.getStateHash(),
+    clocks: { timed: false }, matchEnded: false,
+  }, true);
+  assert.equal(client.submitLocalMove(3).ok, true);
+  assert.notEqual(client.pendingUnackedMove, null);
+  assert.equal(gBoard.getMoveHistory().length, 1);
+
+  // Duplicate MOVE_EVENT at ply=0 (even with higher stateEpoch=1) must NOT roll back pendingUnackedMove!
+  client._handleHostFrame({
+    type: 'MOVE_EVENT', matchId: 1, stateEpoch: 1, ply: 0, side: 2, moveId: 1, stateHash: gBoard.getStateHash(), clocks: { timed: false },
+  });
+  assert.notEqual(client.pendingUnackedMove, null, 'Duplicate MOVE_EVENT rolled back pendingUnackedMove!');
+  assert.equal(gBoard.getMoveHistory().length, 1);
+  assert.equal(client.stateEpoch, 0, 'Duplicate MOVE_EVENT must not advance stateEpoch!');
+
+  // REMATCH_START with matchId <= current matchId must be ignored
+  client._handleHostFrame({
+    type: 'REMATCH_START', matchId: 1, stateEpoch: 0, clocks: { timed: false },
+  });
+  assert.notEqual(client.pendingUnackedMove, null, 'Stale REMATCH_START cleared pending state!');
+  assert.equal(client.matchId, 1);
+  client._handleHostFrame({
+    type: 'REMATCH_START', matchId: 2, stateEpoch: 0, clocks: { timed: false },
+  });
+  assert.equal(client.matchId, 2);
+  assert.equal(client.pendingUnackedMove, null);
+  await client.close();
+});
+
+// -----------------------------------------------------------------------------
+// 16. TurnClockAuthority Hardening (CROSS-16..21)
+// -----------------------------------------------------------------------------
+await runTest('16. Clock autoPassSuspended, ended reset, downtime clamp, persistence, sub-1s takeback & 1000ms RTT grace', () => {
+  let mono = 1000;
+  let wall = 1700000000000;
+  const clk = new Online.TurnClockAuthority({ baseMs: 10000, incMs: 2000 }, { nowMono: () => mono, nowWall: () => wall });
+  clk.applyMove(0, 1, 2, { isRemote: false });
+
+  // CROSS-16: autoPassSuspended prevents elapsed from counting / flagging during 380ms forced pass
+  clk.applyMove(1, 2, 1, { isRemote: false, hostElapsedMs: 100, holdNextTurnStart: true });
+  assert.equal(clk.autoPassSuspended, true);
+  mono += 50000; wall += 50000;
+  assert.equal(clk.getCurrentTurnElapsedMs(), 0);
+  clk.startTurnFor(1);
+  assert.equal(clk.autoPassSuspended, false);
+
+  // CROSS-17: loadFromWireSnapshot clears ended & autoPassSuspended
+  clk.stop();
+  assert.equal(clk.ended, true);
+  clk.loadFromWireSnapshot({ timed: true, baseMs: 10000, incMs: 2000, p1Ms: 5000, p2Ms: 5000, activeSeat: 1, running: true });
+  assert.equal(clk.ended, false);
+  assert.equal(clk.autoPassSuspended, false);
+
+  // CROSS-18: compensateHostReloadDowntime never shifts turnStart into future
+  clk.compensateHostReloadDowntime(999999);
+  assert.ok(clk.turnStartMono <= mono);
+  assert.ok(clk.turnStartWallMs <= wall);
+
+  // CROSS-19: exportAuthorityState / restoreAuthorityState preserves bounded driftBankMs & plySnapshots
+  clk.driftBankMs[2] = 750;
+  const savedAuth = clk.exportAuthorityState();
+  const clk2 = new Online.TurnClockAuthority({ baseMs: 10000, incMs: 2000 }, { nowMono: () => mono, nowWall: () => wall });
+  clk2.restoreAuthorityState(savedAuth);
+  assert.equal(clk2.driftBankMs[2], 750);
+  assert.ok(clk2.plySnapshots.has(1));
+  // Out-of-bounds driftBank clamped
+  clk2.restoreAuthorityState({ driftBankMs: { 1: 999999, 2: -50 } });
+  assert.equal(clk2.driftBankMs[1], 2000);
+  assert.equal(clk2.driftBankMs[2], 0);
+
+  // CROSS-20: restoreOnTakeback never retains undone Fischer increments even below 1000ms!
+  const lowClk = new Online.TurnClockAuthority({ baseMs: 10000, incMs: 2000 }, { nowMono: () => mono, nowWall: () => wall });
+  lowClk.applyMove(0, 1, 2, { isRemote: false });
+  lowClk.remainingMs[2] = 400; // < 1000ms!
+  lowClk.applyMove(1, 2, 1, { isRemote: false, hostElapsedMs: 100 }); // 400 - 100 + 2000 = 2300ms
+  assert.equal(lowClk.remainingMs[2], 2300);
+  // Undo back to ply 1 -> must NOT exceed pre-move 400ms (even though < 1000ms!)
+  lowClk.restoreOnTakeback(2, 1, 2);
+  assert.ok(lowClk.remainingMs[2] <= 400, `Takeback retained undone increment below 1s: ${lowClk.remainingMs[2]}`);
+
+  // CROSS-21: unified 1000ms RTT comp <= flagGrace at high RTT (2500ms)
+  const highRttUs = 2500 * 1000;
+  const graceMs = clk.getRemoteFlagGraceMs(highRttUs);
+  assert.equal(graceMs, 1000);
+  const flagClk = new Online.TurnClockAuthority({ baseMs: 10000, incMs: 0 }, { nowMono: () => mono, nowWall: () => wall });
+  flagClk.applyMove(0, 1, 2, { isRemote: false });
+  flagClk.remainingMs[2] = 500;
+  // hostElapsed=1500, rttComp clamped to 1000 -> expected=500 -> flags at 0!
+  const res = flagClk.applyMove(1, 2, 1, { isRemote: true, rttUs: highRttUs, hostElapsedMs: 1500, reportedElapsedMs: 500 });
+  assert.equal(res.effectiveElapsedMs, 500, 'High RTT compensation must cap at 1000ms');
+  assert.equal(res.flagged, true, 'High RTT compensation exceeded 1000ms cap');
+});
+
+// -----------------------------------------------------------------------------
+// 17. Bot Runner Destroy, srcdoc activeReqId, Client Timeout & Spectator Persist (CROSS-23/24/25/VERIFY-CROSS-3)
+// -----------------------------------------------------------------------------
+await runTest('17. Destroyed bot suppresses fallback, srcdoc has activeReqId, dialHost timeout & spectator persist hygiene', async () => {
+  // CROSS-24: iframe bridge srcdoc tracks activeReqId and validates strict move replies
+  const srcdoc = Online.buildOpaqueIframeBotSrcdoc('sec_xyz');
+  assert.match(srcdoc, /activeReqId/);
+  assert.match(srcdoc, /Unsolicited or invalid bot message/);
+  assert.match(srcdoc, /d\.type !== 'move'/);
+
+  // CROSS-23: destroyed SandboxedWorkerBotRunner suppresses onError & fallback
+  let errFired = false;
+  const runner = new Online.SandboxedWorkerBotRunner({
+    defaultTimeoutMs: 500,
+    onError: () => { errFired = true; },
+    customExecutor: (msg) => (msg.type === 'think' ? new Promise(() => {}) : Promise.resolve()),
+  });
+  await runner.init({ gameId: 'connect4', rows: 6, cols: 7, side: 1 });
+  const pThink = runner.think({ ply: 0, turn: 1, legalMoves: [3, 4], clockMs: 5000, state: {} });
+  runner.destroy();
+  const resThink = await pThink;
+  assert.equal(resThink.destroyed, true);
+  assert.equal(resThink.fallback, false);
+  assert.equal(resThink.moveId, null);
+  assert.equal(errFired, false);
+
+  // CROSS-25: _dialHost times out on hung ROOM_SNAPSHOT and closes conn/stream
+  let hungClosed = false;
+  let hungStreamDestroyed = false;
+  const hungTransport = {
+    async bind() {
+      return {
+        id: () => 'e'.repeat(64),
+        secretKeyHex: () => 'f'.repeat(64),
+        homeRelay: () => 'https://use1-1.relay.n0.iroh.link/',
+        online: async () => {},
+        connect: async () => ({
+          remoteId: () => 'a'.repeat(64),
+          rttUs: () => 10000,
+          openBi: async () => ({
+            writeAll: async () => {},
+            readExact: () => new Promise(() => {}), // hangs forever!
+            finish: () => {},
+            destroy: () => { hungStreamDestroyed = true; },
+          }),
+          onClosed: () => new Promise(() => {}),
+          close: () => { hungClosed = true; },
+          destroy: () => { hungClosed = true; },
+        }),
+        close: async () => {},
+      };
+    },
+  };
+  const ticket = Online.decodeTicket(Online.encodeTicket({ g: 'connect4', id: 'a'.repeat(64), r: 'https://use1-1.relay.n0.iroh.link/' })).ticket;
+  const timeoutClient = new Online.MatchPeerClient({
+    transport: hungTransport, ticket, role: 'player', boardDriver: makeFakeBoardDriver('connect4'), helloTimeoutMs: 60, autoReconnect: false,
+  });
+  await assert.rejects(() => timeoutClient.connect(), /timed out/);
+  assert.equal(hungClosed, true);
+  assert.equal(hungStreamDestroyed, true);
+  await timeoutClient.close();
+
+  // VERIFY-CROSS-3 minor hygiene: spectator exportPersistedState omits secretKeyHex & sessionToken
+  const specClient = new Online.MatchPeerClient({
+    transport: new Online.MockBroadcastTransport({ useBroadcastChannel: false }),
+    ticket,
+    role: 'spectator',
+    secretKeyHex: '1'.repeat(64),
+    resumeToken: 'secret_tok',
+    boardDriver: makeFakeBoardDriver('connect4'),
+  });
+  const specSaved = specClient.exportPersistedState();
+  assert.equal(specSaved.secretKeyHex, undefined);
+  assert.equal(specSaved.sessionToken, undefined);
+  assert.equal(specSaved.role, 'spectator');
+});
+
+// -----------------------------------------------------------------------------
+// 18. IrohWasmTransport Registry, HEAPU8 Alias Copy, Bitmask & Sync-Throw Cleanup (CROSS-47 / 49)
+// -----------------------------------------------------------------------------
+await runTest('18. IrohWasmTransport uses per-module promise registry, copies HEAPU8 alias, cleans up sync throw & pkarrFlags', async () => {
+  const heapBuf = new ArrayBuffer(4096);
+  const heap = new Uint8Array(heapBuf);
+  let allocPtr = 64;
+  let lastPkarrFlags = -1;
+  let connDestroyCount = 0;
+  let closeCalls = 0;
+  let throwOnReadExact = true;
+  let wroteBytes = null;
+
+  const fakeMod = {
+    HEAPU8: heap,
+    lengthBytesUTF8: (s) => Buffer.byteLength(s, 'utf8'),
+    stringToUTF8: (s, ptr, maxBytes) => {
+      const b = Buffer.from(s, 'utf8');
+      heap.set(b.subarray(0, maxBytes - 1), ptr);
+      heap[ptr + Math.min(b.length, maxBytes - 1)] = 0;
+    },
+    UTF8ToString: (ptr) => {
+      let end = ptr;
+      while (end < heap.length && heap[end] !== 0) end++;
+      return Buffer.from(heap.subarray(ptr, end)).toString('utf8');
+    },
+    _malloc: (n) => { const p = allocPtr; allocPtr += n + 16; return p; },
+    _free: () => {},
+    _bp_iroh_last_error: () => 0,
+    _bp_iroh_bind: (_rm, _cu, _al, _sk, pkFlags) => { lastPkarrFlags = pkFlags; return 1; },
+    _bp_iroh_id: () => 0,
+    _bp_iroh_secret_key_hex: () => 0,
+    _bp_iroh_home_relay: () => 0,
+    _bp_iroh_connect: (_ep, _p, _r, _a, pid) => {
+      queueMicrotask(() => {
+        const d = fakeMod.__bpIrohPromises.map.get(pid);
+        fakeMod.__bpIrohPromises.map.delete(pid);
+        d.resolve(7);
+      });
+    },
+    _bp_iroh_conn_remote_id: () => 0,
+    _bp_iroh_conn_rtt_us: () => 0,
+    _bp_iroh_conn_tls_info: () => 0,
+    _bp_iroh_conn_open_bi: () => 9,
+    _bp_iroh_stream_write_all: (_sid, ptr, len, pid) => {
+      wroteBytes = Array.from(heap.subarray(ptr, ptr + len));
+      queueMicrotask(() => {
+        const d = fakeMod.__bpIrohPromises.map.get(pid);
+        fakeMod.__bpIrohPromises.map.delete(pid);
+        d.resolve();
+      });
+    },
+    _bp_iroh_stream_read_exact: () => {
+      if (throwOnReadExact) throw new Error('wasm trap');
+    },
+    _bp_iroh_stream_finish: () => {},
+    _bp_iroh_stream_destroy: () => {},
+    _bp_iroh_conn_close: () => {},
+    _bp_iroh_conn_destroy: () => { connDestroyCount++; },
+    _bp_iroh_close: (_ep, pid) => {
+      closeCalls++;
+      queueMicrotask(() => {
+        const d = fakeMod.__bpIrohPromises.map.get(pid);
+        fakeMod.__bpIrohPromises.map.delete(pid);
+        d.resolve();
+      });
+    },
+  };
+
+  const tr = new Online.IrohWasmTransport({ wasmModule: fakeMod });
+  const ep = await tr.bind({ enablePkarrPublish: false, enablePkarrResolve: true });
+  assert.equal(lastPkarrFlags, 2, 'resolve-only must pass pkarrFlags=2');
+
+  const conn = await ep.connect('a'.repeat(64), 'https://use1-1.relay.n0.iroh.link/');
+  assert.ok(fakeMod.__bpIrohPromises.map instanceof Map, 'Expected per-module __bpIrohPromises registry');
+  const stream = await conn.openBi();
+
+  // HEAPU8 alias slice copy (CROSS-47): _malloc returns an overlapping address that mutates src during write
+  const aliased = heap.subarray(16, 20);
+  aliased.set([10, 20, 30, 40]);
+  const origMalloc = fakeMod._malloc;
+  fakeMod._malloc = () => { heap.fill(99, 16, 20); return 64; };
+  await stream.writeAll(aliased);
+  fakeMod._malloc = origMalloc;
+  assert.deepEqual(wroteBytes, [10, 20, 30, 40]);
+
+  // Sync throw cleanup leaves no leaked promise entry (EP-10)
+  await assert.rejects(() => stream.readExact(4), /wasm trap/);
+  assert.equal(fakeMod.__bpIrohPromises.map.size, 0, 'Sync throw leaked promise entry in registry');
+
+  // Cached closePromise calls _bp_iroh_close exactly once on concurrent close()
+  const c1 = ep.close();
+  const c2 = ep.close();
+  await Promise.all([c1, c2]);
+  assert.equal(closeCalls, 1, 'Concurrent ep.close() must share cached closePromise');
+
+  // wrapConn.close() schedules destroyHandle in finally
+  conn.close(0, 'bye');
+  await waitUntil(() => connDestroyCount === 1, 500, 'wrapConn.close() destroyed handle');
+});
+
 console.log(`\nAll ${passed} online security, privacy & protocol test suites PASSED.`);

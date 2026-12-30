@@ -29,6 +29,8 @@ constexpr uint32_t kMinFrameBytes = 2;
 constexpr uint32_t kMaxFrameBytes = 65536;
 constexpr size_t kMaxMoveHistoryPlies = 2048;
 constexpr size_t kMaxRelayUrlChars = 256;
+constexpr size_t kMaxPendingBotWriteOps = 32;
+constexpr size_t kMaxPendingBotWriteBytes = 256 * 1024;
 
 // Strict non-throwing JSON field accessors (never call nlohmann::json::value()
 // on untrusted network frames or tickets, which throws type_error on mismatch).
@@ -104,6 +106,33 @@ uint64_t JsonGetUint64(const nlohmann::json& obj, const char* key,
   return fallback;
 }
 
+bool JsonHasUint64(const nlohmann::json& obj, const char* key, uint64_t& out) {
+  const auto it = obj.find(key);
+  if (it == obj.end()) return false;
+  if (it->is_number_unsigned()) {
+    out = it->get<uint64_t>();
+    return true;
+  }
+  if (it->is_number_integer()) {
+    const int64_t s = it->get<int64_t>();
+    if (s >= 0) {
+      out = static_cast<uint64_t>(s);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ContainsPercent2E(std::string_view s) {
+  for (size_t i = 0; i + 2 < s.size(); ++i) {
+    if (s[i] == '%' && s[i + 1] == '2' &&
+        (s[i + 2] == 'e' || s[i + 2] == 'E')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool IsOfficialN0Relay(const iroh::base::RelayUrl& url) {
   const auto eff_port = url.port_or_known_default();
   if (!eff_port.has_value() || *eff_port != 443 || url.path() != "/") {
@@ -154,12 +183,13 @@ bool ValidateBotRelayUrl(std::string_view raw_url,
   }
   for (char ch : raw_url) {
     const unsigned char c = static_cast<unsigned char>(ch);
-    if (c <= 0x20 || c == 0x7F || ch == '\\') {
-      err_out = "Relay URL contains forbidden control, whitespace, or backslash characters";
+    if (c <= 0x20 || c >= 0x7F || ch == '\\') {
+      err_out = "Relay URL contains forbidden control, non-ASCII, whitespace, or backslash characters";
       return false;
     }
   }
-  if (raw_url.find("/..") != std::string_view::npos ||
+  if (ContainsPercent2E(raw_url) ||
+      raw_url.find("/..") != std::string_view::npos ||
       raw_url.find("../") != std::string_view::npos) {
     err_out = "Dot-segment path traversal in relay URL is not permitted";
     return false;
@@ -190,7 +220,8 @@ bool ValidateBotRelayUrl(std::string_view raw_url,
     err_out = "Relay URL must not include query or fragment parameters";
     return false;
   }
-  if (url.path().find("..") != std::string_view::npos) {
+  if (ContainsPercent2E(url.path()) ||
+      url.path().find("..") != std::string_view::npos) {
     err_out = "Dot-segment path traversal in relay URL is not permitted";
     return false;
   }
@@ -208,6 +239,11 @@ bool ValidateBotRelayUrl(std::string_view raw_url,
   if (host.empty() || host.front() == '.' || host.back() == '.' ||
       host.find("..") != std::string_view::npos) {
     err_out = "Invalid domain dots in relay hostname";
+    return false;
+  }
+  if (iroh::base::Ipv4Addr::parse(host).is_ok() ||
+      iroh::base::host_ends_in_number(host)) {
+    err_out = "Numeric/IPv4 relay hostnames are not permitted";
     return false;
   }
   if (host.find('.') == std::string_view::npos || host == "localhost" ||
@@ -443,9 +479,28 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
     frame[3] = static_cast<uint8_t>(len & 0xFFU);
     std::copy(body.begin(), body.end(), frame.begin() + 4);
 
+    const size_t frame_bytes = frame.size();
+    if (pending_write_ops_ >= kMaxPendingBotWriteOps ||
+        frame_bytes > kMaxPendingBotWriteBytes - pending_write_bytes_) {
+      std::fprintf(stderr,
+                   "[bot] outbound write backlog exceeded; shutting down\n");
+      Shutdown();
+      return;
+    }
+    ++pending_write_ops_;
+    pending_write_bytes_ += frame_bytes;
     auto self = shared_from_this();
     send_.write_all(std::move(frame),
-                    [self](iroh::Result<void, iroh::quic::StreamError> res) {
+                    [self, frame_bytes](
+                        iroh::Result<void, iroh::quic::StreamError> res) {
+                      if (self->pending_write_ops_ > 0) {
+                        --self->pending_write_ops_;
+                      }
+                      if (self->pending_write_bytes_ >= frame_bytes) {
+                        self->pending_write_bytes_ -= frame_bytes;
+                      } else {
+                        self->pending_write_bytes_ = 0;
+                      }
                       if (res.is_err() && !self->finished_) {
                         std::fprintf(stderr, "[bot] write_all error: %s\n",
                                      res.error().message.c_str());
@@ -555,6 +610,15 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
     }
   }
 
+  void RequestSnapshot() {
+    if (finished_ || snapshot_req_in_flight_) return;
+    snapshot_req_in_flight_ = true;
+    SendFrame({
+        {"type", "REQ_SNAPSHOT"},
+        {"matchId", match_id_},
+    });
+  }
+
   void HandleMessage(const nlohmann::json& msg) {
     const std::string type = JsonGetString(msg, "type", "");
     if (type.empty()) {
@@ -562,24 +626,63 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
     }
     if (type == "ROOM_SNAPSHOT" || type == "DESYNC_RESYNC" ||
         type == "REMATCH_START") {
-      match_id_ = JsonGetUint64(msg, "matchId", match_id_);
-      state_epoch_ = JsonGetUint64(msg, "stateEpoch", state_epoch_);
-      const int seat = JsonGetInt(msg, "assignedSeat", assigned_seat_);
+      const nlohmann::json& snap =
+          (type == "DESYNC_RESYNC" && msg.contains("snapshot") &&
+           msg["snapshot"].is_object())
+              ? msg["snapshot"]
+              : msg;
+      uint64_t msg_match_id = match_id_;
+      const bool has_mid = JsonHasUint64(snap, "matchId", msg_match_id);
+      uint64_t msg_epoch = state_epoch_;
+      const bool has_epoch = JsonHasUint64(snap, "stateEpoch", msg_epoch);
+
+      if (type == "REMATCH_START") {
+        if (!has_snapshot_ || !has_mid || msg_match_id <= match_id_) {
+          return;
+        }
+        match_id_ = msg_match_id;
+        state_epoch_ = has_epoch ? msg_epoch : 0;
+      } else if (has_snapshot_) {
+        if (!has_mid || msg_match_id < match_id_) {
+          return;
+        }
+        if (msg_match_id == match_id_ &&
+            (!has_epoch || msg_epoch < state_epoch_)) {
+          return;
+        }
+        if (msg_match_id > match_id_) {
+          match_id_ = msg_match_id;
+          state_epoch_ = has_epoch ? msg_epoch : 0;
+        } else {
+          state_epoch_ = msg_epoch;
+        }
+      } else {
+        if (!has_mid || msg_match_id == 0 || !has_epoch) {
+          return;
+        }
+        match_id_ = msg_match_id;
+        state_epoch_ = msg_epoch;
+      }
+
+      has_snapshot_ = true;
+      snapshot_req_in_flight_ = false;
+      pending_move_.reset();
+      const int seat = JsonGetInt(snap, "assignedSeat", assigned_seat_);
       if (seat >= 0 && seat <= 2) {
         assigned_seat_ = seat;
       }
-      const int next_turn = JsonGetInt(msg, "turn", 1);
+      const int next_turn = JsonGetInt(snap, "turn", 1);
       if (next_turn == 1 || next_turn == 2) {
         turn_ = next_turn;
       }
-      match_ended_ = JsonGetBool(msg, "matchEnded", false);
-      if (const auto hit = msg.find("moveHistory"); hit != msg.end()) {
+      match_ended_ = JsonGetBool(snap, "matchEnded", false);
+      if (const auto hit = snap.find("moveHistory"); hit != snap.end()) {
         SyncMoveHistory(*hit);
         if (finished_) return;
       } else if (type == "REMATCH_START") {
         history_.clear();
       }
-      SyncClocks(msg);
+      SyncClocks(snap);
       std::printf("[bot] %s seat=%d ply=%zu turn=%d epoch=%llu\n", type.c_str(),
                   assigned_seat_, history_.size(), turn_,
                   static_cast<unsigned long long>(state_epoch_));
@@ -587,30 +690,140 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
       return;
     }
 
-    if (type == "MOVE_EVENT" || type == "MOVE_ACK") {
-      state_epoch_ = JsonGetUint64(msg, "stateEpoch", state_epoch_);
+    if (type == "MOVE_ACK") {
+      if (!has_snapshot_) return;
+      uint64_t msg_match_id = 0;
+      const bool has_mid = JsonHasUint64(msg, "matchId", msg_match_id);
+      if (!has_mid || msg_match_id != match_id_) return;
+      uint64_t msg_epoch = 0;
+      const bool has_epoch = JsonHasUint64(msg, "stateEpoch", msg_epoch);
+      if (!has_epoch || msg_epoch < state_epoch_) return;
+
+      if (pending_move_.has_value()) {
+        const PendingMove pm = *pending_move_;
+        const bool has_ply = msg.contains("ply");
+        int wire_ply_i = static_cast<int>(pm.ply);
+        if (has_ply && !JsonExtractInt32(msg["ply"], wire_ply_i)) {
+          pending_move_.reset();
+          RequestSnapshot();
+          return;
+        }
+        bool move_matches = true;
+        if (const auto mit = msg.find("moveId"); mit != msg.end()) {
+          int32_t wire_mv = 0;
+          if (!JsonExtractInt32(*mit, wire_mv) || wire_mv != pm.move_id) {
+            move_matches = false;
+          }
+        }
+        if (pm.match_id == match_id_ && wire_ply_i >= 1 &&
+            static_cast<size_t>(wire_ply_i) == pm.ply &&
+            pm.ply == history_.size() + 1 && move_matches) {
+          if (history_.size() >= kMaxMoveHistoryPlies) {
+            std::fprintf(stderr,
+                         "[bot] move history exceeded cap (%zu); closing\n",
+                         kMaxMoveHistoryPlies);
+            Shutdown();
+            return;
+          }
+          state_epoch_ = msg_epoch;
+          history_.push_back(pm.move_id);
+          pending_move_.reset();
+        } else {
+          pending_move_.reset();
+          RequestSnapshot();
+          return;
+        }
+      } else if (msg.contains("ply")) {
+        int32_t wire_ply_i = 0;
+        if (!JsonExtractInt32(msg["ply"], wire_ply_i) || wire_ply_i < 0 ||
+            static_cast<size_t>(wire_ply_i) != history_.size()) {
+          RequestSnapshot();
+          return;
+        }
+        state_epoch_ = msg_epoch;
+      } else {
+        state_epoch_ = msg_epoch;
+      }
+
       const int next_turn = JsonGetInt(msg, "turn", turn_);
       if (next_turn == 1 || next_turn == 2) {
         turn_ = next_turn;
       }
-      if (type == "MOVE_EVENT") {
-        const auto mit = msg.find("moveId");
-        int32_t mv = 0;
-        if (mit != msg.end() && JsonExtractInt32(*mit, mv)) {
-          const int wire_ply_i =
-              JsonGetInt(msg, "ply", static_cast<int>(history_.size() + 1));
-          if (wire_ply_i >= 1 &&
-              static_cast<size_t>(wire_ply_i) == history_.size() + 1) {
-            if (history_.size() >= kMaxMoveHistoryPlies) {
-              std::fprintf(stderr,
-                           "[bot] move history exceeded cap (%zu); closing\n",
-                           kMaxMoveHistoryPlies);
-              Shutdown();
-              return;
-            }
-            history_.push_back(mv);
-          }
+      SyncClocks(msg);
+      MaybePlayTurn();
+      return;
+    }
+
+    if (type == "MOVE_NACK") {
+      if (!has_snapshot_) return;
+      uint64_t msg_match_id = 0;
+      const bool has_mid = JsonHasUint64(msg, "matchId", msg_match_id);
+      if (!has_mid || msg_match_id != match_id_) return;
+      uint64_t msg_epoch = 0;
+      const bool has_epoch = JsonHasUint64(msg, "stateEpoch", msg_epoch);
+      if (!has_epoch || msg_epoch < state_epoch_) return;
+      pending_move_.reset();
+      if (const auto eit = msg.find("expectedPly"); eit != msg.end()) {
+        int32_t expected_ply = -1;
+        if (!JsonExtractInt32(*eit, expected_ply) || expected_ply < 0 ||
+            static_cast<size_t>(expected_ply) != history_.size()) {
+          RequestSnapshot();
+          return;
         }
+      }
+      state_epoch_ = msg_epoch;
+      const int next_turn = JsonGetInt(msg, "turn", turn_);
+      if (next_turn == 1 || next_turn == 2) {
+        turn_ = next_turn;
+      }
+      SyncClocks(msg);
+      MaybePlayTurn();
+      return;
+    }
+
+    if (type == "MOVE_EVENT") {
+      if (!has_snapshot_) return;
+      uint64_t msg_match_id = 0;
+      const bool has_mid = JsonHasUint64(msg, "matchId", msg_match_id);
+      if (!has_mid || msg_match_id != match_id_) return;
+      uint64_t msg_epoch = 0;
+      const bool has_epoch = JsonHasUint64(msg, "stateEpoch", msg_epoch);
+      if (!has_epoch || msg_epoch <= state_epoch_) return;
+
+      const auto mit = msg.find("moveId");
+      int32_t mv = 0;
+      if (mit == msg.end() || !JsonExtractInt32(*mit, mv)) {
+        return;
+      }
+      int32_t wire_ply_i = static_cast<int32_t>(history_.size() + 1);
+      if (const auto pit = msg.find("ply"); pit != msg.end()) {
+        if (!JsonExtractInt32(*pit, wire_ply_i) || wire_ply_i < 1) {
+          RequestSnapshot();
+          return;
+        }
+      }
+      const size_t wire_ply = static_cast<size_t>(wire_ply_i);
+      if (wire_ply <= history_.size()) {
+        // Ignore duplicate/stale move events without mutating stateEpoch or turn.
+        return;
+      }
+      if (wire_ply > history_.size() + 1) {
+        RequestSnapshot();
+        return;
+      }
+      if (history_.size() >= kMaxMoveHistoryPlies) {
+        std::fprintf(stderr,
+                     "[bot] move history exceeded cap (%zu); closing\n",
+                     kMaxMoveHistoryPlies);
+        Shutdown();
+        return;
+      }
+      state_epoch_ = msg_epoch;
+      pending_move_.reset();
+      history_.push_back(mv);
+      const int next_turn = JsonGetInt(msg, "turn", turn_);
+      if (next_turn == 1 || next_turn == 2) {
+        turn_ = next_turn;
       }
       SyncClocks(msg);
       MaybePlayTurn();
@@ -618,22 +831,39 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
     }
 
     if (type == "TAKEBACK_APPLIED") {
-      state_epoch_ = JsonGetUint64(msg, "stateEpoch", state_epoch_);
+      if (!has_snapshot_) return;
+      uint64_t msg_match_id = 0;
+      const bool has_mid = JsonHasUint64(msg, "matchId", msg_match_id);
+      if (!has_mid || msg_match_id != match_id_) return;
+      uint64_t msg_epoch = 0;
+      const bool has_epoch = JsonHasUint64(msg, "stateEpoch", msg_epoch);
+      if (!has_epoch || msg_epoch <= state_epoch_) return;
+      pending_move_.reset();
+      const auto tit = msg.find("targetPly");
+      int32_t target_ply = -1;
+      if (tit == msg.end() || !JsonExtractInt32(*tit, target_ply) ||
+          target_ply < 0 || static_cast<size_t>(target_ply) > history_.size()) {
+        RequestSnapshot();
+        return;
+      }
+      state_epoch_ = msg_epoch;
       const int next_turn = JsonGetInt(msg, "turn", turn_);
       if (next_turn == 1 || next_turn == 2) {
         turn_ = next_turn;
       }
-      const int target_ply =
-          JsonGetInt(msg, "targetPly", static_cast<int>(history_.size()));
-      if (target_ply >= 0 && static_cast<size_t>(target_ply) <= history_.size()) {
-        history_.resize(static_cast<size_t>(target_ply));
-      }
+      history_.resize(static_cast<size_t>(target_ply));
       SyncClocks(msg);
       MaybePlayTurn();
       return;
     }
 
     if (type == "DRAW_OFFER") {
+      if (!has_snapshot_) return;
+      uint64_t msg_match_id = 0;
+      if (!JsonHasUint64(msg, "matchId", msg_match_id) ||
+          msg_match_id != match_id_) {
+        return;
+      }
       SendFrame({
           {"type", "DRAW_RESPONSE"},
           {"matchId", match_id_},
@@ -644,6 +874,12 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
     }
 
     if (type == "TAKEBACK_REQUEST") {
+      if (!has_snapshot_) return;
+      uint64_t msg_match_id = 0;
+      if (!JsonHasUint64(msg, "matchId", msg_match_id) ||
+          msg_match_id != match_id_) {
+        return;
+      }
       SendFrame({
           {"type", "TAKEBACK_RESPONSE"},
           {"matchId", match_id_},
@@ -654,6 +890,12 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
     }
 
     if (type == "REMATCH_OFFER" && cfg_.auto_rematch) {
+      if (!has_snapshot_) return;
+      uint64_t msg_match_id = 0;
+      if (!JsonHasUint64(msg, "matchId", msg_match_id) ||
+          msg_match_id != match_id_) {
+        return;
+      }
       SendFrame({
           {"type", "REMATCH_RESPONSE"},
           {"matchId", match_id_},
@@ -663,6 +905,17 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
     }
 
     if (type == "MATCH_END") {
+      if (!has_snapshot_ || match_ended_) return;
+      uint64_t msg_match_id = 0;
+      if (!JsonHasUint64(msg, "matchId", msg_match_id) ||
+          msg_match_id != match_id_) {
+        return;
+      }
+      uint64_t msg_epoch = 0;
+      const bool has_epoch = JsonHasUint64(msg, "stateEpoch", msg_epoch);
+      if (!has_epoch || msg_epoch < state_epoch_) return;
+      state_epoch_ = msg_epoch;
+      pending_move_.reset();
       match_ended_ = true;
       std::printf("[bot] MATCH_END reason=%s winner=%d finalPly=%d\n",
                   JsonGetString(msg, "reason", "").c_str(),
@@ -685,7 +938,8 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
   }
 
   void MaybePlayTurn() {
-    if (finished_ || match_ended_ ||
+    if (finished_ || match_ended_ || !has_snapshot_ ||
+        pending_move_.has_value() ||
         (assigned_seat_ != 1 && assigned_seat_ != 2) ||
         turn_ != assigned_seat_) {
       return;
@@ -711,20 +965,20 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
       Shutdown();
       return;
     }
-    history_.push_back(*mv);
-    turn_ = (assigned_seat_ == 1) ? 2 : 1;
+    const size_t next_ply = history_.size() + 1;
+    pending_move_ = PendingMove{match_id_, state_epoch_, next_ply, *mv};
 
     nlohmann::json move_msg = {
         {"type", "MOVE"},
         {"matchId", match_id_},
         {"stateEpoch", state_epoch_},
-        {"ply", history_.size()},
+        {"ply", next_ply},
         {"moveId", *mv},
         {"stateHash", nullptr},
         {"clockRemainingMs", remaining_ms},
         {"turnElapsedMs", elapsed_ms},
     };
-    std::printf("[bot] playing moveId=%d at ply=%zu\n", *mv, history_.size());
+    std::printf("[bot] playing moveId=%d at ply=%zu\n", *mv, next_ply);
     SendFrame(move_msg);
   }
 
@@ -744,13 +998,25 @@ class NativeBotSession : public std::enable_shared_from_this<NativeBotSession> {
   DialConfig cfg_;
   GameShape shape_;
 
+  struct PendingMove {
+    uint64_t match_id = 0;
+    uint64_t state_epoch = 0;
+    size_t ply = 0;
+    int32_t move_id = 0;
+  };
+
   uint64_t match_id_ = 1;
   uint64_t state_epoch_ = 0;
   int assigned_seat_ = 0;
   int turn_ = 1;
   int64_t my_clock_ms_ = 0;
+  bool has_snapshot_ = false;
+  bool snapshot_req_in_flight_ = false;
   bool match_ended_ = false;
   bool finished_ = false;
+  size_t pending_write_ops_ = 0;
+  size_t pending_write_bytes_ = 0;
+  std::optional<PendingMove> pending_move_;
   std::vector<int32_t> history_;
 };
 
@@ -836,6 +1102,8 @@ int main(int argc, char** argv) {
   iroh::io::NativeEventLoop loop;
   iroh::io::NativeHttpClient http(&loop);
   iroh::io::NativeWebSocketClient ws(&loop);
+  http.set_block_private_ips(true);
+  ws.set_block_private_ips(true);
 
   iroh::quic::QuicTransportConfig qcfg;
   qcfg.max_concurrent_bidi_streams = 2;

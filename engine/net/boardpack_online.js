@@ -23,7 +23,12 @@
   const MAX_SPECTATORS = 16;
   const MAX_SPECTATOR_QUEUE_FRAMES = 64;
   const MAX_SPECTATOR_QUEUE_BYTES = 131072;
+  const MAX_PLAYER_QUEUE_FRAMES = 128;
+  const MAX_PLAYER_QUEUE_BYTES = 512 * 1024;
+  const SAFE_FRAME_BUDGET = MAX_FRAME_BYTES - 512;
+  const REQ_SNAPSHOT_COOLDOWN_MS = 250;
   const HELLO_TIMEOUT_MS = 5000;
+  const CLIENT_HELLO_TIMEOUT_MS = 10000;
   const OFFER_EXPIRE_MS = 30000;
   const PLY0_ABORT_MS = 30000;
   const OTHELLO_AUTOPASS_DELAY_MS = 380;
@@ -121,7 +126,8 @@
   const BIDI_AND_CTRL_RE = /[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
 
   function stripUnsafeChars(s) {
-    return String(s ?? '').replace(BIDI_AND_CTRL_RE, '');
+    if (typeof s !== 'string') return '';
+    return s.replace(BIDI_AND_CTRL_RE, '');
   }
 
   function sanitizeDisplayName(raw, fallback = 'Player') {
@@ -138,14 +144,25 @@
 
   function randomHex(byteLen = 16) {
     const buf = new Uint8Array(byteLen);
-    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-      crypto.getRandomValues(buf);
+    if (typeof globalThis !== 'undefined' && globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+      globalThis.crypto.getRandomValues(buf);
+    } else if (typeof require === 'function') {
+      const nodeCrypto = require('node:crypto');
+      if (!nodeCrypto || typeof nodeCrypto.randomFillSync !== 'function') {
+        throw new Error('CSPRNG unavailable: cannot generate cryptographic random bytes');
+      }
+      nodeCrypto.randomFillSync(buf);
     } else {
-      for (let i = 0; i < byteLen; i++) buf[i] = Math.floor(Math.random() * 256);
+      throw new Error('CSPRNG unavailable: cannot generate cryptographic random bytes');
     }
     let out = '';
     for (let i = 0; i < buf.length; i++) out += buf[i].toString(16).padStart(2, '0');
     return out;
+  }
+
+  const _utf8Encoder = new TextEncoder();
+  function utf8ByteLength(str) {
+    return _utf8Encoder.encode(str).byteLength;
   }
 
   function timingSafeEqualStr(a, b) {
@@ -243,6 +260,10 @@
       if (c <= 0x20 || c === 0x7F || trimmed[i] === '\\') {
         return { ok: false, error: 'Relay URL contains forbidden characters.' };
       }
+    }
+    // Reject percent-encoded dot-segments before WHATWG URL normalization
+    if (/%2e/i.test(trimmed)) {
+      return { ok: false, error: 'Percent-encoded dot-segments in relay URL are not permitted.' };
     }
     let u;
     try {
@@ -425,7 +446,8 @@
       return { ok: false, error: 'Ticket payload must be a JSON object.' };
     }
     if (parsed.v !== 1) {
-      return { ok: false, error: `Unsupported ticket protocol version: ${String(parsed.v)}` };
+      const vStr = (typeof parsed.v === 'number' || typeof parsed.v === 'string') ? String(parsed.v) : typeof parsed.v;
+      return { ok: false, error: `Unsupported ticket protocol version: ${vStr}` };
     }
     const g = typeof parsed.g === 'string' ? parsed.g.toLowerCase() : '';
     if (!Object.prototype.hasOwnProperty.call(GAME_HTML_MAP, g)) {
@@ -559,6 +581,7 @@
       this.activeSeat = 1;
       this.running = false; // Starts at ply === 1 after P1 makes opening move
       this.ended = false;
+      this.autoPassSuspended = false;
       this.turnStartMono = this._nowMono();
       this.turnStartWallMs = this._nowWall();
       this.plySnapshots = new Map();
@@ -575,6 +598,7 @@
       this.activeSeat = 1;
       this.running = false;
       this.ended = false;
+      this.autoPassSuspended = false;
       this.turnStartMono = this._nowMono();
       this.turnStartWallMs = this._nowWall();
       this.plySnapshots.clear();
@@ -583,7 +607,7 @@
 
     // OS-sleep safe elapsed time: catches mobile/laptop sleep where performance.now() pauses
     getCurrentTurnElapsedMs() {
-      if (!this.isTimed() || !this.running || this.ended) return 0;
+      if (!this.isTimed() || !this.running || this.ended || this.autoPassSuspended) return 0;
       const dMono = this._nowMono() - this.turnStartMono;
       const dWall = this._nowWall() - this.turnStartWallMs;
       return Math.max(0, Math.round(Math.max(dMono, dWall)));
@@ -609,6 +633,8 @@
     }
 
     loadFromWireSnapshot(wireSnap) {
+      this.ended = false;
+      this.autoPassSuspended = false;
       if (!wireSnap || !wireSnap.timed) {
         this.baseMs = 0;
         this.incMs = 0;
@@ -625,12 +651,76 @@
       this.turnStartWallMs = this._nowWall();
     }
 
+    exportAuthorityState() {
+      const plySnapshots = [];
+      for (const [ply, entry] of this.plySnapshots.entries()) {
+        if (Number.isInteger(ply) && ply >= 0 && entry) {
+          plySnapshots.push([
+            ply,
+            {
+              rem1: Math.max(0, Math.round(entry.rem1 || 0)),
+              rem2: Math.max(0, Math.round(entry.rem2 || 0)),
+              incSeat: entry.incSeat === 1 || entry.incSeat === 2 ? entry.incSeat : 0,
+              incMs: Math.max(0, Math.round(entry.incMs || 0)),
+            },
+          ]);
+        }
+      }
+      return {
+        driftBankMs: {
+          1: Math.min(MAX_DRIFT_BANK_MS, Math.max(0, Math.round(this.driftBankMs[1] ?? MAX_DRIFT_BANK_MS))),
+          2: Math.min(MAX_DRIFT_BANK_MS, Math.max(0, Math.round(this.driftBankMs[2] ?? MAX_DRIFT_BANK_MS))),
+        },
+        plySnapshots,
+      };
+    }
+
+    restoreAuthorityState(st) {
+      if (!isPlainObject(st)) return;
+      if (isPlainObject(st.driftBankMs)) {
+        for (const seat of [1, 2]) {
+          const v = st.driftBankMs[seat];
+          if (typeof v === 'number' && Number.isFinite(v)) {
+            this.driftBankMs[seat] = Math.min(MAX_DRIFT_BANK_MS, Math.max(0, Math.round(v)));
+          }
+        }
+      }
+      if (Array.isArray(st.plySnapshots)) {
+        this.plySnapshots.clear();
+        const maxRem = this.baseMs > 0 ? this.baseMs + 10800000 : 0;
+        const clampRem = (x) => (this.baseMs > 0 ? Math.min(maxRem, Math.max(0, Math.round(x))) : 0);
+        for (const item of st.plySnapshots) {
+          if (this.plySnapshots.size >= 4096) break;
+          if (!Array.isArray(item) || item.length !== 2) continue;
+          const [ply, entry] = item;
+          if (!Number.isInteger(ply) || ply < 0 || !isPlainObject(entry)) continue;
+          if (typeof entry.rem1 !== 'number' || !Number.isFinite(entry.rem1)) continue;
+          if (typeof entry.rem2 !== 'number' || !Number.isFinite(entry.rem2)) continue;
+          const incSeat = entry.incSeat === 1 || entry.incSeat === 2 ? entry.incSeat : 0;
+          const incMs = (typeof entry.incMs === 'number' && Number.isFinite(entry.incMs))
+            ? Math.min(180000, Math.max(0, Math.round(entry.incMs)))
+            : 0;
+          this.plySnapshots.set(ply, {
+            rem1: clampRem(entry.rem1),
+            rem2: clampRem(entry.rem2),
+            incSeat,
+            incMs,
+          });
+        }
+        if (!this.plySnapshots.has(0)) {
+          this.plySnapshots.set(0, { rem1: this.baseMs, rem2: this.baseMs, incSeat: 0, incMs: 0 });
+        }
+      }
+    }
+
     pauseBetweenAutoPass() {
+      this.autoPassSuspended = true;
       this.turnStartMono = this._nowMono();
       this.turnStartWallMs = this._nowWall();
     }
 
     startTurnFor(nextSeat) {
+      this.autoPassSuspended = false;
       this.activeSeat = nextSeat === 2 ? 2 : 1;
       this.turnStartMono = this._nowMono();
       this.turnStartWallMs = this._nowWall();
@@ -639,17 +729,21 @@
     compensateHostReloadDowntime(downtimeMs) {
       const dt = Math.max(0, Math.round(downtimeMs || 0));
       if (dt > 0) {
-        this.turnStartMono += dt;
-        this.turnStartWallMs += dt;
+        this.turnStartMono = Math.min(this._nowMono(), this.turnStartMono + dt);
+        this.turnStartWallMs = Math.min(this._nowWall(), this.turnStartWallMs + dt);
       }
+    }
+
+    getRemoteFlagGraceMs(rttUs = 100000) {
+      const rttComp = Math.min(1000, Math.max(0, Math.round((rttUs || 0) / 1000)));
+      return Math.min(1000, Math.max(250, Math.round(rttComp * 1.5)));
     }
 
     getAuthoritativeFlagDelayMs(seat, isRemoteSeat, rttUs = 100000) {
       if (!this.isTimed() || !this.running || this.ended) return null;
       const rem = this.getLiveRemainingMs(seat);
       if (!isRemoteSeat) return Math.max(1, rem);
-      const rttMs = Math.min(3000, Math.max(0, Math.round((rttUs || 0) / 1000)));
-      const graceMs = Math.min(1000, Math.max(250, Math.round(rttMs * 1.5)));
+      const graceMs = this.getRemoteFlagGraceMs(rttUs);
       return Math.max(1, rem + graceMs);
     }
 
@@ -702,7 +796,7 @@
 
       let effectiveElapsedMs = hostElapsedMs;
       if (isRemote) {
-        const rttMs = Math.min(3000, Math.max(0, Math.round(rttUs / 1000)));
+        const rttMs = Math.min(1000, Math.max(0, Math.round(rttUs / 1000)));
         const expectedMs = Math.max(0, hostElapsedMs - rttMs);
         const reportedValid = Number.isSafeInteger(opts.reportedElapsedMs) && opts.reportedElapsedMs >= 0;
         const reported = reportedValid ? opts.reportedElapsedMs : hostElapsedMs;
@@ -771,15 +865,8 @@
         if (p > targetPly) this.plySnapshots.delete(p);
       }
       const snapTarget = this.plySnapshots.get(targetPly) || { rem1: this.baseMs, rem2: this.baseMs };
-      const floorMs = targetPly === 0 ? this.baseMs : 1000;
-      this.remainingMs[1] = Math.max(
-        Math.min(floorMs, cur1),
-        Math.min(Math.max(0, cur1 - undoneInc1), snapTarget.rem1)
-      );
-      this.remainingMs[2] = Math.max(
-        Math.min(floorMs, cur2),
-        Math.min(Math.max(0, cur2 - undoneInc2), snapTarget.rem2)
-      );
+      this.remainingMs[1] = Math.min(Math.max(0, cur1 - undoneInc1), snapTarget.rem1);
+      this.remainingMs[2] = Math.min(Math.max(0, cur2 - undoneInc2), snapTarget.rem2);
       const cleanEntry = this.plySnapshots.get(targetPly);
       if (cleanEntry) {
         cleanEntry.incSeat = 0;
@@ -803,6 +890,7 @@
       }
       this.running = false;
       this.ended = true;
+      this.autoPassSuspended = false;
     }
   }
 
@@ -910,8 +998,18 @@
       return { matchChat: mChat, spectatorChat: sChat };
     }
 
-    buildUnlockPayload() {
-      return this.spectatorChat.slice(-SNAPSHOT_CHAT_CAP);
+    buildUnlockPayload(matchId = 0) {
+      const entries = this.spectatorChat.slice(-SNAPSHOT_CHAT_CAP);
+      while (entries.length > 0) {
+        const frame = {
+          type: 'SPECTATOR_CHAT_UNLOCK',
+          matchId,
+          spectatorChat: entries,
+        };
+        if (utf8ByteLength(JSON.stringify(frame)) <= SAFE_FRAME_BUDGET) break;
+        entries.shift();
+      }
+      return entries;
     }
   }
 
@@ -1281,7 +1379,6 @@
   // Transport 2: IrohWasmTransport (//engine/net:bp_iroh_wasm Shared C ABI)
   // ---------------------------------------------------------------------------
   let cachedWasmModPromise = null;
-  let nextWasmPid = 1;
 
   function detectCompanionBaseDir() {
     if (typeof document !== 'undefined') {
@@ -1289,27 +1386,49 @@
       for (let i = scripts.length - 1; i >= 0; i--) {
         const src = scripts[i].getAttribute('src') || '';
         if (src.includes('boardpack_online.js')) {
-          const slash = src.lastIndexOf('/');
-          return slash >= 0 ? src.slice(0, slash + 1) : './';
+          const clean = src.split('#', 1)[0].split('?', 1)[0];
+          const slash = clean.lastIndexOf('/');
+          return slash >= 0 ? clean.slice(0, slash + 1) : './';
         }
       }
     }
     return './';
   }
 
-  function createBpIrohDeferred() {
-    if (!globalThis.__bpIrohPromises) {
-      globalThis.__bpIrohPromises = new Map();
+  function getBpIrohRegistry(mod) {
+    let reg = mod.__bpIrohPromises;
+    if (!reg || !(reg.map instanceof Map)) {
+      reg = { map: new Map(), nextId: 1 };
+      mod.__bpIrohPromises = reg;
     }
-    const id = nextWasmPid++;
-    if (nextWasmPid > 0x7fffffff) nextWasmPid = 1;
-    let resolve, reject;
-    const promise = new Promise((res, rej) => {
-      resolve = res;
-      reject = rej;
+    return reg;
+  }
+
+  function invokeBpAsync(mod, fn) {
+    const reg = getBpIrohRegistry(mod);
+    let id = 0;
+    for (let attempt = 0; attempt < 65536; attempt++) {
+      const cand = reg.nextId++;
+      if (reg.nextId > 0x7fffffff) reg.nextId = 1;
+      if (cand !== 0 && !reg.map.has(cand)) {
+        id = cand;
+        break;
+      }
+    }
+    if (!id) {
+      return Promise.reject(new Error('WASM promise registry exhausted'));
+    }
+    return new Promise((resolve, reject) => {
+      reg.map.set(id, { resolve, reject });
+      try {
+        fn(id);
+      } catch (err) {
+        if (reg.map.has(id)) {
+          reg.map.delete(id);
+          reject(err);
+        }
+      }
     });
-    globalThis.__bpIrohPromises.set(id, { resolve, reject });
-    return { id, promise };
   }
 
   const MAX_WASM_UTF8_BYTES = 16 * 1024 * 1024;
@@ -1338,10 +1457,13 @@
   }
 
   function withWasmBytes(mod, u8, fn) {
-    const bytes = u8 instanceof Uint8Array ? u8 : new Uint8Array(u8);
+    let bytes = u8 instanceof Uint8Array ? u8 : new Uint8Array(u8);
     const len = bytes.byteLength;
     if (!Number.isSafeInteger(len) || len < 0 || len > MAX_WASM_WRITE_BYTES) {
       throw new RangeError(`WASM byte buffer length out of bounds: ${len}`);
+    }
+    if (len > 0 && mod.HEAPU8 && bytes.buffer === mod.HEAPU8.buffer) {
+      bytes = bytes.slice();
     }
     const ptr = len > 0 ? (mod._malloc(len) >>> 0) : 0;
     if (len > 0 && !ptr) {
@@ -1408,7 +1530,14 @@
       const customRelayUrl = opts.customRelayUrl || '';
       const alpn = opts.alpn || ALPN;
       const secretKeyHex = opts.secretKeyHex || '';
-      const enablePkarr = opts.enablePkarr ? 1 : 0;
+      let pkarrFlags;
+      if (opts.pkarrFlags !== undefined) {
+        pkarrFlags = (opts.pkarrFlags | 0) & 3;
+      } else if (opts.enablePkarrPublish !== undefined || opts.enablePkarrResolve !== undefined) {
+        pkarrFlags = (opts.enablePkarrPublish ? 1 : 0) | (opts.enablePkarrResolve ? 2 : 0);
+      } else {
+        pkarrFlags = opts.enablePkarr ? 3 : 0;
+      }
       const minimalNetReport = opts.minimalNetReport ? 1 : 0;
       const enforceV3 = opts.enforceV3 ? 1 : 0;
 
@@ -1416,7 +1545,7 @@
         withWasmUtf8(mod, customRelayUrl, (cuPtr) =>
           withWasmUtf8(mod, alpn, (alPtr) =>
             withWasmUtf8(mod, secretKeyHex, (skPtr) =>
-              mod._bp_iroh_bind(rmPtr, cuPtr, alPtr, skPtr, enablePkarr, minimalNetReport, enforceV3) >>> 0
+              mod._bp_iroh_bind(rmPtr, cuPtr, alPtr, skPtr, pkarrFlags, minimalNetReport, enforceV3) >>> 0
             , /*sensitive=*/ true)
           )
         )
@@ -1432,11 +1561,11 @@
           writeAll: (u8) => {
             if (!handle) return Promise.reject(new Error('Stream destroyed'));
             try {
-              return withWasmBytes(mod, u8, (ptr, len) => {
-                const { id, promise } = createBpIrohDeferred();
-                mod._bp_iroh_stream_write_all(handle, ptr, len, id);
-                return promise;
-              });
+              return withWasmBytes(mod, u8, (ptr, len) =>
+                invokeBpAsync(mod, (id) => {
+                  mod._bp_iroh_stream_write_all(handle, ptr, len, id);
+                })
+              );
             } catch (err) {
               return Promise.reject(err);
             }
@@ -1446,9 +1575,9 @@
             if (!Number.isInteger(numBytes) || numBytes <= 0 || numBytes > MAX_FRAME_BYTES) {
               return Promise.reject(new ProtocolFrameError('FRAME_SIZE', ERR_CODES.FRAME_SIZE, `Invalid readExact(${numBytes})`));
             }
-            const { id, promise } = createBpIrohDeferred();
-            mod._bp_iroh_stream_read_exact(handle, numBytes >>> 0, id);
-            return promise;
+            return invokeBpAsync(mod, (id) => {
+              mod._bp_iroh_stream_read_exact(handle, numBytes >>> 0, id);
+            });
           },
           finish: () => {
             if (!handle) return;
@@ -1489,9 +1618,9 @@
           },
           acceptBi: async () => {
             if (!handle) throw new Error('Connection closed');
-            const { id, promise } = createBpIrohDeferred();
-            mod._bp_iroh_conn_accept_bi(handle, id);
-            const sid = await promise;
+            const sid = await invokeBpAsync(mod, (id) => {
+              mod._bp_iroh_conn_accept_bi(handle, id);
+            });
             return wrapBiStream(sid >>> 0);
           },
           onClosed: () => {
@@ -1499,8 +1628,9 @@
               if (!handle) {
                 onClosedPromise = Promise.resolve('closed');
               } else {
-                const { id, promise } = createBpIrohDeferred();
-                mod._bp_iroh_conn_on_closed(handle, id);
+                const promise = invokeBpAsync(mod, (id) => {
+                  mod._bp_iroh_conn_on_closed(handle, id);
+                });
                 onClosedPromise = promise.then(
                   (reason) => String(reason || 'closed'),
                   (err) => String(err?.message || err || 'closed')
@@ -1513,10 +1643,16 @@
             if (closed || !handle) return;
             closed = true;
             const h = handle;
-            withWasmUtf8(mod, reason, (rPtr) => {
-              mod._bp_iroh_conn_close(h, appCode >>> 0, rPtr);
-            });
-            setTimeout(() => destroyHandle(), 25);
+            const code = appCode >>> 0;
+            try {
+              withWasmUtf8(mod, reason, (rPtr) => {
+                mod._bp_iroh_conn_close(h, code, rPtr);
+              });
+            } catch (_) {
+              try { mod._bp_iroh_conn_close(h, code, 0); } catch (__) {}
+            } finally {
+              setTimeout(() => destroyHandle(), 25);
+            }
           },
           destroy: () => {
             closed = true;
@@ -1527,6 +1663,7 @@
       };
 
       let epId = epHandle;
+      let closePromise = null;
       return {
         id: () => (epId ? readWasmCString(mod, mod._bp_iroh_id(epId)).toLowerCase() : ''),
         secretKeyHex: () => {
@@ -1541,26 +1678,26 @@
         homeRelay: () => (epId ? readWasmCString(mod, mod._bp_iroh_home_relay(epId)) : ''),
         online: () => {
           if (!epId) return Promise.reject(new Error('Endpoint closed'));
-          const { id, promise } = createBpIrohDeferred();
-          mod._bp_iroh_online(epId, id);
-          return promise;
+          return invokeBpAsync(mod, (id) => {
+            mod._bp_iroh_online(epId, id);
+          });
         },
         acceptIncoming: async () => {
           if (!epId) return null;
-          const { id, promise } = createBpIrohDeferred();
-          mod._bp_iroh_accept_incoming(epId, id);
           let incHandle;
           try {
-            incHandle = (await promise) >>> 0;
+            incHandle = (await invokeBpAsync(mod, (id) => {
+              mod._bp_iroh_accept_incoming(epId, id);
+            })) >>> 0;
           } catch (_) {
             return null;
           }
           if (!incHandle) return null;
           return {
             accept: async () => {
-              const d = createBpIrohDeferred();
-              mod._bp_iroh_incoming_accept(incHandle, d.id);
-              const cid = await d.promise;
+              const cid = await invokeBpAsync(mod, (id) => {
+                mod._bp_iroh_incoming_accept(incHandle, id);
+              });
               return wrapConn(cid >>> 0);
             },
             refuse: (reason = 'refused') => {
@@ -1572,25 +1709,30 @@
         },
         connect: async (peerIdHex, relayUrl, connectAlpn = ALPN) => {
           if (!epId) throw new Error('Endpoint closed');
-          const promise = withWasmUtf8(mod, peerIdHex, (pPtr) =>
+          const cid = await withWasmUtf8(mod, peerIdHex, (pPtr) =>
             withWasmUtf8(mod, relayUrl || '', (rPtr) =>
-              withWasmUtf8(mod, connectAlpn, (aPtr) => {
-                const { id, promise: p } = createBpIrohDeferred();
-                mod._bp_iroh_connect(epId, pPtr, rPtr, aPtr, id);
-                return p;
-              })
+              withWasmUtf8(mod, connectAlpn, (aPtr) =>
+                invokeBpAsync(mod, (id) => {
+                  mod._bp_iroh_connect(epId, pPtr, rPtr, aPtr, id);
+                })
+              )
             )
           );
-          const cid = await promise;
           return wrapConn(cid >>> 0);
         },
-        close: async () => {
-          if (!epId) return;
-          const h = epId;
-          epId = 0;
-          const { id, promise } = createBpIrohDeferred();
-          mod._bp_iroh_close(h, id);
-          await promise;
+        close: () => {
+          if (!closePromise) {
+            if (!epId) {
+              closePromise = Promise.resolve();
+            } else {
+              const h = epId;
+              epId = 0;
+              closePromise = invokeBpAsync(mod, (id) => {
+                mod._bp_iroh_close(h, id);
+              });
+            }
+          }
+          return closePromise;
         },
       };
     }
@@ -1606,33 +1748,49 @@
       this._maxBytes = opts.maxBytes || 0;
       this._onOverflow = opts.onOverflow || null;
       this._queue = [];
+      this._tagCounts = new Map();
       this._queuedBytes = 0;
       this._pumping = false;
       this._closed = false;
     }
 
-    enqueue(msgObj) {
+    hasTag(tag) {
+      return (this._tagCounts.get(tag) || 0) > 0;
+    }
+
+    enqueueEncoded(frame, tag = null) {
       if (this._closed) return false;
-      const frame = encodeFrame(msgObj);
+      if (!(frame instanceof Uint8Array)) {
+        throw new TypeError('enqueueEncoded expects a Uint8Array frame');
+      }
       if (
         (this._maxFrames > 0 && this._queue.length >= this._maxFrames) ||
         (this._maxBytes > 0 && this._queuedBytes + frame.byteLength > this._maxBytes)
       ) {
         this._closed = true;
         this._queue.length = 0;
+        this._tagCounts.clear();
         this._queuedBytes = 0;
         if (this._onOverflow) this._onOverflow();
         return false;
       }
-      this._queue.push(frame);
+      this._queue.push({ frame, tag });
+      if (tag) this._tagCounts.set(tag, (this._tagCounts.get(tag) || 0) + 1);
       this._queuedBytes += frame.byteLength;
       this._pump();
       return true;
     }
 
+    enqueue(msgObj, tag = null) {
+      if (this._closed) return false;
+      const frame = encodeFrame(msgObj);
+      return this.enqueueEncoded(frame, tag);
+    }
+
     close() {
       this._closed = true;
       this._queue.length = 0;
+      this._tagCounts.clear();
       this._queuedBytes = 0;
     }
 
@@ -1641,13 +1799,19 @@
       this._pumping = true;
       try {
         while (!this._closed && this._queue.length > 0) {
-          const frame = this._queue.shift();
-          this._queuedBytes -= frame.byteLength;
-          await this._stream.writeAll(frame);
+          const item = this._queue.shift();
+          this._queuedBytes -= item.frame.byteLength;
+          if (item.tag) {
+            const c = (this._tagCounts.get(item.tag) || 1) - 1;
+            if (c <= 0) this._tagCounts.delete(item.tag);
+            else this._tagCounts.set(item.tag, c);
+          }
+          await this._stream.writeAll(item.frame);
         }
       } catch (_) {
         this._closed = true;
         this._queue.length = 0;
+        this._tagCounts.clear();
         this._queuedBytes = 0;
       } finally {
         this._pumping = false;
@@ -1689,7 +1853,9 @@
       this.endpoint = null;
       this.ticket = '';
       this.relayInfo = null;
+      this.enablePkarr = Boolean(cfg.enablePkarr);
       this.closed = false;
+      this._startGen = 0;
 
       this.guestSessionToken = cfg.guestSessionToken || null;
       this.guestEndpointId = cfg.guestEndpointId || null;
@@ -1712,26 +1878,39 @@
     }
 
     async start(bindOpts = {}) {
-      this.endpoint = await this.transport.bind({
+      const gen = ++this._startGen;
+      const ep = await this.transport.bind({
         relayMode: bindOpts.relayMode || 'default',
         customRelayUrl: bindOpts.customRelayUrl || '',
         alpn: ALPN,
         secretKeyHex: bindOpts.secretKeyHex || '',
-        enablePkarr: Boolean(bindOpts.enablePkarr),
+        enablePkarrPublish: Boolean(bindOpts.enablePkarr),
+        enablePkarrResolve: false,
         minimalNetReport: false,
         enforceV3: Boolean(bindOpts.enforceV3),
       });
-      await this.endpoint.online();
+      if (this.closed || this._startGen !== gen) {
+        try { await ep.close(); } catch (_) {}
+        throw new Error('Room start superseded or closed');
+      }
+      this.endpoint = ep;
+      await ep.online();
+      if (this.closed || this._startGen !== gen || this.endpoint !== ep) {
+        if (this.endpoint === ep) this.endpoint = null;
+        try { await ep.close(); } catch (_) {}
+        throw new Error('Room start superseded or closed');
+      }
       const relayRaw = this.endpoint.homeRelay() || bindOpts.customRelayUrl || OFFICIAL_N0_RELAYS[0].url;
       const rv = validateRelayUrl(relayRaw);
       const effectiveRelay = rv.ok ? rv.canonicalUrl : OFFICIAL_N0_RELAYS[0].url;
       this.relayInfo = rv.ok ? rv : validateRelayUrl(OFFICIAL_N0_RELAYS[0].url);
+      this.enablePkarr = Boolean(this.relayInfo.isOfficialN0 && bindOpts.enablePkarr);
 
       this.ticket = encodeTicket({
         g: this.gameId,
         id: this.endpoint.id(),
         r: effectiveRelay,
-        pk: this.relayInfo.isOfficialN0 ? 1 : 0,
+        pk: this.enablePkarr ? 1 : 0,
         host: this.hostName,
         pol: this.policy,
         spec: this.allowSpectators ? 1 : 0,
@@ -1758,14 +1937,19 @@
       this.stateEpoch = saved.stateEpoch || 0;
       this.matchEnded = Boolean(saved.matchEnded);
       this.endInfo = saved.endInfo || null;
+      if (typeof saved.enablePkarr === 'boolean') {
+        this.enablePkarr = saved.enablePkarr;
+      }
       this.guestSessionToken = saved.guestSessionToken || null;
       this.guestEndpointId = saved.guestEndpointId || null;
       this.guestProfile = saved.guestProfile || null;
       if (saved.clocksSnap) {
         this.clocks.loadFromWireSnapshot(saved.clocksSnap);
-        if (saved.lastCheckpointWallMs) {
-          const downtime = Math.max(0, Date.now() - saved.lastCheckpointWallMs);
-          this.clocks.compensateHostReloadDowntime(downtime);
+        if (saved.clockAuthority) {
+          this.clocks.restoreAuthorityState(saved.clockAuthority);
+        }
+        if (this.matchEnded) {
+          this.clocks.stop();
         }
       }
       this.chat.loadPersisted(saved.matchChat, saved.spectatorChat);
@@ -1781,6 +1965,7 @@
         secretKeyHex: this.endpoint.secretKeyHex(),
         relayUrl: this.relayInfo?.canonicalUrl || '',
         isOfficialN0: Boolean(this.relayInfo?.isOfficialN0),
+        enablePkarr: Boolean(this.enablePkarr),
         hostName: this.hostName,
         hostSeat: this.hostSeat,
         hostSeatType: this.hostSeatType,
@@ -1798,6 +1983,7 @@
         moveHistory: this.boardDriver.getMoveHistory().slice(),
         stateHash: this.boardDriver.getStateHash(),
         clocksSnap: this.clocks.snapshot(),
+        clockAuthority: this.clocks.exportAuthorityState(),
         lastCheckpointWallMs: Date.now(),
         matchChat: this.chat.matchChat.slice(-SNAPSHOT_CHAT_CAP),
         spectatorChat: this.chat.spectatorChat.slice(-SNAPSHOT_CHAT_CAP),
@@ -1808,7 +1994,7 @@
       this.onEvent({ type: 'PERSIST_STATE' });
     }
 
-    buildSeatsDescriptor() {
+    buildSeatsDescriptor(overrides = null) {
       const hostDesc = {
         seat: this.hostSeat,
         name: this.hostName,
@@ -1816,13 +2002,15 @@
         badge: badgeForSeatType(this.hostSeatType),
         connected: true,
       };
-      const guestDesc = this.guestProfile
+      const effGuestProfile = overrides && overrides.guestProfile !== undefined ? overrides.guestProfile : this.guestProfile;
+      const effGuestConnected = overrides && overrides.guestConnected !== undefined ? Boolean(overrides.guestConnected) : Boolean(this.guestPeer);
+      const guestDesc = effGuestProfile
         ? {
             seat: this.guestSeat,
-            name: this.guestProfile.name,
-            seatType: this.guestProfile.seatType,
-            badge: badgeForSeatType(this.guestProfile.seatType),
-            connected: Boolean(this.guestPeer),
+            name: effGuestProfile.name,
+            seatType: effGuestProfile.seatType,
+            badge: badgeForSeatType(effGuestProfile.seatType),
+            connected: effGuestConnected,
           }
         : {
             seat: this.guestSeat,
@@ -1834,10 +2022,16 @@
       return this.hostSeat === 1 ? { 1: hostDesc, 2: guestDesc } : { 1: guestDesc, 2: hostDesc };
     }
 
-    buildRoomSnapshot(forRole, assignedSeat, includeSessionToken = false) {
+    buildRoomSnapshot(forRole, assignedSeat, includeSessionToken = false, overrides = null) {
       const st = this.boardDriver.getState();
       const hist = this.boardDriver.getMoveHistory();
       const chatSnap = this.chat.buildSnapshotForRole(forRole, this.matchEnded);
+      const specCount = overrides && Number.isInteger(overrides.spectatorCount)
+        ? overrides.spectatorCount
+        : this.spectators.size;
+      const sessToken = overrides && overrides.sessionToken !== undefined
+        ? overrides.sessionToken
+        : this.guestSessionToken;
       const snap = {
         type: 'ROOM_SNAPSHOT',
         proto: PROTO_VERSION,
@@ -1851,9 +2045,9 @@
         policy: this.policy,
         allowSpectators: this.allowSpectators,
         allowAiSeats: this.allowAiSeats,
-        spectatorCount: this.spectators.size,
+        spectatorCount: specCount,
         clockCfg: this.clockCfg,
-        seats: this.buildSeatsDescriptor(),
+        seats: this.buildSeatsDescriptor(overrides),
         ply: hist.length,
         turn: st.turn,
         moveHistory: hist.map((h) => ({ moveId: h.moveId, side: h.side, notation: h.notation })),
@@ -1864,8 +2058,18 @@
         matchChat: chatSnap.matchChat,
         spectatorChat: chatSnap.spectatorChat,
       };
-      if (includeSessionToken && forRole === 'player' && this.guestSessionToken) {
-        snap.sessionToken = this.guestSessionToken;
+      if (includeSessionToken && forRole === 'player' && sessToken) {
+        snap.sessionToken = sessToken;
+      }
+      while (
+        utf8ByteLength(JSON.stringify(snap)) > SAFE_FRAME_BUDGET &&
+        (snap.spectatorChat.length > 0 || snap.matchChat.length > 0)
+      ) {
+        if (snap.spectatorChat.length > 0) {
+          snap.spectatorChat.shift();
+        } else {
+          snap.matchChat.shift();
+        }
       }
       return snap;
     }
@@ -1947,9 +2151,13 @@
         return;
       }
 
-      const specId = this._nextSpecId++;
-      const name = sanitizeDisplayName(hello.name, `Spectator ${specId}`);
+      const name = sanitizeDisplayName(hello.name, `Spectator ${this._nextSpecId}`);
+      const snap = this.buildRoomSnapshot('spectator', 0, false, {
+        spectatorCount: this.spectators.size + 1,
+      });
+      const snapFrame = encodeFrame(snap);
 
+      const specId = this._nextSpecId++;
       // Synchronous snapshot + FIFO queue registration in the SAME JS turn (zero await gap!)
       const out = new OutboundStreamQueue(stream, {
         maxFrames: MAX_SPECTATOR_QUEUE_FRAMES,
@@ -1958,16 +2166,18 @@
           this._removeSpectator(specId, ERR_CODES.SLOW_SPECTATOR, 'ERR_SLOW_SPECTATOR');
         },
       });
-      const specPeer = { id: specId, name, conn, stream, out };
+      const specPeer = { id: specId, name, conn, stream, out, _lastSnapReqMs: 0 };
       this.spectators.set(specId, specPeer);
-      const snap = this.buildRoomSnapshot('spectator', 0, false);
-      out.enqueue(snap);
+      out.enqueueEncoded(snapFrame, 'snapshot');
 
       this._broadcastRoomMeta();
       this.onEvent({ type: 'SPECTATOR_JOINED', spectatorCount: this.spectators.size, name });
 
       conn.onClosed().then(() => this._removeSpectator(specId, 0, 'closed'));
-      this._readPeerLoop('spectator', specPeer).catch(() => this._removeSpectator(specId, 0, 'read_err'));
+      this._readPeerLoop('spectator', specPeer).then(
+        () => this._removeSpectator(specId, 0, 'stream_closed'),
+        () => this._removeSpectator(specId, 0, 'read_err')
+      );
     }
 
     _removeSpectator(specId, appCode, reason) {
@@ -1985,6 +2195,31 @@
         this._broadcastRoomMeta();
         this.onEvent({ type: 'SPECTATOR_LEFT', spectatorCount: this.spectators.size, name: sp.name });
       }
+    }
+
+    _disconnectGuestPeer(seq, appCode, reason) {
+      if (!this.guestPeer || this.guestPeer.connSeq !== seq) return;
+      const gp = this.guestPeer;
+      this.guestPeer = null;
+      gp.out.close();
+      try { gp.stream.destroy(); } catch (_) {}
+      try {
+        gp.conn.close(appCode ? (appCode >>> 0) : 0, reason || 'stream_closed');
+      } catch (_) {}
+      if (!this.closed) {
+        this._broadcastRoomMeta();
+        this.onEvent({ type: 'GUEST_DISCONNECTED', seats: this.buildSeatsDescriptor() });
+      }
+    }
+
+    _enqueueSnapshotForPeer(role, peer) {
+      const now = Date.now();
+      if (peer.out.hasTag('snapshot') || (now - (peer._lastSnapReqMs || 0) < REQ_SNAPSHOT_COOLDOWN_MS)) {
+        return;
+      }
+      peer._lastSnapReqMs = now;
+      const snap = this.buildRoomSnapshot(role, role === 'player' ? this.guestSeat : 0, false);
+      peer.out.enqueue(snap, 'snapshot');
     }
 
     async _attachPlayer(conn, stream, hello) {
@@ -2006,39 +2241,57 @@
         return;
       }
 
+      const nextToken = isReconnecting ? this.guestSessionToken : randomHex(16);
+      const nextEndpointId = isReconnecting ? this.guestEndpointId : conn.remoteId();
+      let nextProfile;
       if (!isReconnecting) {
-        this.guestSessionToken = randomHex(16);
-        this.guestEndpointId = conn.remoteId();
-        this.guestProfile = {
+        nextProfile = {
           name: sanitizeDisplayName(hello.name, 'Challenger'),
           seatType: reqSeatType,
         };
       } else {
         // Lock seatType mid-match; allow updating only at ply === 0
         const plyNow = this.boardDriver.getMoveHistory().length;
-        if (plyNow === 0 && !this.matchEnded) {
-          this.guestProfile.seatType = reqSeatType;
-        }
-        if (hello.name) {
-          this.guestProfile.name = sanitizeDisplayName(hello.name, this.guestProfile.name);
-        }
-        // Evict older dangling/duplicated-tab connection with ERR_SESSION_SUPERSEDED (4005)
-        if (this.guestPeer) {
-          const oldPeer = this.guestPeer;
-          this.guestPeer = null;
-          oldPeer.out.close();
-          try { oldPeer.stream.destroy(); } catch (_) {}
-          try { oldPeer.conn.close(ERR_CODES.SESSION_SUPERSEDED, 'ERR_SESSION_SUPERSEDED'); } catch (_) {}
-        }
+        const curSeatType = this.guestProfile?.seatType || 'human';
+        const curName = this.guestProfile?.name || 'Challenger';
+        nextProfile = {
+          name: (typeof hello.name === 'string' && hello.name) ? sanitizeDisplayName(hello.name, curName) : curName,
+          seatType: (plyNow === 0 && !this.matchEnded) ? reqSeatType : curSeatType,
+        };
       }
 
-      const mySeq = ++this._connSeq;
-      const out = new OutboundStreamQueue(stream);
-      const peer = { conn, stream, out, connSeq: mySeq };
-      this.guestPeer = peer;
+      // Build and pre-encode initial snapshot BEFORE mutating host seat state or evicting oldPeer
+      const snap = this.buildRoomSnapshot('player', this.guestSeat, true, {
+        sessionToken: nextToken,
+        guestProfile: nextProfile,
+        guestConnected: true,
+      });
+      const snapFrame = encodeFrame(snap);
 
-      const snap = this.buildRoomSnapshot('player', this.guestSeat, true);
-      out.enqueue(snap);
+      if (isReconnecting && this.guestPeer) {
+        // Evict older dangling/duplicated-tab connection with ERR_SESSION_SUPERSEDED (4005)
+        const oldPeer = this.guestPeer;
+        this.guestPeer = null;
+        oldPeer.out.close();
+        try { oldPeer.stream.destroy(); } catch (_) {}
+        try { oldPeer.conn.close(ERR_CODES.SESSION_SUPERSEDED, 'ERR_SESSION_SUPERSEDED'); } catch (_) {}
+      }
+
+      this.guestSessionToken = nextToken;
+      this.guestEndpointId = nextEndpointId;
+      this.guestProfile = nextProfile;
+
+      const mySeq = ++this._connSeq;
+      const out = new OutboundStreamQueue(stream, {
+        maxFrames: MAX_PLAYER_QUEUE_FRAMES,
+        maxBytes: MAX_PLAYER_QUEUE_BYTES,
+        onOverflow: () => {
+          this._disconnectGuestPeer(mySeq, ERR_CODES.RATE_LIMIT, 'ERR_WRITE_QUEUE_OVERFLOW');
+        },
+      });
+      const peer = { conn, stream, out, connSeq: mySeq, _lastSnapReqMs: 0 };
+      this.guestPeer = peer;
+      out.enqueueEncoded(snapFrame, 'snapshot');
 
       this._broadcastRoomMeta();
       this._rescheduleTimers();
@@ -2049,33 +2302,19 @@
       });
 
       conn.onClosed().then(() => {
-        if (this.guestPeer && this.guestPeer.connSeq === mySeq) {
-          this.guestPeer.out.close();
-          try { this.guestPeer.stream.destroy(); } catch (_) {}
-          try { this.guestPeer.conn.destroy(); } catch (_) {}
-          this.guestPeer = null;
-          if (!this.closed) {
-            this._broadcastRoomMeta();
-            this.onEvent({ type: 'GUEST_DISCONNECTED', seats: this.buildSeatsDescriptor() });
-          }
-        }
+        this._disconnectGuestPeer(mySeq, 0, 'closed');
       });
 
-      this._readPeerLoop('player', peer).catch((err) => {
-        if (this.guestPeer && this.guestPeer.connSeq === mySeq) {
+      this._readPeerLoop('player', peer).then(
+        () => {
+          this._disconnectGuestPeer(mySeq, 0, 'stream_closed');
+        },
+        (err) => {
           const code = err instanceof ProtocolFrameError ? err.appCode : 0;
-          this.guestPeer.out.close();
-          try { this.guestPeer.stream.destroy(); } catch (_) {}
-          if (code) {
-            try { this.guestPeer.conn.close(code, err.code || 'protocol_error'); } catch (_) {}
-          }
-          this.guestPeer = null;
-          if (!this.closed) {
-            this._broadcastRoomMeta();
-            this.onEvent({ type: 'GUEST_DISCONNECTED', seats: this.buildSeatsDescriptor() });
-          }
+          const reason = code ? (err.code || 'protocol_error') : 'stream_closed';
+          this._disconnectGuestPeer(mySeq, code, reason);
         }
-      });
+      );
     }
 
     async _readPeerLoop(role, peer) {
@@ -2123,7 +2362,7 @@
         }
         this._fanOutChat(res);
       } else if (msg.type === 'REQ_SNAPSHOT') {
-        specPeer.out.enqueue(this.buildRoomSnapshot('spectator', 0, false));
+        this._enqueueSnapshotForPeer('spectator', specPeer);
       } else {
         specPeer.out.enqueue({ type: 'ERROR', code: 'SPECTATOR_READONLY', message: 'Spectators cannot send match control frames.', fatal: false });
       }
@@ -2151,10 +2390,14 @@
           this._processTakebackResponse(this.guestSeat, msg);
           break;
         case 'REMATCH_OFFER':
-          this._processRematchOffer(this.guestSeat, Boolean(msg.swapSides));
+          if (msg.matchId === this.matchId && typeof msg.swapSides === 'boolean') {
+            this._processRematchOffer(this.guestSeat, msg.swapSides);
+          }
           break;
         case 'REMATCH_RESPONSE':
-          this._processRematchResponse(this.guestSeat, Boolean(msg.accept));
+          if (msg.matchId === this.matchId && typeof msg.accept === 'boolean') {
+            this._processRematchResponse(this.guestSeat, msg.accept);
+          }
           break;
         case 'CHAT':
           this.sendChatFromSeat(
@@ -2165,7 +2408,7 @@
           );
           break;
         case 'REQ_SNAPSHOT':
-          peer.out.enqueue(this.buildRoomSnapshot('player', this.guestSeat, false));
+          this._enqueueSnapshotForPeer('player', peer);
           break;
         default:
           peer.out.enqueue({ type: 'ERROR', code: 'UNKNOWN_FRAME', message: 'Unrecognized frame type.', fatal: false });
@@ -2276,15 +2519,10 @@
 
       // Handle early Othello autoPass (-1) sent by a native bot while Host's 380ms timer is pending
       const isOthelloAutoPass = Boolean(stBefore.autoPass && msg.moveId === -1);
-      if (isOthelloAutoPass && this._autoPassTimer) {
-        clearTimeout(this._autoPassTimer);
-        this._autoPassTimer = null;
-        this._autoPassTargetPly = -1;
-      }
 
       if (
-        (msg.matchId !== undefined && msg.matchId !== this.matchId) ||
-        (msg.stateEpoch !== undefined && msg.stateEpoch !== this.stateEpoch) ||
+        msg.matchId !== this.matchId ||
+        msg.stateEpoch !== this.stateEpoch ||
         msg.ply !== nextPly ||
         stBefore.turn !== seat
       ) {
@@ -2360,6 +2598,12 @@
         return { ok: false, reason: 'APPLY_FAILED' };
       }
 
+      if (isOthelloAutoPass && this._autoPassTimer) {
+        clearTimeout(this._autoPassTimer);
+        this._autoPassTimer = null;
+        this._autoPassTargetPly = -1;
+      }
+
       const stAfter = this.boardDriver.getState();
       const newHash = this.boardDriver.getStateHash();
 
@@ -2400,7 +2644,6 @@
                 ...resyncSnap,
                 type: 'DESYNC_RESYNC',
                 reason: 'STATE_HASH_MISMATCH',
-                snapshot: resyncSnap,
               });
             }
           }
@@ -2524,7 +2767,7 @@
     }
 
     _processResign(resigningSeat, matchId) {
-      if (this.matchEnded || (matchId !== undefined && matchId !== this.matchId)) return;
+      if (this.matchEnded || matchId !== this.matchId) return;
       if (!this.guestProfile) return;
       const winner = 3 - resigningSeat;
       const resignName = resigningSeat === this.hostSeat ? this.hostName : (this.guestProfile?.name || 'Opponent');
@@ -2539,7 +2782,7 @@
 
     _processDrawOffer(bySeat, matchId) {
       if (this.matchEnded || !this.guestProfile) return { ok: false, reason: 'NOT_LIVE' };
-      if (matchId !== undefined && matchId !== this.matchId) return { ok: false, reason: 'STALE_MATCH' };
+      if (matchId !== this.matchId) return { ok: false, reason: 'STALE_MATCH' };
       const curPly = this.boardDriver.getMoveHistory().length;
 
       // If opponent already has an open draw offer at this ply, crossing draw offers auto-agree!
@@ -2581,7 +2824,9 @@
     _processDrawResponse(bySeat, msg) {
       if (this.matchEnded || !this.pendingDraw) return;
       if (this.pendingDraw.bySeat === bySeat) return;
-      if (msg.offerId && msg.offerId !== this.pendingDraw.offerId) return;
+      if (!msg || msg.matchId !== this.matchId) return;
+      if (typeof msg.offerId !== 'string' || !msg.offerId || msg.offerId !== this.pendingDraw.offerId) return;
+      if (typeof msg.accept !== 'boolean') return;
       const curPly = this.boardDriver.getMoveHistory().length;
       if (this.pendingDraw.atPly !== curPly) {
         this._clearPendingDraw('expired_by_move');
@@ -2618,7 +2863,7 @@
 
     _processTakebackRequest(bySeat, msg) {
       if (this.matchEnded || !this.guestProfile) return { ok: false, reason: 'NOT_LIVE' };
-      if (msg.matchId !== undefined && msg.matchId !== this.matchId) return { ok: false, reason: 'STALE_MATCH' };
+      if (!msg || msg.matchId !== this.matchId) return { ok: false, reason: 'STALE_MATCH' };
       if (this.pendingTakeback) return { ok: false, reason: 'TAKEBACK_ALREADY_PENDING' };
 
       const hist = this.boardDriver.getMoveHistory();
@@ -2654,7 +2899,9 @@
     _processTakebackResponse(bySeat, msg) {
       if (this.matchEnded || !this.pendingTakeback) return;
       if (this.pendingTakeback.bySeat === bySeat) return;
-      if (msg.reqId && msg.reqId !== this.pendingTakeback.reqId) return;
+      if (!msg || msg.matchId !== this.matchId) return;
+      if (typeof msg.reqId !== 'string' || !msg.reqId || msg.reqId !== this.pendingTakeback.reqId) return;
+      if (typeof msg.accept !== 'boolean') return;
 
       const hist = this.boardDriver.getMoveHistory();
       const req = this.pendingTakeback;
@@ -2747,7 +2994,7 @@
         const unlockFrame = {
           type: 'SPECTATOR_CHAT_UNLOCK',
           matchId: this.matchId,
-          spectatorChat: this.chat.buildUnlockPayload(),
+          spectatorChat: this.chat.buildUnlockPayload(this.matchId),
         };
         if (this.guestPeer) this.guestPeer.out.enqueue(unlockFrame);
         this.onEvent(unlockFrame);
@@ -2874,12 +3121,12 @@
     }
 
     checkAuthoritativeClockNow() {
-      if (this.closed || this.matchEnded || !this.clocks.isTimed() || !this.clocks.running) return;
+      if (this.closed || this.matchEnded || !this.clocks.isTimed() || !this.clocks.running || this.clocks.autoPassSuspended) return;
       const active = this.clocks.activeSeat;
       const isRemote = active === this.guestSeat;
       const rttUs = isRemote && this.guestPeer ? this.guestPeer.conn.rttUs() : 0;
       const delay = this.clocks.getAuthoritativeFlagDelayMs(active, isRemote, rttUs);
-      const rttGrace = isRemote ? Math.min(1000, Math.max(250, Math.round((rttUs / 1000) * 1.5))) : 0;
+      const rttGrace = isRemote ? this.clocks.getRemoteFlagGraceMs(rttUs) : 0;
       const elapsed = this.clocks.getCurrentTurnElapsedMs();
       if (elapsed >= (this.clocks.remainingMs[active] + rttGrace)) {
         this.clocks.remainingMs[active] = 0;
@@ -2934,6 +3181,7 @@
     async close() {
       if (this.closed) return;
       this.closed = true;
+      this._startGen++;
       this._clearTurnTimers();
       if (this.pendingTakeback) { clearTimeout(this.pendingTakeback.timer); this.pendingTakeback = null; }
       if (this.pendingDraw) { clearTimeout(this.pendingDraw.timer); this.pendingDraw = null; }
@@ -2995,47 +3243,104 @@
       this.spectatorChat = [];
 
       this.pendingUnackedMove = null; // { matchId, stateEpoch, ply, moveId, stateHash, turnElapsedMs, clockRemainingMs }
+      this.helloTimeoutMs = cfg.helloTimeoutMs || CLIENT_HELLO_TIMEOUT_MS;
+      this._connectGen = 0;
+      this._hasInitialSnapshot = false;
+      this._snapshotReqInFlight = false;
       this._reconnectTimer = null;
       this._reconnectAttempts = 0;
     }
 
+    _clearReconnectTimer() {
+      if (this._reconnectTimer) {
+        clearTimeout(this._reconnectTimer);
+        this._reconnectTimer = null;
+      }
+    }
+
+    _requestSnapshot() {
+      if (this.closed || !this.out || this._snapshotReqInFlight) return false;
+      const ok = this.out.enqueue({ type: 'REQ_SNAPSHOT' });
+      if (ok) this._snapshotReqInFlight = true;
+      return ok;
+    }
+
     async connect() {
+      const gen = ++this._connectGen;
+      this._clearReconnectTimer();
       this.superseded = false;
       // Privacy invariant: for non-n0 custom relays, force Preset::Empty + enablePkarr=false + minimalNetReport=true
       // so zero Pkarr or fetch('/ping') redirect requests ever fire!
-      this.endpoint = await this.transport.bind({
+      const ep = await this.transport.bind({
         relayMode: 'custom',
         customRelayUrl: this.ticket.relayUrl,
         alpn: ALPN,
         secretKeyHex: this.secretKeyHex,
-        enablePkarr: false,
+        enablePkarrPublish: false,
+        enablePkarrResolve: false,
         minimalNetReport: true,
         enforceV3: Boolean(this.ticket.isOfficialN0),
       });
+      if (this.closed || this.superseded || this._connectGen !== gen) {
+        try { await ep.close(); } catch (_) {}
+        const e = new Error('Connection closed or superseded');
+        e.stale = true;
+        throw e;
+      }
+      this.endpoint = ep;
       this.secretKeyHex = this.endpoint.secretKeyHex();
 
-      await this._dialHost(this.ticket.relayUrl);
+      await this._dialHost(this.ticket.relayUrl, gen);
     }
 
-    async _dialHost(relayUrl) {
+    async _dialHost(relayUrl, genOverride) {
+      const gen = genOverride !== undefined ? genOverride : ++this._connectGen;
+      this._clearReconnectTimer();
+      const isStale = () => this.closed || this.superseded || this._connectGen !== gen;
+      const makeStaleError = () => {
+        const e = new Error('Connection closed or superseded');
+        e.stale = true;
+        return e;
+      };
+      if (isStale() || !this.endpoint) throw makeStaleError();
+
       let conn;
       try {
         conn = await this.endpoint.connect(this.ticket.endpointId, relayUrl, ALPN);
+        if (isStale()) {
+          try { conn.close(0, 'stale_connect'); } catch (_) {}
+          throw makeStaleError();
+        }
       } catch (err) {
-        // Optional Pkarr fallback ONLY if ticket is official n0 with pk=1
+        if (err?.stale || isStale()) throw (err?.stale ? err : makeStaleError());
+        // Optional Pkarr fallback ONLY if ticket is official n0 with pk=1 (resolve-only, minimal net report)
         if (this.ticket.isOfficialN0 && this.ticket.enablePkarr && relayUrl) {
-          await this.endpoint.close();
-          this.endpoint = await this.transport.bind({
-            relayMode: this.ticket.isStagingN0 ? 'staging' : 'default',
-            customRelayUrl: '',
+          const oldEp = this.endpoint;
+          this.endpoint = null;
+          if (oldEp) {
+            try { await oldEp.close(); } catch (_) {}
+          }
+          if (isStale()) throw makeStaleError();
+          const nextEp = await this.transport.bind({
+            relayMode: 'custom',
+            customRelayUrl: this.ticket.relayUrl,
             alpn: ALPN,
             secretKeyHex: this.secretKeyHex,
-            enablePkarr: true,
-            minimalNetReport: false,
+            enablePkarrPublish: false,
+            enablePkarrResolve: true,
+            minimalNetReport: true,
             enforceV3: true,
           });
-          await this.endpoint.online();
+          if (isStale()) {
+            try { await nextEp.close(); } catch (_) {}
+            throw makeStaleError();
+          }
+          this.endpoint = nextEp;
           conn = await this.endpoint.connect(this.ticket.endpointId, '', ALPN);
+          if (isStale()) {
+            try { conn.close(0, 'stale_connect'); } catch (_) {}
+            throw makeStaleError();
+          }
         } else {
           throw err;
         }
@@ -3046,25 +3351,86 @@
         throw new Error('Remote EndpointId did not match ticket');
       }
 
-      const stream = await conn.openBi();
-      const out = new OutboundStreamQueue(stream);
-      const helloFrame = {
-        type: 'HELLO',
-        proto: PROTO_VERSION,
-        gameId: this.ticket.gameId,
-        R: this.ticket.gameInfo.R,
-        C: this.ticket.gameInfo.C,
-        role: this.role,
-        seatType: this.seatType,
-        name: this.displayName,
-      };
-      if (this.role === 'player' && this.resumeToken) {
-        helloFrame.resumeToken = this.resumeToken;
-      }
-      out.enqueue(helloFrame);
+      let stream = null;
+      let out = null;
+      let firstMsg = null;
+      let helloTimedOut = false;
+      const timeoutListeners = [];
+      const helloTimer = setTimeout(() => {
+        helloTimedOut = true;
+        try { if (stream) stream.destroy(); } catch (_) {}
+        try { conn.close(ERR_CODES.HELLO_TIMEOUT, 'HELLO timeout'); } catch (_) {}
+        while (timeoutListeners.length > 0) timeoutListeners.shift()();
+      }, this.helloTimeoutMs);
+      const raceHello = (p) => new Promise((resolve, reject) => {
+        const timeoutErr = () => new Error('Host handshake timed out waiting for ROOM_SNAPSHOT');
+        if (helloTimedOut) { reject(timeoutErr()); return; }
+        const onTimeout = () => reject(timeoutErr());
+        timeoutListeners.push(onTimeout);
+        Promise.resolve(p).then(
+          (val) => {
+            const idx = timeoutListeners.indexOf(onTimeout);
+            if (idx >= 0) timeoutListeners.splice(idx, 1);
+            if (helloTimedOut) reject(timeoutErr());
+            else resolve(val);
+          },
+          (err) => {
+            const idx = timeoutListeners.indexOf(onTimeout);
+            if (idx >= 0) timeoutListeners.splice(idx, 1);
+            if (helloTimedOut) reject(timeoutErr());
+            else reject(err);
+          }
+        );
+      });
 
-      const firstMsg = await readNextFrame(stream);
+      try {
+        stream = await raceHello(conn.openBi());
+        if (isStale()) {
+          try { stream.destroy(); } catch (_) {}
+          try { conn.close(0, 'stale_connect'); } catch (_) {}
+          throw makeStaleError();
+        }
+        out = new OutboundStreamQueue(stream, {
+          maxFrames: MAX_PLAYER_QUEUE_FRAMES,
+          maxBytes: MAX_PLAYER_QUEUE_BYTES,
+          onOverflow: () => {
+            this._handleDisconnect('ERR_WRITE_QUEUE_OVERFLOW', conn);
+          },
+        });
+        const helloFrame = {
+          type: 'HELLO',
+          proto: PROTO_VERSION,
+          gameId: this.ticket.gameId,
+          R: this.ticket.gameInfo.R,
+          C: this.ticket.gameInfo.C,
+          role: this.role,
+          seatType: this.seatType,
+          name: this.displayName,
+        };
+        if (this.role === 'player' && this.resumeToken) {
+          helloFrame.resumeToken = this.resumeToken;
+        }
+        out.enqueue(helloFrame);
+
+        firstMsg = await raceHello(readNextFrame(stream));
+      } catch (err) {
+        try { if (out) out.close(); } catch (_) {}
+        try { if (stream) stream.destroy(); } catch (_) {}
+        try { conn.close(helloTimedOut ? ERR_CODES.HELLO_TIMEOUT : 0, helloTimedOut ? 'HELLO timeout' : 'handshake_error'); } catch (_) {}
+        throw err;
+      } finally {
+        clearTimeout(helloTimer);
+      }
+
+      if (isStale()) {
+        try { out.close(); } catch (_) {}
+        try { stream.destroy(); } catch (_) {}
+        try { conn.close(0, 'stale_connect'); } catch (_) {}
+        throw makeStaleError();
+      }
+
       if (firstMsg.type === 'ERROR') {
+        try { out.close(); } catch (_) {}
         try { stream.destroy(); } catch (_) {}
         try { conn.close(0, 'rejected'); } catch (_) {}
         const e = new Error(firstMsg.message || firstMsg.code || 'Join rejected');
@@ -3073,6 +3439,7 @@
         throw e;
       }
       if (firstMsg.type !== 'ROOM_SNAPSHOT') {
+        try { out.close(); } catch (_) {}
         try { stream.destroy(); } catch (_) {}
         try { conn.close(ERR_CODES.SCHEMA_INVALID, 'Expected ROOM_SNAPSHOT'); } catch (_) {}
         throw new Error('Expected ROOM_SNAPSHOT from Host');
@@ -3081,24 +3448,28 @@
       this.conn = conn;
       this.stream = stream;
       this.out = out;
+      this._snapshotReqInFlight = false;
       this._reconnectAttempts = 0;
 
       this._applySnapshot(firstMsg, true);
 
-      conn.onClosed().then((reason) => this._handleDisconnect(String(reason || '')));
-      this._readLoop(stream).catch((err) => {
-        if (!this.closed) this._handleDisconnect(String(err?.closeReason || err?.message || ''));
+      conn.onClosed().then((reason) => this._handleDisconnect(String(reason || ''), conn));
+      this._readLoop(stream, conn).catch((err) => {
+        if (!this.closed) this._handleDisconnect(String(err?.closeReason || err?.message || ''), conn);
       });
     }
 
-    async _readLoop(stream) {
-      while (!this.closed && this.stream === stream) {
+    async _readLoop(stream, conn) {
+      while (!this.closed && this.stream === stream && this.conn === conn) {
         const msg = await readNextFrame(stream);
+        if (this.closed || this.stream !== stream || this.conn !== conn) break;
         this._handleHostFrame(msg);
       }
     }
 
     _applySnapshot(snap, isInitialOrReconnect = false) {
+      this._hasInitialSnapshot = true;
+      this._snapshotReqInFlight = false;
       this.roomId = snap.roomId || this.roomId;
       this.matchId = snap.matchId || 1;
       this.stateEpoch = snap.stateEpoch || 0;
@@ -3116,6 +3487,7 @@
       if (Array.isArray(snap.matchChat)) this.matchChat = snap.matchChat.slice();
       if (Array.isArray(snap.spectatorChat)) this.spectatorChat = snap.spectatorChat.slice();
       this.clocks.loadFromWireSnapshot(snap.clocks);
+      if (this.matchEnded) this.clocks.stop();
 
       // Replay authoritative moveHistory & verify 64-bit stateHash!
       this.boardDriver.applySnapshot(snap);
@@ -3148,51 +3520,85 @@
     _handleHostFrame(msg) {
       switch (msg.type) {
         case 'ROOM_SNAPSHOT':
+          if (this._hasInitialSnapshot) {
+            if (
+              !Number.isInteger(msg.matchId) ||
+              msg.matchId < this.matchId ||
+              !Number.isInteger(msg.stateEpoch) ||
+              (msg.matchId === this.matchId && msg.stateEpoch < this.stateEpoch)
+            ) {
+              return;
+            }
+          }
           this._applySnapshot(msg, false);
           break;
-        case 'DESYNC_RESYNC':
+        case 'DESYNC_RESYNC': {
+          const snap = msg.snapshot || msg;
+          if (this._hasInitialSnapshot) {
+            if (
+              !Number.isInteger(snap.matchId) ||
+              snap.matchId < this.matchId ||
+              !Number.isInteger(snap.stateEpoch) ||
+              (snap.matchId === this.matchId && snap.stateEpoch < this.stateEpoch)
+            ) {
+              return;
+            }
+          }
           this.pendingUnackedMove = null;
-          this._applySnapshot(msg.snapshot || msg, false);
+          this._applySnapshot(snap, false);
           break;
+        }
         case 'ROOM_META':
+          if (msg.matchId !== this.matchId) return;
           this.spectatorCount = msg.spectatorCount ?? this.spectatorCount;
           if (msg.seats) this.seats = msg.seats;
           this.onEvent(msg);
           break;
         case 'MOVE_ACK': {
+          if (msg.matchId !== this.matchId || !Number.isInteger(msg.stateEpoch) || msg.stateEpoch < this.stateEpoch) {
+            return;
+          }
           this.stateEpoch = msg.stateEpoch;
           this.pendingUnackedMove = null;
           this.clocks.loadFromWireSnapshot(msg.clocks);
           const localHash = this.boardDriver.getStateHash();
           if (isValidStateHashHex(msg.stateHash) && isValidStateHashHex(localHash) && localHash !== msg.stateHash) {
-            this.out?.enqueue({ type: 'REQ_SNAPSHOT' });
+            this._requestSnapshot();
           }
           this.onEvent(msg);
           break;
         }
         case 'MOVE_NACK': {
+          if (msg.matchId !== this.matchId || !Number.isInteger(msg.stateEpoch) || msg.stateEpoch < this.stateEpoch) {
+            return;
+          }
           if (this.pendingUnackedMove) {
             const targetPly = Number.isInteger(msg.expectedPly) ? msg.expectedPly : this.pendingUnackedMove.prePly;
             this.pendingUnackedMove = null;
             this.boardDriver.applyTakeback(targetPly);
           }
-          if (Number.isInteger(msg.stateEpoch)) this.stateEpoch = msg.stateEpoch;
+          this.stateEpoch = msg.stateEpoch;
           if (msg.clocks) this.clocks.loadFromWireSnapshot(msg.clocks);
           this.onEvent(msg);
           break;
         }
         case 'MOVE_EVENT': {
-          if (msg.matchId !== this.matchId) return;
+          if (msg.matchId !== this.matchId || !Number.isInteger(msg.stateEpoch) || msg.stateEpoch <= this.stateEpoch) {
+            return;
+          }
+          const basePly = this.pendingUnackedMove
+            ? this.pendingUnackedMove.prePly
+            : this.boardDriver.getMoveHistory().length;
+          if (!Number.isInteger(msg.ply) || msg.ply <= basePly) {
+            return; // Duplicate event at or before basePly — do not roll back pendingUnackedMove
+          }
+          if (msg.ply > basePly + 1) {
+            this._requestSnapshot();
+            return;
+          }
           if (this.pendingUnackedMove) {
             this.boardDriver.applyTakeback(this.pendingUnackedMove.prePly);
             this.pendingUnackedMove = null;
-          }
-          const curPly = this.boardDriver.getMoveHistory().length;
-          const expectedPly = curPly + 1;
-          if (msg.ply < expectedPly) return; // Duplicate event strictly before next head
-          if (msg.ply > expectedPly) {
-            this.out?.enqueue({ type: 'REQ_SNAPSHOT' });
-            return;
           }
           const res = this.boardDriver.applyMove(msg.moveId, {
             side: msg.side,
@@ -3207,27 +3613,43 @@
           this.clocks.loadFromWireSnapshot(msg.clocks);
           const localHash = this.boardDriver.getStateHash();
           if (!resOk || (isValidStateHashHex(msg.stateHash) && isValidStateHashHex(localHash) && localHash !== msg.stateHash)) {
-            this.out?.enqueue({ type: 'REQ_SNAPSHOT' });
+            this._requestSnapshot();
             return;
           }
           this.onEvent({ type: 'MOVE_COMMITTED', frame: msg });
           break;
         }
         case 'TAKEBACK_APPLIED': {
-          if (msg.matchId !== this.matchId) return;
+          if (
+            msg.matchId !== this.matchId ||
+            !Number.isInteger(msg.stateEpoch) ||
+            msg.stateEpoch <= this.stateEpoch ||
+            !Number.isInteger(msg.targetPly) ||
+            msg.targetPly < 0 ||
+            msg.targetPly > this.boardDriver.getMoveHistory().length
+          ) {
+            return;
+          }
           this.pendingUnackedMove = null;
           this.stateEpoch = msg.stateEpoch;
           this.boardDriver.applyTakeback(msg.targetPly);
           this.clocks.loadFromWireSnapshot(msg.clocks);
           const localHash = this.boardDriver.getStateHash();
           if (isValidStateHashHex(msg.stateHash) && isValidStateHashHex(localHash) && localHash !== msg.stateHash) {
-            this.out?.enqueue({ type: 'REQ_SNAPSHOT' });
+            this._requestSnapshot();
           }
           this.onEvent(msg);
           break;
         }
         case 'MATCH_END': {
-          if (msg.matchId !== this.matchId || this.matchEnded) return;
+          if (
+            msg.matchId !== this.matchId ||
+            this.matchEnded ||
+            !Number.isInteger(msg.stateEpoch) ||
+            msg.stateEpoch < this.stateEpoch
+          ) {
+            return;
+          }
           if (this.pendingUnackedMove && Number.isInteger(msg.finalPly) && msg.finalPly < this.boardDriver.getMoveHistory().length) {
             this.boardDriver.applyTakeback(msg.finalPly);
           }
@@ -3242,6 +3664,7 @@
           break;
         }
         case 'SPECTATOR_CHAT_UNLOCK': {
+          if (msg.matchId !== this.matchId) return;
           if (Array.isArray(msg.spectatorChat)) {
             this.spectatorChat = msg.spectatorChat.slice();
           }
@@ -3249,7 +3672,9 @@
           break;
         }
         case 'REMATCH_START': {
+          if (!Number.isInteger(msg.matchId) || msg.matchId <= this.matchId) return;
           this.pendingUnackedMove = null;
+          this._snapshotReqInFlight = false;
           this.matchId = msg.matchId;
           this.stateEpoch = 0;
           this.matchEnded = false;
@@ -3364,21 +3789,26 @@
     }
 
     exportPersistedState() {
-      return {
+      const out = {
         role: this.role,
         gameId: this.ticket.gameId,
         roomId: this.roomId,
         ticket: this.ticket.token,
         seat: this.assignedSeat,
         seatType: this.seatType,
-        sessionToken: this.resumeToken,
-        secretKeyHex: this.secretKeyHex,
         displayName: this.displayName,
       };
+      if (this.role !== 'spectator') {
+        out.sessionToken = this.resumeToken;
+        out.secretKeyHex = this.secretKeyHex;
+      }
+      return out;
     }
 
-    _handleDisconnect(reasonStr) {
+    _handleDisconnect(reasonStr, expectedConn = null) {
       if (this.closed) return;
+      if (expectedConn && this.conn !== expectedConn) return;
+      this._snapshotReqInFlight = false;
       if (this.out) { this.out.close(); this.out = null; }
       if (this.stream) { try { this.stream.destroy(); } catch (_) {} this.stream = null; }
       if (this.conn) { try { this.conn.destroy(); } catch (_) {} this.conn = null; }
@@ -3386,6 +3816,7 @@
       // Duplicate-tab storm halt: ERR_SESSION_SUPERSEDED (4005) MUST stop auto-reconnecting!
       if (reasonStr.includes('4005') || reasonStr.includes('ERR_SESSION_SUPERSEDED')) {
         this.superseded = true;
+        this._clearReconnectTimer();
         this.onEvent({ type: 'SESSION_SUPERSEDED' });
         return;
       }
@@ -3409,6 +3840,7 @@
         try {
           await this._dialHost(this.ticket.relayUrl);
         } catch (err) {
+          if (this.closed || this.superseded || err?.stale) return;
           if (err?.fatal) {
             this.onEvent({ type: 'RECONNECT_REJECTED', error: err.message, code: err.protocolCode });
             return;
@@ -3420,6 +3852,7 @@
 
     async reclaimSupersededSeat() {
       if (this.closed) return;
+      this._clearReconnectTimer();
       this.superseded = false;
       this._reconnectAttempts = 0;
       await this._dialHost(this.ticket.relayUrl);
@@ -3428,7 +3861,9 @@
     async close() {
       if (this.closed) return;
       this.closed = true;
-      if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+      this._connectGen++;
+      this._clearReconnectTimer();
+      this._snapshotReqInFlight = false;
       if (this.out) { this.out.close(); this.out = null; }
       if (this.stream) { try { this.stream.destroy(); } catch (_) {} this.stream = null; }
       if (this.conn) { try { this.conn.close(0, 'client_leave'); } catch (_) {} this.conn = null; }
@@ -3462,8 +3897,9 @@
   const SECRET = ${JSON.stringify(channelSecret)};
   const PREAMBLE = ${JSON.stringify(preamble)};
   let worker = null;
+  let activeReqId = null;
   const reply = (payload) => parent.postMessage({ __bpBotBridge: 1, secret: SECRET, ...payload }, '*');
-  const kill = () => { if (worker) { try { worker.terminate(); } catch (_) {} worker = null; } };
+  const kill = () => { activeReqId = null; if (worker) { try { worker.terminate(); } catch (_) {} worker = null; } };
   window.addEventListener('message', (ev) => {
     if (ev.source !== parent || !ev.data || ev.data.secret !== SECRET) return;
     const msg = ev.data;
@@ -3477,7 +3913,22 @@
         URL.revokeObjectURL(url);
         worker.onmessage = (wev) => {
           const d = wev.data;
-          if (d && typeof d === 'object') reply({ kind: 'bot_msg', data: { type: String(d.type || ''), reqId: d.reqId, moveId: d.moveId, info: typeof d.info === 'string' ? d.info.slice(0, 120) : undefined } });
+          if (
+            !d ||
+            typeof d !== 'object' ||
+            d.type !== 'move' ||
+            activeReqId === null ||
+            !Number.isSafeInteger(d.reqId) ||
+            d.reqId !== activeReqId ||
+            !Number.isSafeInteger(d.moveId)
+          ) {
+            kill();
+            reply({ kind: 'bot_err', message: 'Unsolicited or invalid bot message' });
+            return;
+          }
+          const reqId = activeReqId;
+          activeReqId = null;
+          reply({ kind: 'bot_msg', data: { type: 'move', reqId, moveId: d.moveId, info: typeof d.info === 'string' ? d.info.slice(0, 120) : undefined } });
         };
         worker.onerror = (err) => {
           reply({ kind: 'bot_err', message: String(err && err.message ? err.message : 'Worker runtime error') });
@@ -3490,7 +3941,12 @@
       return;
     }
     if (msg.cmd === 'think' && worker) {
-      try { worker.postMessage(msg.payload); } catch (e) { reply({ kind: 'bot_err', message: String(e) }); }
+      if (msg.payload && Number.isSafeInteger(msg.payload.reqId)) {
+        activeReqId = msg.payload.reqId;
+      } else {
+        activeReqId = null;
+      }
+      try { worker.postMessage(msg.payload); } catch (e) { activeReqId = null; reply({ kind: 'bot_err', message: String(e) }); }
     }
   });
   reply({ kind: 'bridge_ready' });
@@ -3603,6 +4059,7 @@
     }
 
     async think(thinkInput) {
+      if (this._destroyed) return { moveId: null, fallback: false, destroyed: true };
       const legalMoves = Array.isArray(thinkInput.legalMoves) ? thinkInput.legalMoves : [];
       if (legalMoves.length === 0) return { moveId: null, fallback: false };
 
@@ -3629,10 +4086,37 @@
         let chosenMoveId;
         if (this.customExecutor) {
           chosenMoveId = await new Promise((resolve, reject) => {
-            const t = setTimeout(() => reject(new Error('Bot timed out')), maxAllowedMs);
+            const timer = setTimeout(() => {
+              if (this._pendingThink && this._pendingThink.reqId === reqId) {
+                this._pendingThink = null;
+              }
+              reject(new Error('Bot timed out'));
+            }, maxAllowedMs);
+            this._pendingThink = {
+              reqId,
+              timer,
+              resolve: (mv) => { clearTimeout(timer); resolve(mv); },
+              reject: (err) => { clearTimeout(timer); reject(err); },
+            };
             Promise.resolve(this.customExecutor(payload, this.botCode)).then(
-              (res) => { clearTimeout(t); resolve(res?.moveId ?? res); },
-              (err) => { clearTimeout(t); reject(err); }
+              (res) => {
+                if (this._pendingThink && this._pendingThink.reqId === reqId) {
+                  const p = this._pendingThink;
+                  this._pendingThink = null;
+                  p.resolve(res?.moveId ?? res);
+                } else {
+                  clearTimeout(timer);
+                }
+              },
+              (err) => {
+                if (this._pendingThink && this._pendingThink.reqId === reqId) {
+                  const p = this._pendingThink;
+                  this._pendingThink = null;
+                  p.reject(err);
+                } else {
+                  clearTimeout(timer);
+                }
+              }
             );
           });
         } else {
@@ -3646,6 +4130,7 @@
             }, maxAllowedMs);
             this._pendingThink = {
               reqId,
+              timer,
               resolve: (mv) => { clearTimeout(timer); resolve(mv); },
               reject: (err) => { clearTimeout(timer); reject(err); },
             };
@@ -3657,6 +4142,7 @@
           });
         }
 
+        if (this._destroyed) return { moveId: null, fallback: false, destroyed: true };
         if (!Number.isInteger(chosenMoveId) || !legalMoves.includes(chosenMoveId)) {
           throw new Error(`Bot returned illegal moveId: ${String(chosenMoveId)}`);
         }
@@ -3664,6 +4150,7 @@
       } catch (err) {
         // Terminate hung/crashed Worker immediately, respawn clean next turn, play legalMoves[0] fallback!
         this._teardownIframe();
+        if (this._destroyed) return { moveId: null, fallback: false, destroyed: true };
         const reason = String(err && err.message ? err.message : err);
         this.onError(reason);
         return { moveId: legalMoves[0], fallback: true, error: reason };
@@ -3672,7 +4159,12 @@
 
     _teardownIframe() {
       this._ready = false;
-      this._pendingThink = null;
+      if (this._pendingThink) {
+        const p = this._pendingThink;
+        this._pendingThink = null;
+        if (p.timer) clearTimeout(p.timer);
+        p.reject(new Error('Sandbox reset'));
+      }
       while (this._readyWaiters.length > 0) {
         this._readyWaiters.shift().reject(new Error('Sandbox reset'));
       }
@@ -3800,6 +4292,7 @@
     let chatMuted = false;
     let unreadCount = 0;
     let clockRafId = 0;
+    let hostPersistTimer = 0;
     let activeDialog = null;
     let aiTurnLockKey = '';
     let localPendingRematch = false;
@@ -4276,12 +4769,31 @@
       const st = hostApi.getGameState();
       if (!st || st.terminal || st.autoPass || st.turn !== mySeat) return;
 
+      const engineRef = hostEngine || clientEngine;
       const matchId = hostEngine ? hostEngine.matchId : clientEngine.matchId;
       const epoch = hostEngine ? hostEngine.stateEpoch : clientEngine.stateEpoch;
       const ply = hostApi.getMoveHistory().length;
-      const lockKey = `${matchId}:${epoch}:${ply}`;
+      const stateHash = hostApi.getStateHash();
+      const turn = st.turn;
+      const lockKey = `${matchId}:${epoch}:${ply}:${stateHash}:${turn}`;
       if (aiTurnLockKey === lockKey) return;
       aiTurnLockKey = lockKey;
+
+      const isStillSameTurn = () => {
+        const curEng = hostEngine || clientEngine;
+        if (curEng !== engineRef || !isSessionActive() || isSessionEnded()) return false;
+        if (aiTurnLockKey !== lockKey) return false;
+        const curMatchId = hostEngine ? hostEngine.matchId : clientEngine.matchId;
+        const curEpoch = hostEngine ? hostEngine.stateEpoch : clientEngine.stateEpoch;
+        const curSt = hostApi.getGameState();
+        return (
+          curMatchId === matchId &&
+          curEpoch === epoch &&
+          hostApi.getMoveHistory().length === ply &&
+          hostApi.getStateHash() === stateHash &&
+          Boolean(curSt && !curSt.terminal && !curSt.autoPass && curSt.turn === turn)
+        );
+      };
 
       const clk = getActiveClockObj();
       const myRemMs = clk && clk.isTimed() ? clk.getLiveRemainingMs(mySeat) : 0;
@@ -4293,13 +4805,13 @@
           ? Math.max(200, Math.min(8000, Math.floor(myRemMs / 18) + Math.floor(incMs * 0.75), myRemMs - 400))
           : 4500;
         await new Promise((r) => setTimeout(r, 75));
-        if (!isSessionActive() || isSessionEnded() || hostApi.getMoveHistory().length !== ply) {
+        if (!isStillSameTurn()) {
           if (aiTurnLockKey === lockKey) aiTurnLockKey = '';
           return;
         }
         if (typeof hostApi.runBuiltInAiMove === 'function') {
           let chosen = await hostApi.runBuiltInAiMove(maxThinkMs);
-          if (!isSessionActive() || isSessionEnded() || hostApi.getMoveHistory().length !== ply) {
+          if (!isStillSameTurn()) {
             if (aiTurnLockKey === lockKey) aiTurnLockKey = '';
             return;
           }
@@ -4326,13 +4838,19 @@
           turn: st.turn,
           moveHistory: hostApi.getMoveHistory().map((h) => ({ moveId: h.moveId, side: h.side, notation: h.notation })),
           legalMoves: legalCands,
-          stateHash: hostApi.getStateHash(),
+          stateHash,
           clockMs: myRemMs,
           opponentClockMs: oppRemMs,
           state: cloneStateForWorker(st),
         });
-        if (res && Number.isInteger(res.moveId) && isSessionActive() && !isSessionEnded() && hostApi.getMoveHistory().length === ply) {
+        if (!isStillSameTurn()) {
+          if (aiTurnLockKey === lockKey) aiTurnLockKey = '';
+          return;
+        }
+        if (res && !res.destroyed && Number.isInteger(res.moveId)) {
           onLocalMove(res.moveId);
+        } else if (aiTurnLockKey === lockKey) {
+          aiTurnLockKey = '';
         }
       }
     }
@@ -4356,6 +4874,20 @@
     // -------------------------------------------------------------------------
     // Engine Event Handlers (Host & Client -> Shell Bridge)
     // -------------------------------------------------------------------------
+    function stopHostPersistHeartbeat() {
+      if (hostPersistTimer) {
+        clearInterval(hostPersistTimer);
+        hostPersistTimer = 0;
+      }
+    }
+
+    function startHostPersistHeartbeat() {
+      stopHostPersistHeartbeat();
+      hostPersistTimer = setInterval(() => {
+        if (hostEngine && !hostEngine.closed) persistCurrentSession();
+      }, 30000);
+    }
+
     function persistCurrentSession() {
       if (hostEngine) {
         const data = hostEngine.exportPersistedState();
@@ -4702,7 +5234,7 @@
       const isCustomRelay = !t.isOfficialN0;
       const needFirstTimeN0Ack = t.isOfficialN0 && safeLocalGet(STORAGE_ACK_N0_GUEST) !== '1';
 
-      const { body, foot } = createModalShell(
+      const { dlg, body, foot } = createModalShell(
         isCustomRelay ? 'High-Severity IP Privacy Warning' : 'Online Match Invite',
         crossGame
           ? `Invite is for ${t.gameInfo.title}`
@@ -4798,7 +5330,9 @@
       const nameInp = document.createElement('input');
       nameInp.className = 'bp-onl-inp';
       nameInp.maxLength = 24;
-      nameInp.value = safeLocalGet('bp_display_name_v1') || 'Challenger';
+      nameInp.value = opts.defaultName
+        ? sanitizeDisplayName(opts.defaultName, 'Challenger')
+        : (safeLocalGet('bp_display_name_v1') || 'Challenger');
       nameWrap.appendChild(nameLbl);
       nameWrap.appendChild(nameInp);
 
@@ -4851,6 +5385,9 @@
       }
       seatWrap.appendChild(seatLbl);
       seatWrap.appendChild(seatSel);
+      if (opts.defaultSeatType && Array.from(seatSel.options || []).some((o) => o.value === opts.defaultSeatType)) {
+        seatSel.value = opts.defaultSeatType;
+      }
       body.appendChild(seatWrap);
 
       roleSel.addEventListener('change', () => {
@@ -4862,11 +5399,25 @@
       errEl.className = 'bp-onl-err';
       body.appendChild(errEl);
 
+      let inFlightJoin = false;
+      let modalClosed = false;
+      const abortInFlightJoin = () => {
+        if (modalClosed) return;
+        modalClosed = true;
+        if (inFlightJoin && clientEngine) {
+          leaveRoom({ silent: true, keepPersisted: true });
+        }
+      };
+      dlg.addEventListener('close', abortInFlightJoin);
+
       const btnCancel = document.createElement('button');
       btnCancel.type = 'button';
       btnCancel.className = 'btn';
       btnCancel.textContent = 'Cancel';
-      btnCancel.addEventListener('click', () => closeActiveDialog());
+      btnCancel.addEventListener('click', () => {
+        abortInFlightJoin();
+        closeActiveDialog();
+      });
 
       const btnJoin = document.createElement('button');
       btnJoin.type = 'button';
@@ -4882,14 +5433,22 @@
         safeLocalSet('bp_display_name_v1', chosenName);
         if (t.isOfficialN0) safeLocalSet(STORAGE_ACK_N0_GUEST, '1');
 
+        inFlightJoin = true;
         try {
+          const isPlayerRole = roleSel.value === 'player';
           await startClientJoin(t, {
             role: roleSel.value,
-            seatType: roleSel.value === 'spectator' ? 'human' : seatSel.value,
+            seatType: isPlayerRole ? seatSel.value : 'human',
             displayName: chosenName,
+            resumeToken: (isPlayerRole && typeof opts.resumeToken === 'string') ? opts.resumeToken : null,
+            secretKeyHex: (isPlayerRole && isValidHex64(opts.secretKeyHex)) ? opts.secretKeyHex : '',
           });
+          inFlightJoin = false;
+          if (modalClosed) return;
           closeActiveDialog();
         } catch (err) {
+          inFlightJoin = false;
+          if (modalClosed) return;
           btnJoin.disabled = false;
           errEl.textContent = String(err?.message || err);
         }
@@ -5343,7 +5902,7 @@
     }
 
     async function startHostingRoom(hostParams, validatedCustom, savedRestore = null) {
-      await leaveRoom({ silent: true });
+      await leaveRoom({ silent: true, keepPersisted: true });
       await prepareLocalWorkerBotIfSelected(hostParams.hostSeatType, hostParams.hostSeat);
 
       if (!savedRestore) {
@@ -5397,6 +5956,10 @@
         }
       }
 
+      if (savedRestore && typeof savedRestore.enablePkarr === 'boolean') {
+        enablePkarr = Boolean(validatedCustom?.isOfficialN0 && savedRestore.enablePkarr);
+      }
+
       try {
         await hostEngine.start({
           relayMode,
@@ -5417,6 +5980,8 @@
         throw err;
       }
 
+      startHostPersistHeartbeat();
+
       activeChatChan = 'match';
       unreadCount = 0;
       renderChatChannelBar();
@@ -5431,10 +5996,10 @@
     }
 
     async function startClientJoin(decodedTicket, opts) {
-      await leaveRoom({ silent: true });
+      await leaveRoom({ silent: true, keepPersisted: true });
 
       hostApi.setStatus(`Connecting to ${decodedTicket.hostName}'s room via ${decodedTicket.relayHost}…`, true);
-      clientEngine = new MatchPeerClient({
+      const myClient = new MatchPeerClient({
         transport,
         ticket: decodedTicket,
         role: opts.role,
@@ -5445,20 +6010,28 @@
         boardDriver,
         onEvent: handleEngineEvent,
       });
+      clientEngine = myClient;
 
       try {
-        await clientEngine.connect();
+        await myClient.connect();
+        if (clientEngine !== myClient || myClient.closed) {
+          throw new Error('Join cancelled');
+        }
         if (opts.role === 'player' && opts.seatType === 'worker_bot') {
-          await prepareLocalWorkerBotIfSelected('worker_bot', clientEngine.assignedSeat);
+          await prepareLocalWorkerBotIfSelected('worker_bot', myClient.assignedSeat);
+          if (clientEngine !== myClient || myClient.closed) {
+            throw new Error('Join cancelled');
+          }
         }
       } catch (err) {
-        const ce = clientEngine;
-        clientEngine = null;
-        if (localBotRunner) {
-          localBotRunner.destroy();
-          localBotRunner = null;
+        if (clientEngine === myClient) {
+          clientEngine = null;
+          if (localBotRunner) {
+            localBotRunner.destroy();
+            localBotRunner = null;
+          }
         }
-        if (ce) await ce.close();
+        await myClient.close();
         syncShellOnlineState();
         throw err;
       }
@@ -5479,6 +6052,7 @@
     }
 
     async function leaveRoom(opts = {}) {
+      stopHostPersistHeartbeat();
       hideOfferBanner();
       localPendingRematch = false;
       incomingRematchOffer = null;
@@ -5771,7 +6345,13 @@
           `Disconnected from ${dec.ticket.hostName}'s room — reconnect & resync?`,
           () => {
             if (!dec.ticket.isOfficialN0) {
-              openGuestJoinGate(dec.ticket, { defaultRole: saved.role });
+              openGuestJoinGate(dec.ticket, {
+                defaultRole: saved.role,
+                defaultName: saved.displayName || 'Player',
+                defaultSeatType: saved.seatType === 'worker_bot' ? 'human' : (saved.seatType || 'human'),
+                resumeToken: saved.sessionToken || null,
+                secretKeyHex: saved.secretKeyHex || '',
+              });
               return;
             }
             startClientJoin(dec.ticket, {
@@ -5790,6 +6370,11 @@
     }
 
     if (typeof window !== 'undefined') {
+      const onHostUnloadCheckpoint = () => {
+        if (hostEngine && !hostEngine.closed) persistCurrentSession();
+      };
+      window.addEventListener('pagehide', onHostUnloadCheckpoint);
+      window.addEventListener('beforeunload', onHostUnloadCheckpoint);
       window.addEventListener('hashchange', () => {
         if (location.hash && location.hash.startsWith('#join=')) {
           checkUrlHashAndSessionBoot();
