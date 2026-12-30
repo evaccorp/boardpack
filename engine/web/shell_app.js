@@ -250,13 +250,13 @@
   let mindMap = new Map();
   let lastEvalP1 = 0.0;
   let searchActive = false;
+  let activeSearchEng = null;
   let searchCancel = false;
   let searchForceCommit = false;
   let searchSeq = 0;
   let turnTimerId = null;
   let autoPassTimerId = null;
   let turnEpoch = 0;
-  let mctsTreeDirty = false;
   const elBtnParity = $('btnParity');
   let manualFlip = false;
   let gameOverSoundPlayed = false;
@@ -1754,7 +1754,12 @@
         b.addEventListener('click', () => {
           selectUiEngine(eng.id);
           playSound('ui_click');
-          ensureEngineReady(eng).then(() => { if (uiEngineId === eng.id) syncHwBadge(eng); }).catch(() => {});
+          ensureEngineReady(eng).then(() => {
+            if (uiEngineId === eng.id) {
+              syncHwBadge(eng);
+              if (!searchActive && getEffectiveShowMind()) refreshMindRoot();
+            }
+          }).catch(() => {});
         });
         elDiffEngineBar.appendChild(b);
       }
@@ -2002,12 +2007,10 @@
   }
 
   function markAllTreesDirty() {
-    mctsTreeDirty = true;
     for (const eng of ENGINES) eng.mctsTreeDirty = true;
   }
 
   function clearAllMctsCaches() {
-    mctsTreeDirty = true;
     for (const eng of ENGINES) {
       eng.mctsTreeDirty = true;
       if (eng.ready && eng.W && eng.W.wasm_mcts_clear_cache) {
@@ -2027,18 +2030,24 @@
       }
       if (same) return;
     }
-    if (target.length === cur.length + 1) {
+    if (target.length > cur.length) {
       let pref = true;
       for (let i = 0; i < cur.length; i++) {
         if (cur[i] !== target[i]) { pref = false; break; }
       }
       if (pref) {
-        const mv = target[target.length - 1];
-        const ok = BOARD.applyMoveToWasm
-          ? BOARD.applyMoveToWasm(eng.W, mv)
-          : !!eng.W.wasm_game_play(mv);
-        if (ok) {
-          cur.push(mv);
+        let okAll = true;
+        const applied = [];
+        for (let i = cur.length; i < target.length; i++) {
+          const mv = target[i];
+          const ok = BOARD.applyMoveToWasm
+            ? BOARD.applyMoveToWasm(eng.W, mv)
+            : !!eng.W.wasm_game_play(mv);
+          if (!ok) { okAll = false; break; }
+          applied.push(mv);
+        }
+        if (okAll) {
+          for (const mv of applied) cur.push(mv);
           return;
         }
       }
@@ -2049,7 +2058,6 @@
       eng.W.wasm_game_reset();
       for (const mv of target) eng.W.wasm_game_play(mv);
     }
-    if (eng.W.wasm_mcts_clear_cache) eng.W.wasm_mcts_clear_cache();
     eng.mctsTreeDirty = true;
     eng.syncedMoves = target.slice();
   }
@@ -2093,6 +2101,7 @@
       eng.useGpu = !!(preferGpu && egpu && egpu.ready);
       eng.ready = true;
       if (eng.idx > 0) {
+        if (eng.W.wasm_game_reset) eng.W.wasm_game_reset();
         eng.syncedMoves = [];
         syncEngineToBoard(eng);
       }
@@ -2110,9 +2119,9 @@
     else eng.W.wasm_eval_batch_cpu(B);
   }
 
-  function readMctsResult(eng, useLcb) {
+  function readMctsResult(eng, useLcb, ptrOverride = 0) {
     const ew = eng.W;
-    const ptr = ew.wasm_mcts_get_result(useLcb ? 1 : 0);
+    const ptr = ptrOverride || ew.wasm_mcts_get_result(useLcb ? 1 : 0);
     const M = (typeof ew.wasm_mcts_get_max_legal === 'function') ? ew.wasm_mcts_get_max_legal() : (eng.cfg.mctsMaxLegal || CFG.mctsMaxLegal);
     const i32 = new Int32Array(ew.memory.buffer, ptr, 18 + 4 * M);
     const u32 = new Uint32Array(ew.memory.buffer, ptr, 18 + 4 * M);
@@ -2195,7 +2204,7 @@
     else eng.W.wasm_mcts_expand_backprop(bn, 1.0);
   }
 
-  // --- Quick 1-Eval Root Mind Refresh (when human turns on Spinor Mind!) ---
+  // --- Strictly Read-Only Root Mind Refresh (never mutates MCTS tree or TT!) ---
   function refreshMindRoot() {
     if (!W || isFairPlayLocked()) return;
     const st = BOARD.getState();
@@ -2206,14 +2215,31 @@
       return;
     }
     syncEngineToBoard(eng);
-    BOARD.prepareMctsReset(!eng.mctsTreeDirty, eng.W);
-    eng.mctsTreeDirty = false;
-    const bn = selectBatchSlot(eng, 0, 1, 1);
-    if (bn > 0) {
-      evalBatchAuto(eng, bn);
-      backpropSlot(eng, 0, bn);
+    let ptr = 0;
+    if (!eng.mctsTreeDirty) {
+      if (typeof BOARD.peekMcts === 'function') ptr = BOARD.peekMcts(false, eng.W);
+      else if (typeof eng.W.wasm_game_peek_mcts === 'function') ptr = eng.W.wasm_game_peek_mcts(0);
     }
-    const res = readMctsResult(eng, false);
+    if (!ptr) {
+      const hasReadOnlyPriors = (typeof BOARD.evalRootPriors === 'function') ||
+        (typeof eng.W.wasm_game_eval_root_priors === 'function');
+      if (hasReadOnlyPriors && typeof BOARD.prepareRootEval === 'function') {
+        BOARD.prepareRootEval(eng.W);
+        evalBatchAuto(eng, 1);
+        ptr = (typeof BOARD.evalRootPriors === 'function')
+          ? BOARD.evalRootPriors(eng.W)
+          : eng.W.wasm_game_eval_root_priors();
+      } else {
+        BOARD.prepareMctsReset(!eng.mctsTreeDirty, eng.W);
+        eng.mctsTreeDirty = false;
+        const bn = selectBatchSlot(eng, 0, 1, 1);
+        if (bn > 0) {
+          evalBatchAuto(eng, bn);
+          backpropSlot(eng, 0, bn);
+        }
+      }
+    }
+    const res = readMctsResult(eng, false, ptr);
     populateMindFromResult(res);
     const qP1 = BOARD.evalFromP1(res.rootQ, st);
     updateEvalBar(qP1);
@@ -2251,6 +2277,7 @@
       : Infinity;
     const mySeq = ++searchSeq;
     searchActive = true;
+    activeSearchEng = eng;
     searchCancel = false;
     searchForceCommit = false;
     hintMoveId = null;
@@ -2267,6 +2294,7 @@
         if (mySeq === searchSeq) {
           elBtnPlayNow.style.display = 'none';
           searchActive = false;
+          activeSearchEng = null;
           setStatus(`Failed to initialize ${eng.label}: ${e?.message || e}`, false);
           renderAll();
         }
@@ -2301,6 +2329,7 @@
           elBtnPlayNow.style.display = 'none';
           elThinkProg.style.width = '0%';
           searchActive = false;
+          activeSearchEng = null;
           hintMoveId = solv.move;
           playSound('hint');
           const hintDesc = BOARD.formatHint ? BOARD.formatHint(solv.move, st) : BOARD.formatMove(solv.move);
@@ -2315,6 +2344,7 @@
         elBtnPlayNow.style.display = 'none';
         elThinkProg.style.width = '0%';
         searchActive = false;
+        activeSearchEng = null;
         if (returnMove) {
           renderAll();
           return solv.move;
@@ -2448,6 +2478,7 @@
         elBtnPlayNow.style.display = 'none';
         elThinkProg.style.width = '0%';
         searchActive = false;
+        activeSearchEng = null;
         renderAll();
       }
       return null;
@@ -2482,6 +2513,7 @@
       elBtnPlayNow.style.display = 'none';
       elThinkProg.style.width = '0%';
       searchActive = false;
+      activeSearchEng = null;
       syncDifficultyUI();
       if (chosen !== null) {
         hintMoveId = chosen;
@@ -2505,6 +2537,7 @@
     elBtnPlayNow.style.display = 'none';
     elThinkProg.style.width = '0%';
     searchActive = false;
+    activeSearchEng = null;
     syncDifficultyUI();
     if (returnMove) {
       renderAll();
@@ -2538,6 +2571,7 @@
       if (replayPly !== null || replayPlaying) {
         stopReplayPlayback();
         replayPly = null;
+        markAllTreesDirty();
         BOARD.replayHistory(moveHistory.map(h => h.moveId));
       }
     }
@@ -2583,7 +2617,6 @@
     lastMoveId = moveId;
     hintMoveId = null;
     mindMap = new Map();
-    markAllTreesDirty();
     if (meta && meta.clocks !== undefined) onlineState.clocks = meta.clocks;
     if (meta && meta.stateEpoch !== undefined) onlineState.stateEpoch = meta.stateEpoch;
 
@@ -2797,9 +2830,13 @@
     clearPendingTimers();
     searchCancel = true;
     searchSeq++;
-    if (searchActive || activeWaveQueue.length > 0) markAllTreesDirty();
+    if (searchActive || activeWaveQueue.length > 0) {
+      if (activeSearchEng) activeSearchEng.mctsTreeDirty = true;
+      else markAllTreesDirty();
+    }
     activeWaveQueue.length = 0;
     searchActive = false;
+    activeSearchEng = null;
     elBtnPlayNow.style.display = 'none';
     elThinkProg.style.width = '0%';
   }

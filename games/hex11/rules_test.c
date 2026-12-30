@@ -105,6 +105,72 @@ int main(void) {
         check((((uint64_t)hp[1] << 32) | hp[0]) == h3, "hex11 replay ply 3 hash parity");
     }
 
-    printf("PASS [hex11]: 11x11 Hex union-find, Pie Swap, Zobrist parity & post-swap 120-stone win verified (BP_MAX_B=%d)\n", BP_MAX_B);
+    // 7. Read-only Spinor Mind peek & 0-ply priors + depth-1/depth-2 subtree reuse invariance
+    {
+        wasm_game_reset();
+        wasm_mcts_clear_cache();
+        check(wasm_game_play(60) == 1, "setup ply 1");
+        check(wasm_game_peek_mcts(0) == 0, "peek before any search must return 0");
+
+        // Stateless 0-ply eval must NOT mutate MCTS tree or TT!
+        g_batch_val[0] = 0.25f;
+        g_batch_mar[0] = 0.12f;
+        for (int i = 0; i <= BP_MAX_N; ++i) g_batch_logits[i] = (i == 42) ? 2.0f : 0.0f;
+        uintptr_t p0 = wasm_game_eval_root_priors();
+        check(p0 != 0, "eval_root_priors returns non-null");
+        const int32_t* r0 = (const int32_t*)p0;
+        const float* rf0 = (const float*)p0;
+        check(r0[17] == 120, "0-ply priors has 120 legal moves");
+        check(rf0[15] > 0.24f && rf0[15] < 0.26f, "0-ply root_q matches g_batch_val[0]");
+        check(rf0[16] > 0.11f && rf0[16] < 0.13f, "0-ply root_mar matches g_batch_mar[0]");
+        check(r0[18 + GAME_MAX_LEGAL + 0] == 0, "0-ply priors have zero visits");
+        check(g_root_id == -1 && g_node_cnt == 0 && g_edge_cnt == 0 && g_total_sims == 0,
+              "eval_root_priors must NOT mutate tree counters");
+        int tt_nonempty = 0;
+        for (int i = 0; i < MCTS_TT_SIZE; ++i) if (g_tt[i].hash != 0ULL) tt_nonempty++;
+        check(tt_nonempty == 0, "eval_root_priors must NOT write to g_tt");
+
+        // Run a real synthetic MCTS search on ply 1 (12 sims -> builds depth-1 & depth-2 nodes)
+        check(wasm_game_reset_mcts(0) == 0, "initial root unexpanded");
+        for (int iter = 0; iter < 12; ++iter) {
+            int bn = wasm_mcts_select_batch_slot(0, 1, 12, 1.5f, 1.0f, 0.25f, 1.0f);
+            if (bn <= 0) break;
+            for (int b = 0; b < bn; ++b) {
+                g_batch_val[b] = 0.15f;
+                g_batch_mar[b] = 0.05f;
+                for (int i = 0; i <= BP_MAX_N; ++i) g_batch_logits[b * (BP_MAX_N + 1) + i] = (i == 50) ? 3.5f : 0.0f;
+            }
+            wasm_mcts_expand_backprop_slot(0, bn, 1.0f);
+        }
+        const int32_t* sr = (const int32_t*)wasm_mcts_get_result(0);
+        int best_mv = sr[0];
+        check(best_mv >= 0 && best_mv < HEX_CELLS && best_mv != 60, "MCTS picked legal move");
+        int saved_root = g_root_id;
+        int saved_nodes = g_node_cnt;
+        int saved_edges = g_edge_cnt;
+        int saved_sims = g_total_sims;
+        uint32_t saved_gen = g_mcts_gen;
+        check(saved_nodes >= 3, "MCTS expanded multiple nodes");
+
+        // Commit AI move -> advance g_live by +1 ply -> peek must find depth-1 child READ-ONLY!
+        check(wasm_game_play(best_mv) == 1, "commit AI move");
+        uintptr_t p1 = wasm_game_peek_mcts(0);
+        check(p1 != 0, "peek at depth-1 child must succeed");
+        const int32_t* r1 = (const int32_t*)p1;
+        check(r1[5] > 0 && r1[17] == 119, "depth-1 peek returns expanded child stats");
+        check(g_root_id == saved_root && g_node_cnt == saved_nodes && g_edge_cnt == saved_edges &&
+              g_total_sims == saved_sims && g_mcts_gen == saved_gen,
+              "peek must NOT mutate g_root_id, g_node_cnt, g_edge_cnt, g_total_sims, or g_mcts_gen");
+
+        // Now advance another +1 ply (human plays top reply) -> reset_mcts(reuse=1) must reuse grandchild!
+        int reply_mv = r1[0];
+        check(reply_mv >= 0 && reply_mv < HEX_CELLS, "depth-1 child has top reply");
+        check(wasm_game_play(reply_mv) == 1, "human plays reply");
+        int reused_exp = wasm_game_reset_mcts(1);
+        check(g_node_cnt == saved_nodes, "reset_mcts(reuse=1) after +2 plies must reuse subtree without zeroing g_node_cnt");
+        (void)reused_exp;
+    }
+
+    printf("PASS [hex11]: 11x11 Hex union-find, Pie Swap, Zobrist parity, post-swap 120-stone win & read-only MCTS peek verified (BP_MAX_B=%d)\n", BP_MAX_B);
     return 0;
 }

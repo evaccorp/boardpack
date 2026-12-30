@@ -280,6 +280,8 @@ BP_EXPORT uintptr_t wasm_game_get_state(void) {
 }
 
 BP_EXPORT int wasm_game_reset_mcts(int reuse) { hex_ensure_live(); return bp_mcts_reset_to_state(&g_live, reuse); }
+BP_EXPORT uintptr_t wasm_game_peek_mcts(int use_lcb) { hex_ensure_live(); return bp_mcts_peek_state(&g_live, use_lcb); }
+BP_EXPORT uintptr_t wasm_game_eval_root_priors(void) { hex_ensure_live(); return bp_mcts_eval_root_priors(&g_live); }
 
 BP_EXPORT void wasm_game_prepare_root_eval(void) {
     hex_ensure_live();

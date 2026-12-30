@@ -176,6 +176,60 @@ int main(void) {
         }
     }
 
-    printf("PASS [othello]: SWAR bitboard soundness, occupied/OOB rejection, wrap-around, solver & 40-game bijection verified (MAX_BATCH=%d)\n", MAX_BATCH);
+    // 8. Read-only Spinor Mind peek & 0-ply priors + subtree reuse invariance
+    {
+        uint64_t b0 = (1ULL << 28) | (1ULL << 35);
+        uint64_t w0 = (1ULL << 27) | (1ULL << 36);
+        wasm_mcts_clear_cache();
+        check(wasm_mcts_peek_root((uint32_t)b0, (uint32_t)(b0 >> 32), (uint32_t)w0, (uint32_t)(w0 >> 32), 0) == 0,
+              "othello peek before search returns 0");
+
+        // Stateless 0-ply eval must NOT mutate tree or ecache
+        g_batch_val[0] = 0.18f;
+        g_batch_mar[0] = 0.04f;
+        for (int i = 0; i < 65; ++i) g_batch_logits[i] = (i == 19) ? 2.0f : 0.0f;
+        uintptr_t p0 = wasm_mcts_eval_root_priors((uint32_t)b0, (uint32_t)(b0 >> 32), (uint32_t)w0, (uint32_t)(w0 >> 32));
+        check(p0 != 0, "othello eval_root_priors returns non-null");
+        const int32_t* r0 = (const int32_t*)p0;
+        const float* rf0 = (const float*)p0;
+        check(r0[0] == 19 && r0[17] == 4, "othello 0-ply priors picks D3 among 4 legal moves");
+        check(rf0[15] > 0.17f && rf0[15] < 0.19f, "othello 0-ply root_q matches g_batch_val[0]");
+        check(g_root_id == -1 && g_node_cnt == 0 && g_edge_cnt == 0 && g_total_sims == 0,
+              "othello eval_root_priors must NOT mutate tree counters");
+        int ec_nonempty = 0;
+        for (int i = 0; i < CACHE_SIZE; ++i) if (g_ecache[i].my != 0ULL || g_ecache[i].opp != 0ULL) ec_nonempty++;
+        check(ec_nonempty == 0, "othello eval_root_priors must NOT write to g_ecache");
+
+        // Synthetic MCTS search -> depth-1 peek strictly read-only -> depth-1 reuse works
+        wasm_mcts_reset_root((uint32_t)b0, (uint32_t)(b0 >> 32), (uint32_t)w0, (uint32_t)(w0 >> 32), 0);
+        for (int iter = 0; iter < 10; ++iter) {
+            int bn = wasm_mcts_select_batch_slot(0, 1, 10, 1.25f, 1.0f, 0.15f, 1.0f);
+            if (bn <= 0) break;
+            for (int b = 0; b < bn; ++b) {
+                g_batch_val[b] = 0.10f;
+                g_batch_mar[b] = 0.02f;
+                for (int i = 0; i < 65; ++i) g_batch_logits[b * 65 + i] = (i == 19 || i == 18) ? 3.0f : 0.0f;
+            }
+            wasm_mcts_expand_backprop_slot(0, bn, 1.0f);
+        }
+        const int32_t* sr = (const int32_t*)wasm_mcts_get_result(0);
+        int mv = sr[0];
+        check(mv == 19, "othello synthetic MCTS chooses D3 (sq 19)");
+        int saved_root = g_root_id, saved_nodes = g_node_cnt, saved_edges = g_edge_cnt, saved_sims = g_total_sims;
+        uint32_t saved_gen = g_mcts_gen;
+
+        uint64_t fl = flips_bb(b0, w0, mv);
+        uint64_t c1_my = w0 & ~fl;
+        uint64_t c1_opp = b0 | (1ULL << mv) | fl;
+        uintptr_t p1 = wasm_mcts_peek_root((uint32_t)c1_my, (uint32_t)(c1_my >> 32), (uint32_t)c1_opp, (uint32_t)(c1_opp >> 32), 0);
+        check(p1 != 0, "othello peek at depth-1 child succeeds");
+        const int32_t* r1 = (const int32_t*)p1;
+        check(r1[5] > 0 && r1[17] == 3, "othello depth-1 child has 3 legal moves and visits");
+        check(g_root_id == saved_root && g_node_cnt == saved_nodes && g_edge_cnt == saved_edges &&
+              g_total_sims == saved_sims && g_mcts_gen == saved_gen,
+              "othello peek must NOT mutate MCTS state");
+    }
+
+    printf("PASS [othello]: SWAR bitboard soundness, occupied/OOB rejection, wrap-around, solver, 40-game bijection & read-only MCTS peek verified (MAX_BATCH=%d)\n", MAX_BATCH);
     return 0;
 }

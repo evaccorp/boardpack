@@ -143,6 +143,54 @@ int main() {
     CHK(((uint64_t(hp[1]) << 32) | hp[0]) == h3, "hexode replay ply 3 hash parity");
   }
 
-  printf("PASS: hexode_rules_test (100 random playouts, 1-ply, 184-T H-Search, MoveCache df-pn, wasm_game_hash)\n");
+  // 6. Read-only Spinor Mind peek & 0-ply priors invariance (zero mutation to tree, TT, or warm ring)
+  {
+    wasm_game_reset();
+    wasm_mcts_clear_cache();
+    CHK(wasm_game_play(60) == 1, "hexode setup ply 1");
+    CHK(wasm_game_peek_mcts(0) == 0, "hexode peek before search returns 0");
+
+    // 0-ply read-only eval must not touch tree, TT, or warm ring
+    g_batch_vals[0][0] = 0.30f;
+    g_batch_mars[0][0] = 0.10f;
+    for (int i = 0; i <= kN; ++i) g_batch_logits[0][i] = (i == 48) ? 2.5f : 0.0f;
+    uintptr_t p0 = wasm_game_eval_root_priors();
+    CHK(p0 != 0, "hexode eval_root_priors returns non-null");
+    const int32_t* r0 = reinterpret_cast<const int32_t*>(p0);
+    const float* rf0 = reinterpret_cast<const float*>(p0);
+    CHK(r0[17] == 120, "hexode 0-ply priors has 120 legal moves");
+    CHK(rf0[15] > 0.29f && rf0[15] < 0.31f, "hexode 0-ply root_q matches g_batch_vals");
+    CHK(g_root_id == -1 && g_node_cnt == 0 && g_edge_cnt == 0 && g_slot_owner[0] == -1,
+        "hexode eval_root_priors must NOT mutate tree or warm ring");
+
+    // Run synthetic MCTS search on ply 1 and verify depth-1 peek is strictly read-only
+    wasm_game_reset_mcts(0);
+    for (int iter = 0; iter < 8; ++iter) {
+      int bn = wasm_mcts_select_batch_slot(0, 1, 8, 0.8f, 1.0f, 0.4f, 1.0f);
+      if (bn <= 0) break;
+      for (int b = 0; b < bn; ++b) {
+        g_batch_vals[0][b] = 0.20f;
+        g_batch_mars[0][b] = 0.05f;
+        for (int i = 0; i <= kN; ++i) g_batch_logits[0][b * (kN + 1) + i] = (i == 50) ? 3.5f : 0.0f;
+      }
+      wasm_mcts_expand_backprop_slot(0, bn, 1.0f);
+    }
+    const int32_t* sr = reinterpret_cast<const int32_t*>(wasm_mcts_get_result(0));
+    int best_mv = sr[0];
+    CHK(best_mv >= 0 && best_mv < kN && best_mv != 60, "hexode MCTS chose legal move");
+    int saved_root = g_root_id, saved_nodes = g_node_cnt, saved_edges = g_edge_cnt, saved_sims = g_total_sims;
+    uint32_t saved_gen = g_mcts_gen;
+
+    CHK(wasm_game_play(best_mv) == 1, "hexode commit AI move");
+    uintptr_t p1 = wasm_game_peek_mcts(0);
+    CHK(p1 != 0, "hexode peek depth-1 child succeeds");
+    const int32_t* r1 = reinterpret_cast<const int32_t*>(p1);
+    CHK(r1[5] > 0 && r1[17] == 119, "hexode depth-1 peek returns expanded child stats");
+    CHK(g_root_id == saved_root && g_node_cnt == saved_nodes && g_edge_cnt == saved_edges &&
+        g_total_sims == saved_sims && g_mcts_gen == saved_gen,
+        "hexode peek must NOT mutate MCTS state");
+  }
+
+  printf("PASS: hexode_rules_test (100 random playouts, 1-ply, 184-T H-Search, MoveCache df-pn, wasm_game_hash, read-only MCTS peek)\n");
   return 0;
 }

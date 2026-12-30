@@ -321,15 +321,31 @@ window.BoardAdapter = (() => {
     }
   }
 
-  function prepareMctsReset(reuse) {
+  function prepareMctsReset(reuse, wasmInst) {
+    const ww = wasmInst || W;
     const [my, opp] = myOpp();
-    return W.wasm_mcts_reset_root(lo32(my), hi32(my), lo32(opp), hi32(opp), reuse ? 1 : 0);
+    return ww.wasm_mcts_reset_root(lo32(my), hi32(my), lo32(opp), hi32(opp), reuse ? 1 : 0);
   }
 
-  function prepareRootEval() {
+  function prepareRootEval(wasmInst) {
+    const ww = wasmInst || W;
     const [my, opp] = myOpp();
-    W.wasm_set_batch_board(0, lo32(my), hi32(my), lo32(opp), hi32(opp));
-    W.wasm_prepare_batch(1);
+    ww.wasm_set_batch_board(0, lo32(my), hi32(my), lo32(opp), hi32(opp));
+    ww.wasm_prepare_batch(1);
+  }
+
+  function peekMcts(useLcb, wasmInst) {
+    const ww = wasmInst || W;
+    if (typeof ww.wasm_mcts_peek_root !== 'function') return 0;
+    const [my, opp] = myOpp();
+    return ww.wasm_mcts_peek_root(lo32(my), hi32(my), lo32(opp), hi32(opp), useLcb ? 1 : 0);
+  }
+
+  function evalRootPriors(wasmInst) {
+    const ww = wasmInst || W;
+    if (typeof ww.wasm_mcts_eval_root_priors !== 'function') return 0;
+    const [my, opp] = myOpp();
+    return ww.wasm_mcts_eval_root_priors(lo32(my), hi32(my), lo32(opp), hi32(opp));
   }
 
   function trySolver(solverMode, state, evalOneFn) {
@@ -394,6 +410,6 @@ window.BoardAdapter = (() => {
 
   return {
     init, reset, getState, getStateHash, playMove, replayHistory, render, formatMove, clearSelection,
-    prepareMctsReset, prepareRootEval, trySolver, evalFromP1, formatMargin, runParityTest,
+    prepareMctsReset, prepareRootEval, peekMcts, evalRootPriors, trySolver, evalFromP1, formatMargin, runParityTest,
   };
 })();

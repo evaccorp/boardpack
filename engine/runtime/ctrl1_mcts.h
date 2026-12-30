@@ -555,8 +555,7 @@ BP_EXPORT int wasm_mcts_get_total_sims(void) {
     return g_total_sims;
 }
 
-BP_EXPORT uintptr_t wasm_mcts_get_result(int use_lcb) {
-    int root = g_root_id;
+static uintptr_t bp_fill_mcts_result_from_node(int root, const GameState* st, int use_lcb) {
     g_mcts_res.total_sims = g_total_sims;
     g_mcts_res.cache_hits = g_cache_hits;
     g_mcts_res.neural_evals = g_neural_evals;
@@ -578,9 +577,9 @@ BP_EXPORT uintptr_t wasm_mcts_get_result(int use_lcb) {
     g_mcts_res.num_root_moves = nm;
     if (nm <= 0) {
         float tv = 0.0f;
-        if (!nd->is_term && !game_is_terminal(&g_root_state, &tv)) {
+        if (!nd->is_term && st && !game_is_terminal(st, &tv)) {
             uint32_t tmp[GAME_MAX_LEGAL];
-            int nfb = game_gen_moves(&g_root_state, tmp);
+            int nfb = game_gen_moves(st, tmp);
             if (nfb > 0) {
                 g_mcts_res.num_root_moves = 1;
                 g_mcts_res.move_id[0] = tmp[0];
@@ -650,5 +649,82 @@ BP_EXPORT uintptr_t wasm_mcts_get_result(int use_lcb) {
         cur = ce[ck].child;
     }
     g_mcts_res.pv_len = pvl;
+    return (uintptr_t)&g_mcts_res;
+}
+
+BP_EXPORT uintptr_t wasm_mcts_get_result(int use_lcb) {
+    return bp_fill_mcts_result_from_node(g_root_id, &g_root_state, use_lcb);
+}
+
+// Strictly read-only peek into existing MCTS tree (zero mutation to tree, root, or TT!)
+static uintptr_t bp_mcts_peek_state(const GameState* st, int use_lcb) {
+    if (g_in_flight != 0 || g_root_id < 0 || g_root_id >= g_node_cnt || g_node_cnt <= 0) return 0;
+    uint64_t target_h = game_hash(st);
+    float term_val = 0.0f;
+    uint8_t target_term = (uint8_t)(game_is_terminal(st, &term_val) ? 1 : 0);
+    int r = g_root_id;
+    int hit = -1;
+    if (g_nodes[r].hash == target_h && g_nodes[r].state == 2 && g_nodes[r].is_term == target_term) {
+        hit = r;
+    } else if (g_nodes[r].state == 2) {
+        int nm = g_nodes[r].num_moves;
+        for (int k = 0; k < nm && hit < 0; ++k) {
+            int c1 = g_edges[g_nodes[r].edge_off + k].child;
+            if (c1 < 0 || c1 >= g_node_cnt) continue;
+            if (g_nodes[c1].hash == target_h && g_nodes[c1].state == 2 && g_nodes[c1].is_term == target_term) {
+                hit = c1; break;
+            }
+            if (g_nodes[c1].state == 2) {
+                int nm2 = g_nodes[c1].num_moves;
+                for (int j = 0; j < nm2 && hit < 0; ++j) {
+                    int c2 = g_edges[g_nodes[c1].edge_off + j].child;
+                    if (c2 >= 0 && c2 < g_node_cnt && g_nodes[c2].hash == target_h &&
+                        g_nodes[c2].state == 2 && g_nodes[c2].is_term == target_term) {
+                        hit = c2; break;
+                    }
+                }
+            }
+        }
+    }
+    if (hit < 0) return 0;
+    if (!target_term && g_nodes[hit].num_moves == 0) return 0;
+    return bp_fill_mcts_result_from_node(hit, st, use_lcb);
+}
+
+// Strictly read-only 0-ply root priors from batch slot 0 outputs (zero mutation to tree or TT!)
+static uintptr_t bp_mcts_eval_root_priors(const GameState* st) {
+    float val = g_batch_val[0];
+    float mar = g_batch_mar[0];
+    if (val > 1.0f) val = 1.0f; else if (val < -1.0f) val = -1.0f;
+    uint32_t moves[GAME_MAX_LEGAL];
+    float priors[GAME_MAX_LEGAL];
+    int nm = game_gen_moves(st, moves);
+    if (nm > GAME_MAX_LEGAL) nm = GAME_MAX_LEGAL;
+    if (nm > 0) game_compute_priors(st, 0, moves, nm, priors, 1.0f);
+    g_mcts_res.total_sims = 0;
+    g_mcts_res.cache_hits = 0;
+    g_mcts_res.neural_evals = 0;
+    g_mcts_res.nodes = 0;
+    g_mcts_res.root_done = 0;
+    g_mcts_res.root_q = val;
+    g_mcts_res.root_mar = mar;
+    g_mcts_res.num_root_moves = nm;
+    int best_k = -1;
+    float best_p = -1e30f;
+    for (int k = 0; k < nm; ++k) {
+        g_mcts_res.move_id[k] = moves[k];
+        g_mcts_res.move_n[k] = 0;
+        g_mcts_res.move_q[k] = val;
+        g_mcts_res.move_prior[k] = priors[k];
+        if (priors[k] > best_p) { best_p = priors[k]; best_k = k; }
+    }
+    if (best_k >= 0) {
+        g_mcts_res.best_move = (int32_t)moves[best_k];
+        g_mcts_res.pv_moves[0] = (int32_t)moves[best_k];
+        g_mcts_res.pv_len = 1;
+    } else {
+        g_mcts_res.best_move = -1;
+        g_mcts_res.pv_len = 0;
+    }
     return (uintptr_t)&g_mcts_res;
 }

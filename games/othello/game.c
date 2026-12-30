@@ -2414,8 +2414,7 @@ WASM_EXPORT int wasm_mcts_get_total_sims(void) {
     return g_total_sims;
 }
 
-WASM_EXPORT uintptr_t wasm_mcts_get_result(int use_lcb) {
-    int root = g_root_id;
+static uintptr_t fill_mcts_result_from_node(int root, int use_lcb) {
     g_mcts_res.total_sims = g_total_sims;
     g_mcts_res.cache_hits = g_cache_hits;
     g_mcts_res.neural_evals = g_neural_evals;
@@ -2491,6 +2490,111 @@ WASM_EXPORT uintptr_t wasm_mcts_get_result(int use_lcb) {
         cur = ce[ck].child;
     }
     g_mcts_res.pv_len = pvl;
+    return (uintptr_t)&g_mcts_res;
+}
+
+WASM_EXPORT uintptr_t wasm_mcts_get_result(int use_lcb) {
+    return fill_mcts_result_from_node(g_root_id, use_lcb);
+}
+
+// Strictly read-only peek into existing MCTS tree (zero mutation to tree, root, or ecache!)
+WASM_EXPORT uintptr_t wasm_mcts_peek_root(uint32_t my_lo, uint32_t my_hi, uint32_t opp_lo, uint32_t opp_hi, int use_lcb) {
+    if (g_in_flight != 0 || g_node_cnt <= 0 || g_root_id < 0 || g_root_id >= g_node_cnt) return 0;
+    uint64_t my  = ((uint64_t)my_hi << 32)  | (uint64_t)my_lo;
+    uint64_t opp = ((uint64_t)opp_hi << 32) | (uint64_t)opp_lo;
+    int r = g_root_id;
+    int hit = -1;
+    if (g_nodes[r].my == my && g_nodes[r].opp == opp && g_nodes[r].state == 2 && !g_nodes[r].is_term) {
+        hit = r;
+    } else if (g_nodes[r].state == 2) {
+        int nm = g_nodes[r].num_moves;
+        for (int k = 0; k < nm && hit < 0; ++k) {
+            int c1 = g_edges[g_nodes[r].edge_off + k].child;
+            if (c1 < 0 || c1 >= g_node_cnt) continue;
+            if (g_nodes[c1].my == my && g_nodes[c1].opp == opp && g_nodes[c1].state == 2 && !g_nodes[c1].is_term) {
+                hit = c1; break;
+            }
+            if (g_nodes[c1].state == 2) {
+                int nm2 = g_nodes[c1].num_moves;
+                for (int j = 0; j < nm2 && hit < 0; ++j) {
+                    int c2 = g_edges[g_nodes[c1].edge_off + j].child;
+                    if (c2 >= 0 && c2 < g_node_cnt && g_nodes[c2].my == my && g_nodes[c2].opp == opp &&
+                        g_nodes[c2].state == 2 && !g_nodes[c2].is_term) {
+                        hit = c2; break;
+                    }
+                }
+            }
+        }
+    }
+    if (hit < 0 || g_nodes[hit].num_moves <= 0) return 0;
+    return fill_mcts_result_from_node(hit, use_lcb);
+}
+
+// Strictly read-only 0-ply root priors from batch slot 0 outputs (zero mutation to tree or ecache!)
+WASM_EXPORT uintptr_t wasm_mcts_eval_root_priors(uint32_t my_lo, uint32_t my_hi, uint32_t opp_lo, uint32_t opp_hi) {
+    uint64_t my  = ((uint64_t)my_hi << 32)  | (uint64_t)my_lo;
+    uint64_t opp = ((uint64_t)opp_hi << 32) | (uint64_t)opp_lo;
+    const float* lg = g_batch_logits;
+    float val = g_batch_val[0];
+    float mar = g_batch_mar[0];
+    if (val > 1.0f) val = 1.0f; else if (val < -1.0f) val = -1.0f;
+    g_mcts_res.total_sims = 0;
+    g_mcts_res.cache_hits = 0;
+    g_mcts_res.neural_evals = 0;
+    g_mcts_res.nodes = 0;
+    g_mcts_res.root_done = 0;
+    g_mcts_res.root_q = val;
+    g_mcts_res.root_mar = mar;
+    uint64_t leg = legal_moves_bb(my, opp);
+    if (leg != 0ULL) {
+        int nm = 0;
+        uint64_t rem = leg;
+        float mx = -1e30f;
+        while (rem && nm < 36) {
+            int sq = ctz64(rem); rem &= rem - 1;
+            g_mcts_res.move_sq[nm] = sq;
+            g_mcts_res.move_n[nm] = 0;
+            g_mcts_res.move_q[nm] = val;
+            float v = lg[sq];
+            g_mcts_res.move_prior[nm] = v;
+            if (v > mx) mx = v;
+            ++nm;
+        }
+        g_mcts_res.num_root_moves = nm;
+        int best_k = 0;
+        if (nm == 1) {
+            g_mcts_res.move_prior[0] = 1.0f;
+        } else {
+            float sm = 0.0f;
+            for (int k = 0; k < nm; ++k) {
+                float e = m_expf(g_mcts_res.move_prior[k] - mx);
+                g_mcts_res.move_prior[k] = e;
+                sm += e;
+            }
+            float inv = 1.0f / (sm > 1e-12f ? sm : 1e-12f);
+            float best_p = -1e30f;
+            for (int k = 0; k < nm; ++k) {
+                g_mcts_res.move_prior[k] *= inv;
+                if (g_mcts_res.move_prior[k] > best_p) { best_p = g_mcts_res.move_prior[k]; best_k = k; }
+            }
+        }
+        g_mcts_res.best_move = g_mcts_res.move_sq[best_k];
+        g_mcts_res.pv_moves[0] = g_mcts_res.move_sq[best_k];
+        g_mcts_res.pv_len = 1;
+    } else if (legal_moves_bb(opp, my) != 0ULL) {
+        g_mcts_res.num_root_moves = 1;
+        g_mcts_res.move_sq[0] = -1;
+        g_mcts_res.move_n[0] = 0;
+        g_mcts_res.move_q[0] = val;
+        g_mcts_res.move_prior[0] = 1.0f;
+        g_mcts_res.best_move = -1;
+        g_mcts_res.pv_moves[0] = -1;
+        g_mcts_res.pv_len = 1;
+    } else {
+        g_mcts_res.num_root_moves = 0;
+        g_mcts_res.best_move = -1;
+        g_mcts_res.pv_len = 0;
+    }
     return (uintptr_t)&g_mcts_res;
 }
 
