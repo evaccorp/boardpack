@@ -74,6 +74,9 @@ std::optional<FourTuple> BiasedRttPathSelector::select(
     if (!current_key.has_value()) {
         return best->first;
     }
+    if (best->first == *current) {
+        return std::nullopt;
+    }
 
     const auto [best_tier, best_biased] = best->second;
     const auto [cur_tier, cur_biased] = *current_key;
@@ -82,9 +85,15 @@ std::optional<FourTuple> BiasedRttPathSelector::select(
         // Immediate switch across tiers (e.g., Relay -> Primary).
         return best->first;
     }
-    if (saturating_add_i64(best_biased, kRttSwitchingMinUs) <= cur_biased) {
-        // Same tier: switch only when biased RTT improves by at least 5ms.
-        return best->first;
+    if (cur_biased > best_biased) {
+        const int64_t diff =
+            (best_biased < 0 && cur_biased > std::numeric_limits<int64_t>::max() + best_biased)
+                ? std::numeric_limits<int64_t>::max()
+                : (cur_biased - best_biased);
+        if (diff >= kRttSwitchingMinUs) {
+            // Same tier: switch only when biased RTT improves by at least 5ms.
+            return best->first;
+        }
     }
     return std::nullopt;
 }

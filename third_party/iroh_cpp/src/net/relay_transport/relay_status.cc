@@ -119,6 +119,7 @@ void HomeRelayWatch::update_and_notify(std::optional<RelayStatus> next) {
         return;
     }
     state->current = std::move(next);
+    const uint64_t my_rev = ++state->revision;
     const std::optional<RelayStatus> snapshot = state->current;
 
     // Snapshot (id, callback) pairs and re-verify subscription membership before each
@@ -129,6 +130,9 @@ void HomeRelayWatch::update_and_notify(std::optional<RelayStatus> next) {
         cbs.emplace_back(sub.id, sub.cb);
     }
     for (auto& [id, cb] : cbs) {
+        if (state->revision != my_rev) {
+            break;
+        }
         const bool still_subscribed = std::any_of(
             state->subscribers.begin(), state->subscribers.end(),
             [id](const Subscriber& s) { return s.id == id; });

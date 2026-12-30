@@ -21,7 +21,7 @@ ChannelSendStatus RelaySendChannel::try_send(RelaySendItem item, std::function<v
         queue_.push_back(std::move(item));
         return ChannelSendStatus::Sent;
     }
-    if (on_wake) {
+    if (on_wake && waiters_.size() < kMaxChannelWaiters) {
         waiters_.push_back(std::move(on_wake));
     }
     return ChannelSendStatus::Full;
@@ -155,9 +155,12 @@ PollRecvResult RelayTransport::poll_recv(std::span<std::span<uint8_t>> bufs,
             continue;
         }
 
-        const size_t num_segments = dm->datagrams.is_batch()
-                                        ? (buf_out.size() / static_cast<size_t>(*dm->datagrams.segment_size))
-                                        : 1;
+        size_t num_segments = 1;
+        if (dm->datagrams.is_batch()) {
+            const size_t effective_seg = std::min(
+                static_cast<size_t>(*dm->datagrams.segment_size), dm->datagrams.contents.size());
+            num_segments = (effective_seg > 0) ? (buf_out.size() / effective_seg) : 0;
+        }
         relay::Datagrams taken = dm->datagrams.take_segments(num_segments);
         const bool empty_now = taken.contents.empty();
         const bool empty_after = dm->datagrams.contents.empty();
@@ -187,6 +190,10 @@ PollRecvResult RelayTransport::poll_recv(std::span<std::span<uint8_t>> bufs,
 
     if (num_msgs > 0) {
         return PollRecvResult::ready(num_msgs);
+    }
+
+    if (!pending_item_.has_value() && recv_queue_.empty()) {
+        return recv_closed_ ? PollRecvResult::closed() : PollRecvResult::pending();
     }
 
     if (!bufs.empty()) {
@@ -238,12 +245,13 @@ void RelayTransport::check_connections_after_network_change(bool force_reconnect
 
 void RelayTransport::close(std::function<void()> on_done) {
     recv_closed_ = true;
+    auto actor = actor_;
     auto waker = recv_waker_;
     if (waker) {
         waker();
     }
-    if (actor_) {
-        actor_->close_all_active_relays(std::move(on_done));
+    if (actor) {
+        actor->close_all_active_relays(std::move(on_done));
     } else if (on_done) {
         on_done();
     }

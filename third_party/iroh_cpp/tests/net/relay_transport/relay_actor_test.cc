@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1024,6 +1025,169 @@ TEST(RelayActorTest, ReentrantStopAndCheckConnectionInWatchersAreSafe) {
         actor->stop();
         loop.drain_ready();
     }
+}
+
+TEST(RelayActorTest, HomeWatchRevisionAbortAndCloseClearsHomeWatch) {
+    // 1. HomeRelayWatch aborts outer delivery loop when a watcher changes the revision.
+    HomeRelayWatch watch;
+    const RelayUrl u1 = RelayUrl::parse("https://rev1.relay.example.com/").value();
+    const RelayUrl u2 = RelayUrl::parse("https://rev2.relay.example.com/").value();
+    std::vector<RelayUrl> seen_by_second;
+    watch.subscribe([&](const std::optional<RelayStatus>& st) {
+        if (st.has_value() && st->url == u1) {
+            watch.set(u2, RelayConnectionState::connecting());
+        }
+    });
+    watch.subscribe([&](const std::optional<RelayStatus>& st) {
+        if (st.has_value()) {
+            seen_by_second.push_back(st->url);
+        }
+    });
+    watch.set(u1, RelayConnectionState::connecting());
+    ASSERT_EQ(seen_by_second.size(), 1U);
+    EXPECT_EQ(seen_by_second[0], u2);
+
+    // 2. RelayActor::close_all_active_relays() clears my_relay before invoking on_done.
+    io::MockEventLoop loop;
+    MockWsRelayClient ws(loop);
+    ws.add_server(MockRelayEndpointConfig{.relay_url = u1});
+    RelayActorConfig cfg{};
+    cfg.secret_key = make_key(90);
+    cfg.relay_map = relay::RelayMap::from_url(u1);
+    auto actor = RelayActor::create(loop, ws, std::move(cfg), nullptr);
+    actor->set_home_relay(u1);
+    loop.drain_ready();
+    ASSERT_TRUE(actor->home_relay_watch().is_online());
+    bool cleared_before_done = false;
+    actor->close_all_active_relays([&]() {
+        cleared_before_done = !actor->home_relay_watch().get().has_value();
+    });
+    loop.drain_ready();
+    EXPECT_TRUE(cleared_before_done);
+
+    // 3. ActiveRelayActor::finish_stop() marks home relay disconnected.
+    HomeRelayWatch standalone_watch;
+    standalone_watch.set(u2, RelayConnectionState::disconnected());
+    ws.add_server(MockRelayEndpointConfig{.relay_url = u2});
+    ActiveRelayActorOptions opts{};
+    opts.url = u2;
+    opts.secret_key = make_key(91);
+    opts.is_home_relay = true;
+    opts.my_relay = standalone_watch;
+    auto standalone = ActiveRelayActor::create(loop, ws, std::move(opts));
+    standalone->start();
+    loop.drain_ready();
+    ASSERT_TRUE(standalone_watch.is_online());
+    standalone->stop();
+    loop.drain_ready();
+    ASSERT_TRUE(standalone_watch.get().has_value());
+    EXPECT_TRUE(standalone_watch.get()->state.is_disconnected());
+}
+
+TEST(RelayActorTest, DrainingCapAndTestPingCapTimeoutAndBackoffSaturation) {
+    // 1. Draining actors count against max_active_relays (oldest draining aborted).
+    io::MockEventLoop loop;
+    MockWsRelayClient ws(loop);
+    const RelayUrl u1 = RelayUrl::parse("https://drain1.relay.example.com/").value();
+    const RelayUrl u2 = RelayUrl::parse("https://drain2.relay.example.com/").value();
+    ws.add_server(MockRelayEndpointConfig{.relay_url = u1, .ignore_client_close = true});
+    ws.add_server(MockRelayEndpointConfig{.relay_url = u2});
+
+    RelayActorConfig cfg{};
+    cfg.secret_key = make_key(92);
+    cfg.max_active_relays = 1;
+    cfg.relay_map = relay::RelayMap::from_urls({u1, u2});
+    auto actor = RelayActor::create(loop, ws, std::move(cfg), nullptr);
+    const EndpointId dst = make_key(93).public_key();
+    ASSERT_TRUE(actor->send(u1, dst, relay::Datagrams::from_string("1")));
+    loop.drain_ready();
+    auto a1 = actor->get_active_relay(u1);
+    ASSERT_NE(a1, nullptr);
+    ASSERT_TRUE(a1->is_connected());
+
+    // Starting u2 evicts u1 into Closing, then aborts u1 because ignore_client_close holds it.
+    ASSERT_TRUE(actor->send(u2, dst, relay::Datagrams::from_string("2")));
+    loop.drain_ready();
+    EXPECT_TRUE(a1->is_stopped());
+    EXPECT_TRUE(actor->has_active_relay(u2));
+    actor->close_all_active_relays();
+    loop.drain_ready();
+
+    // 2. ActiveRelayActor::ping_server caps pending_test_pings_ and times out unanswered pings.
+    io::MockEventLoop loop2;
+    MockWsRelayClient ws2(loop2);
+    const RelayUrl up = RelayUrl::parse("https://pingcap.relay.example.com/").value();
+    ws2.add_server(MockRelayEndpointConfig{.relay_url = up, .drop_pings = true});
+    ActiveRelayActorOptions popts{};
+    popts.url = up;
+    popts.secret_key = make_key(94);
+    popts.ping_timeout = std::chrono::milliseconds{50};
+    auto pactor = ActiveRelayActor::create(loop2, ws2, std::move(popts));
+    pactor->start();
+    loop2.drain_ready();
+    ASSERT_TRUE(pactor->is_connected());
+
+    size_t failed = 0;
+    for (size_t i = 0; i < kMaxPendingTestPings + 5; ++i) {
+        pactor->ping_server([&](bool ok) {
+            if (!ok) ++failed;
+        });
+    }
+    loop2.drain_ready();
+    EXPECT_EQ(failed, 5U);
+    loop2.advance_ms(60);
+    EXPECT_EQ(failed, kMaxPendingTestPings + 5);
+    pactor->stop();
+    loop2.drain_ready();
+
+    // 3. ExponentialBackoff saturates near INT64_MAX instead of overflowing.
+    ExponentialBackoff bo(std::numeric_limits<int64_t>::max() / 2,
+                          std::numeric_limits<int64_t>::max(), /*deterministic_seed=*/42);
+    const int64_t d1 = bo.next_delay_ms();
+    const int64_t d2 = bo.next_delay_ms();
+    EXPECT_GE(d1, std::numeric_limits<int64_t>::max() / 2);
+    EXPECT_GE(d2, std::numeric_limits<int64_t>::max() / 2);
+}
+
+TEST(RelayActorTest, RejectsNumericSuffixHostAndSetHomeRelayAbortsStaleOuter) {
+    io::MockEventLoop loop;
+    MockWsRelayClient ws(loop);
+    const RelayUrl u1 = RelayUrl::parse("https://home1.relay.example.com/").value();
+    const RelayUrl u2 = RelayUrl::parse("https://home2.relay.example.com/").value();
+    ws.add_server(MockRelayEndpointConfig{.relay_url = u1});
+    ws.add_server(MockRelayEndpointConfig{.relay_url = u2});
+
+    RelayActorConfig cfg{};
+    cfg.secret_key = make_key(95);
+    cfg.relay_map = relay::RelayMap::from_urls({u1, u2});
+    auto actor = RelayActor::create(loop, ws, std::move(cfg), nullptr);
+    const EndpointId dst = make_key(96).public_key();
+
+    // Numeric-suffix host rejected for peer relay outside relay_map.
+    if (auto bad = RelayUrl::parse("https://127.0.0.1./"); bad.is_ok()) {
+        EXPECT_FALSE(actor->send(bad.value(), dst, relay::Datagrams::from_string("x")));
+    }
+    if (auto bad2 = RelayUrl::parse("https://evil.0x7f000001/"); bad2.is_ok()) {
+        EXPECT_FALSE(actor->send(bad2.value(), dst, relay::Datagrams::from_string("x")));
+    }
+
+    // Reentrant set_home_relay(u2) inside watcher cancels outer set_home_relay(u1).
+    bool switched = false;
+    actor->home_relay_watch().subscribe([&](const std::optional<RelayStatus>& st) {
+        if (!switched && st.has_value() && st->url == u1) {
+            switched = true;
+            actor->set_home_relay(u2);
+        }
+    });
+    actor->set_home_relay(u1);
+    loop.drain_ready();
+    ASSERT_TRUE(actor->home_relay_watch().get().has_value());
+    EXPECT_EQ(actor->home_relay_watch().get()->url, u2);
+    EXPECT_FALSE(actor->has_active_relay(u1));
+    EXPECT_TRUE(actor->has_active_relay(u2));
+
+    actor->close_all_active_relays();
+    loop.drain_ready();
 }
 
 }  // namespace

@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <type_traits>
+
 #include <blake3.h>
 
 #include <array>
@@ -517,6 +519,13 @@ TEST(ClientSessionTest, RejectsUnsafeRelayUrlBeforeSigningV3Challenge) {
         EXPECT_EQ(open.error().kind, ConnectErrorKind::InvalidRelayUrl);
         EXPECT_FALSE(s.did_sign_challenge());
     }
+}
+
+TEST(ClientSessionTest, IsNonCopyableAndMovable) {
+    static_assert(!std::is_copy_constructible_v<RelayClientSession>);
+    static_assert(!std::is_copy_assignable_v<RelayClientSession>);
+    static_assert(std::is_move_constructible_v<RelayClientSession>);
+    static_assert(std::is_move_assignable_v<RelayClientSession>);
 }
 
 }  // namespace

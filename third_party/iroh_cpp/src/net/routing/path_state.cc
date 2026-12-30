@@ -156,8 +156,8 @@ void RemotePathState::insert_open_path(const base::TransportAddr& addr,
     auto& st = paths_[addr];
     st.status = PathStatus::open();
     record_source_bounded(st, source, now_us);
-    emit_pending_resolve_requests(std::nullopt);
     prune_paths();
+    emit_pending_resolve_requests(std::nullopt);
 }
 
 void RemotePathState::abandoned_path(const base::TransportAddr& addr, int64_t now_us) {
@@ -177,16 +177,21 @@ void RemotePathState::insert_multiple(const std::vector<base::TransportAddr>& ad
     const bool was_empty = paths_.empty();
     for (const auto& addr : addrs) {
         record_source_bounded(paths_[addr], source, now_us);
+        if (paths_.size() > kMaxTotalPathsPerPeer) {
+            prune_paths();
+        }
     }
+    prune_paths();
     if (was_empty && !paths_.empty()) {
         emit_pending_resolve_requests(std::nullopt);
     }
-    prune_paths();
 }
 
 void RemotePathState::resolve_remote(ResolveCallback cb) {
     if (!paths_.empty()) {
         if (cb) cb(Result<void, AddressLookupFailed>::ok());
+    } else if (pending_resolve_requests_.size() >= kMaxPendingResolveRequestsPerPeer) {
+        if (cb) cb(Result<void, AddressLookupFailed>::err(AddressLookupFailed{}));
     } else {
         pending_resolve_requests_.push_back(std::move(cb));
     }
@@ -197,6 +202,17 @@ void RemotePathState::address_lookup_finished(Result<void, AddressLookupFailed> 
         emit_pending_resolve_requests(std::move(result).error());
     } else {
         emit_pending_resolve_requests(std::nullopt);
+    }
+}
+
+void RemotePathState::fail_pending_resolve_requests(std::optional<AddressLookupFailed> err) {
+    if (pending_resolve_requests_.empty()) return;
+
+    auto waiters = std::move(pending_resolve_requests_);
+    pending_resolve_requests_.clear();
+    const AddressLookupFailed failure = err.value_or(AddressLookupFailed{});
+    for (auto& cb : waiters) {
+        if (cb) cb(Result<void, AddressLookupFailed>::err(failure));
     }
 }
 
@@ -227,9 +243,19 @@ std::vector<TransportAddrInfo> RemotePathState::to_remote_addrs() const {
     std::vector<TransportAddrInfo> out;
     out.reserve(paths_.size());
     for (const auto& [addr, state] : paths_) {
-        TransportAddrUsage usage = (state.status.kind == PathStatusKind::Open)
-                                       ? TransportAddrUsage::Active
-                                       : TransportAddrUsage::Inactive;
+        TransportAddrUsage usage = TransportAddrUsage::Inactive;
+        switch (state.status.kind) {
+            case PathStatusKind::Open:
+                usage = TransportAddrUsage::Active;
+                break;
+            case PathStatusKind::Unusable:
+                usage = TransportAddrUsage::Unusable;
+                break;
+            case PathStatusKind::Inactive:
+            case PathStatusKind::Unknown:
+                usage = TransportAddrUsage::Inactive;
+                break;
+        }
         out.push_back(TransportAddrInfo{addr, usage});
     }
     return out;

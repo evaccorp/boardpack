@@ -307,7 +307,8 @@ Result<void, VerificationError> KeyMaterialClientAuth::verify(
     std::array<uint8_t, 16> actual_suffix{};
     std::memcpy(actual_suffix.data(), km->data() + 16, 16);
 
-    if (actual_suffix != key_material_suffix) {
+    if (CRYPTO_memcmp(actual_suffix.data(), key_material_suffix.data(),
+                      actual_suffix.size()) != 0) {
         return Err(VerificationError{
             VerificationErrorKind::MismatchedSuffix,
             "Client didn't extract the same keying material (suffix mismatch)",

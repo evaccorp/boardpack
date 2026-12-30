@@ -779,5 +779,123 @@ TEST(NetReportHttpsProbeTest, EnforcesMaxResponseBytesAndRejectsUnsafeUrls) {
     EXPECT_EQ(http.requests().size(), reqs_before);
 }
 
+TEST(NetReportClientTest, IncrementalEmptyPlanPreservesLastReportAndMoveAssignStopsOld) {
+    io::MockEventLoop loop;
+    const auto relay_a = parse_relay("https://a.preserve.example.test/");
+    MockHttpClient http(&loop);
+    http.set_handler([&](std::shared_ptr<RecordedRequest> rec) {
+        io::HttpResponse resp;
+        resp.status_code = 200;
+        http.respond_after(rec, 15, std::move(resp));
+    });
+
+    NetReportClient client(&loop, &http, {relay_a});
+    std::optional<Report> r0;
+    (void)client.get_report(false, [&](Report r) { r0 = std::move(r); });
+    loop.advance_ms(250);
+    ASSERT_TRUE(r0.has_value());
+    EXPECT_EQ(r0->preferred_relay, std::optional<base::RelayUrl>(relay_a));
+
+    // Incremental call returns copy of last report without wiping preferred_relay.
+    loop.advance_ms(1'000);
+    std::optional<Report> r1;
+    (void)client.get_report(false, [&](Report r) { r1 = std::move(r); });
+    loop.drain_ready();
+    ASSERT_TRUE(r1.has_value());
+    EXPECT_EQ(r1->preferred_relay, std::optional<base::RelayUrl>(relay_a));
+    EXPECT_EQ(r1->relay_latency.get(relay_a), std::optional<int64_t>(15'000));
+    ASSERT_TRUE(client.last_report().has_value());
+    EXPECT_EQ(client.last_report()->preferred_relay, std::optional<base::RelayUrl>(relay_a));
+
+    // Move-assignment stops the old client's in-flight run.
+    bool old_cb_called = false;
+    bool old_watch_called = false;
+    (void)client.watch_report([&](const Report&) { old_watch_called = true; });
+    (void)client.get_report(true, [&](Report) { old_cb_called = true; });
+    NetReportClient replacement(&loop, &http, {});
+    client = std::move(replacement);
+    loop.advance_ms(500);
+    EXPECT_FALSE(old_cb_called);
+    EXPECT_FALSE(old_watch_called);
+}
+
+TEST(NetReportClientTest, SetRelaysSettlesPendingAndSelectivelyPrunesHistory) {
+    io::MockEventLoop loop;
+    const auto relay_keep = parse_relay("https://keep.relay.example.test/");
+    const auto relay_drop = parse_relay("https://drop.relay.example.test/");
+    const auto relay_new = parse_relay("https://new.relay.example.test/");
+    MockHttpClient http(&loop);
+    bool hang_requests = false;
+    http.set_handler([&](std::shared_ptr<RecordedRequest> rec) {
+        if (hang_requests) return;
+        io::HttpResponse resp;
+        resp.status_code = 200;
+        const int64_t d = (rec->request.url.find("drop") != std::string::npos) ? 10 : 20;
+        http.respond_after(rec, d, std::move(resp));
+    });
+
+    NetReportClient client(&loop, &http, {relay_keep, relay_drop});
+    std::optional<Report> initial;
+    (void)client.get_report(true, [&](Report r) { initial = std::move(r); });
+    loop.advance_ms(300);
+    ASSERT_TRUE(initial.has_value());
+    EXPECT_EQ(initial->preferred_relay, std::optional<base::RelayUrl>(relay_drop));
+
+    // Remove relay_drop while keeping relay_keep: surviving relay history preserved,
+    // removed relay pruned and preferred_relay cleared.
+    client.set_relays({relay_keep, relay_new});
+    ASSERT_TRUE(client.last_report().has_value());
+    EXPECT_EQ(client.last_report()->relay_latency.get(relay_keep), std::optional<int64_t>(20'000));
+    EXPECT_FALSE(client.last_report()->relay_latency.get(relay_drop).has_value());
+    EXPECT_FALSE(client.last_report()->preferred_relay.has_value());
+
+    // Start a hanging report, then call set_relays(): pending callback must settle without
+    // updating watchers or history.
+    hang_requests = true;
+    int watch_calls = 0;
+    (void)client.watch_report([&](const Report&) { ++watch_calls; });
+    std::optional<Report> settled;
+    (void)client.get_report(true, [&](Report r) { settled = std::move(r); });
+    loop.advance_ms(250);
+    EXPECT_FALSE(settled.has_value());
+    client.set_relays({relay_keep});
+    loop.drain_ready();
+    EXPECT_TRUE(settled.has_value());
+    EXPECT_EQ(watch_calls, 0);
+}
+
+TEST(NetReportHistoryTest, CapsPrevPrunesFutureAndUsesExactTwoThirdsHysteresis) {
+    ReportHistory hist(0);
+    const auto r1 = parse_relay("https://r1.hist.example.test/");
+    const auto r2 = parse_relay("https://r2.hist.example.test/");
+
+    // Future-dated report is pruned when adding an earlier timestamp report.
+    Report future;
+    future.relay_latency.update_relay(r2, 1'000, Probe::Https);
+    hist.add_report_history_and_set_preferred_relay(future, 100'000'000);
+    EXPECT_EQ(hist.prev_len(), 1u);
+
+    Report cur;
+    cur.relay_latency.update_relay(r1, 50'000, Probe::Https);
+    hist.add_report_history_and_set_preferred_relay(cur, 1'000);
+    EXPECT_EQ(cur.preferred_relay, std::optional<base::RelayUrl>(r1));
+
+    // Hysteresis with exact 2/3 floor on QAD/lowest latency across probes.
+    Report next;
+    next.relay_latency.update_relay(r1, 90'000, Probe::Https);
+    next.relay_latency.update_relay(r1, 30'000, Probe::QadIpv4);  // best for r1 is 30ms
+    next.relay_latency.update_relay(r2, 25'000, Probe::Https);    // > floor(30ms * 2 / 3) = 20ms
+    hist.add_report_history_and_set_preferred_relay(next, 2'000);
+    EXPECT_EQ(next.preferred_relay, std::optional<base::RelayUrl>(r1));
+
+    // Cap prev_ at kMaxReportHistoryEntries.
+    for (size_t i = 0; i < kMaxReportHistoryEntries + 20; ++i) {
+        Report r;
+        r.relay_latency.update_relay(r1, 10'000, Probe::Https);
+        hist.add_report_history_and_set_preferred_relay(r, static_cast<int64_t>(10'000 + i));
+    }
+    EXPECT_LE(hist.prev_len(), kMaxReportHistoryEntries);
+}
+
 }  // namespace
 }  // namespace iroh::net::net_report

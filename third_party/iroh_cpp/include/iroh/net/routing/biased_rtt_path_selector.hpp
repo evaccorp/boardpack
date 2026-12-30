@@ -2,6 +2,7 @@
 
 #include <compare>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <vector>
@@ -68,11 +69,31 @@ struct TransportBias {
     static constexpr TransportBias primary() noexcept { return {TransportTier::Primary, 0}; }
     static constexpr TransportBias backup() noexcept { return {TransportTier::Backup, 0}; }
 
+    static constexpr int64_t saturating_add_i64(int64_t a, int64_t b) noexcept {
+        if (b > 0 && a > std::numeric_limits<int64_t>::max() - b) {
+            return std::numeric_limits<int64_t>::max();
+        }
+        if (b < 0 && a < std::numeric_limits<int64_t>::min() - b) {
+            return std::numeric_limits<int64_t>::min();
+        }
+        return a + b;
+    }
+
+    static constexpr int64_t saturating_sub_i64(int64_t a, int64_t b) noexcept {
+        if (b < 0 && a > std::numeric_limits<int64_t>::max() + b) {
+            return std::numeric_limits<int64_t>::max();
+        }
+        if (b > 0 && a < std::numeric_limits<int64_t>::min() + b) {
+            return std::numeric_limits<int64_t>::min();
+        }
+        return a - b;
+    }
+
     constexpr TransportBias with_rtt_advantage_us(int64_t advantage_us) const noexcept {
-        return {tier, rtt_bias_us - advantage_us};
+        return {tier, saturating_sub_i64(rtt_bias_us, advantage_us)};
     }
     constexpr TransportBias with_rtt_disadvantage_us(int64_t disadvantage_us) const noexcept {
-        return {tier, rtt_bias_us + disadvantage_us};
+        return {tier, saturating_add_i64(rtt_bias_us, disadvantage_us)};
     }
 
     auto operator<=>(const TransportBias& other) const = default;

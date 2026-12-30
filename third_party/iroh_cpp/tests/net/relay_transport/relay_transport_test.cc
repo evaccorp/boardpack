@@ -321,5 +321,86 @@ TEST(RelayTransportTest, EndToEndSendRecvAndOnlineWatch) {
     EXPECT_TRUE(t_a.is_closed());
 }
 
+TEST(RelayTransportTest, CloseSurvivesReentrantWakerAndPollRecvHandlesShortBatchAndClosed) {
+    // 1. RelaySendChannel caps waiters at kMaxChannelWaiters.
+    {
+        RelaySendChannel ch(/*capacity=*/1);
+        const RelayUrl u = RelayUrl::parse("https://ch.relay.example.com/").value();
+        const EndpointId peer = make_key(71).public_key();
+        EXPECT_EQ(ch.try_send(RelaySendItem{peer, u, relay::Datagrams::from_string("fill")}),
+                  ChannelSendStatus::Sent);
+        size_t woken = 0;
+        for (size_t i = 0; i < kMaxChannelWaiters + 100; ++i) {
+            EXPECT_EQ(ch.try_send(RelaySendItem{peer, u, relay::Datagrams::from_string("w")},
+                                  [&]() { ++woken; }),
+                      ChannelSendStatus::Full);
+        }
+        ch.close();
+        EXPECT_EQ(woken, kMaxChannelWaiters);
+    }
+
+    // 2. RelayTransport::poll_recv handles batched datagram with contents.size() < segment_size.
+    {
+        io::MockEventLoop loop;
+        MockWsRelayClient ws(loop);
+        const RelayUrl u = RelayUrl::parse("https://short-batch.relay.example.com/").value();
+        RelayActorConfig cfg{};
+        cfg.secret_key = make_key(72);
+        RelayTransport transport(loop, ws, std::move(cfg));
+
+        relay::Datagrams short_batch(relay::EcnCodepoint::None, uint16_t{1200},
+                                     std::vector<uint8_t>{'a', 'b', 'c', 'd'});
+        ASSERT_TRUE(transport.push_recv_datagram(
+            RelayRecvDatagram{u, make_key(73).public_key(), short_batch}));
+
+        std::array<uint8_t, 64> buf{};
+        std::array<std::span<uint8_t>, 1> bufs = {buf};
+        std::array<RelayRecvMeta, 1> metas{};
+        std::array<RelayRecvInfo, 1> infos{};
+        auto res = transport.poll_recv(bufs, metas, infos);
+        ASSERT_TRUE(res.is_ready());
+        ASSERT_EQ(res.count, 1U);
+        EXPECT_EQ(metas[0].len, 4U);
+    }
+
+    // 3. poll_recv returns Closed without self-waking when closed & empty (even after dropping).
+    {
+        io::MockEventLoop loop;
+        MockWsRelayClient ws(loop);
+        const RelayUrl u = RelayUrl::parse("https://close-empty.relay.example.com/").value();
+        RelayActorConfig cfg{};
+        cfg.secret_key = make_key(74);
+        RelayTransport transport(loop, ws, std::move(cfg));
+        ASSERT_TRUE(transport.push_recv_datagram(
+            RelayRecvDatagram{u, make_key(75).public_key(), relay::Datagrams{}}));
+        transport.close();
+
+        int wakes = 0;
+        transport.set_recv_waker([&]() { ++wakes; });
+        std::array<uint8_t, 16> buf{};
+        std::array<std::span<uint8_t>, 1> bufs = {buf};
+        std::array<RelayRecvMeta, 1> metas{};
+        std::array<RelayRecvInfo, 1> infos{};
+        auto res = transport.poll_recv(bufs, metas, infos);
+        EXPECT_TRUE(res.is_closed());
+        EXPECT_EQ(wakes, 0);
+    }
+
+    // 4. RelayTransport::close() survives waker reentrantly deleting the transport.
+    {
+        io::MockEventLoop loop;
+        MockWsRelayClient ws(loop);
+        const RelayUrl u = RelayUrl::parse("https://reent-close.relay.example.com/").value();
+        RelayActorConfig cfg{};
+        cfg.secret_key = make_key(76);
+        auto transport = std::make_unique<RelayTransport>(loop, ws, std::move(cfg));
+        bool done = false;
+        transport->set_recv_waker([&]() { transport.reset(); });
+        transport->close([&]() { done = true; });
+        loop.drain_ready();
+        EXPECT_TRUE(done);
+    }
+}
+
 }  // namespace
 }  // namespace iroh::net::relay_transport

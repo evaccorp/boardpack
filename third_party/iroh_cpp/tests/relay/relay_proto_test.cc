@@ -506,5 +506,21 @@ TEST(RelayProtoPropTest, RelayClientFrameDecodeNoPanic) {
     }
 }
 
+TEST(RelayProtoTest, StatusFrameRejectsTrailingBytes) {
+    const KeyCache cache = KeyCache::disabled();
+    std::vector<uint8_t> trailing{static_cast<uint8_t>(FrameType::Status), 0x00, 0x01};
+    auto res = RelayToClientFrame::decode(trailing, cache, ProtocolVersion::V2);
+    ASSERT_TRUE(res.is_err());
+    EXPECT_EQ(res.error().kind, RelayProtoErrorKind::InvalidFrame);
+
+    std::vector<uint8_t> empty{static_cast<uint8_t>(FrameType::Status)};
+    auto res_empty = RelayToClientFrame::decode(empty, cache, ProtocolVersion::V2);
+    ASSERT_TRUE(res_empty.is_err());
+    EXPECT_EQ(res_empty.error().kind, RelayProtoErrorKind::InvalidFrame);
+
+    std::vector<uint8_t> valid{static_cast<uint8_t>(FrameType::Status), 0x00};
+    EXPECT_TRUE(RelayToClientFrame::decode(valid, cache, ProtocolVersion::V2).is_ok());
+}
+
 }  // namespace
 }  // namespace iroh::relay

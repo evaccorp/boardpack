@@ -43,7 +43,7 @@ inline constexpr int64_t kFullReportIntervalMs = 5 * 60 * 1'000;
 /// Maximum age of historical reports retained for preferred-relay selection (5 min).
 inline constexpr int64_t kReportHistoryMaxAgeMs = 5 * 60 * 1'000;
 
-/// Maximum response body bytes drained on an HTTPS `/ping` probe (8 KiB).
+/// Maximum response body bytes accepted on an HTTPS `/ping` probe (8 KiB, fail-closed limit).
 inline constexpr size_t kMaxHttpsProbeBodyBytes = 8 * 1024;
 
 /// Target number of relay endpoints probed (`ENOUGH_ENDPOINTS`).
@@ -120,6 +120,9 @@ public:
 
     /// Merges all entries from `other` via `update_relay`.
     void merge(const RelayLatencies& other);
+
+    /// Removes all entries whose relay URL is not present in `allowed`.
+    void retain_relays(const std::set<base::RelayUrl>& allowed);
 
     /// Returns the lowest latency across all probe protocols for `url`, if present.
     [[nodiscard]] std::optional<int64_t> get(const base::RelayUrl& url) const;

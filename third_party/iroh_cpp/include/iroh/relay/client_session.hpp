@@ -131,6 +131,11 @@ class RelayClientSession {
 public:
     explicit RelayClientSession(RelayClientConfig config);
 
+    RelayClientSession(const RelayClientSession&) = delete;
+    RelayClientSession& operator=(const RelayClientSession&) = delete;
+    RelayClientSession(RelayClientSession&&) noexcept = default;
+    RelayClientSession& operator=(RelayClientSession&&) noexcept = default;
+
     /// Validates configuration and builds WebSocket upgrade parameters.
     [[nodiscard]] Result<ConnectRequest, ConnectError> build_connect_request(
         const KeyingMaterialExporter* exporter = nullptr) const;

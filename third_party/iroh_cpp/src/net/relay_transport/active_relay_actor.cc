@@ -3,7 +3,9 @@
 #include <openssl/rand.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
+#include <limits>
 #include <utility>
 
 namespace iroh::net::relay_transport {
@@ -27,13 +29,24 @@ std::optional<uint16_t> parse_http_reject_status(std::string_view error) {
 std::array<uint8_t, 8> random_ping_bytes() {
     std::array<uint8_t, 8> out{};
     if (RAND_bytes(out.data(), static_cast<int>(out.size())) != 1) {
-        static uint64_t seq = 1;
-        const uint64_t v = seq++;
-        for (size_t i = 0; i < 8; ++i) {
-            out[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFU);
+        static std::atomic<uint64_t> seq{1};
+        const uint64_t v = seq.fetch_add(1, std::memory_order_relaxed);
+        out[0] = 0x02U;  // Domain tag distinguishing ActiveRelayActor fallback.
+        for (size_t i = 1; i < 8; ++i) {
+            out[i] = static_cast<uint8_t>((v >> ((i - 1) * 8)) & 0xFFU);
         }
     }
     return out;
+}
+
+int64_t saturating_sub_nonneg(int64_t a, int64_t b) noexcept {
+    if (a <= b) {
+        return 0;
+    }
+    if (b < 0 && a > std::numeric_limits<int64_t>::max() + b) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    return a - b;
 }
 
 uint64_t count_datagram_segments(const relay::Datagrams& d) noexcept {
@@ -42,10 +55,10 @@ uint64_t count_datagram_segments(const relay::Datagrams& d) noexcept {
     }
     const uint64_t seg = static_cast<uint64_t>(*d.segment_size);
     const uint64_t len = static_cast<uint64_t>(d.contents.size());
-    if (len == 0) {
+    if (len == 0 || seg == 0) {
         return 1;
     }
-    return (len + seg - 1) / seg;
+    return ((len - 1) / seg) + 1;
 }
 
 }  // namespace
@@ -86,10 +99,16 @@ int64_t ExponentialBackoff::next_delay_ms() {
     // Add bounded random jitter in [0, base) capped to [min_delay_ms_, max_delay_ms_].
     const uint64_t span = static_cast<uint64_t>(std::max<int64_t>(1, base));
     const int64_t jitter = static_cast<int64_t>(next_random_u64() % span);
-    const int64_t delay = std::clamp(base + jitter, min_delay_ms_, max_delay_ms_);
+    const int64_t sum = (base > std::numeric_limits<int64_t>::max() - jitter)
+                            ? std::numeric_limits<int64_t>::max()
+                            : (base + jitter);
+    const int64_t delay = std::clamp(sum, min_delay_ms_, max_delay_ms_);
 
     if (current_base_ms_ < max_delay_ms_) {
-        current_base_ms_ = std::min(max_delay_ms_, current_base_ms_ * 2);
+        const int64_t doubled = (current_base_ms_ > std::numeric_limits<int64_t>::max() / 2)
+                                    ? std::numeric_limits<int64_t>::max()
+                                    : (current_base_ms_ * 2);
+        current_base_ms_ = std::min(max_delay_ms_, doubled);
     }
     ++attempts_;
     return delay;
@@ -134,6 +153,7 @@ std::chrono::microseconds ActiveRelayActor::now_us() const noexcept {
 }
 
 void ActiveRelayActor::start() {
+    auto self = shared_from_this();
     if (state_ != State::Idle) {
         return;
     }
@@ -142,6 +162,7 @@ void ActiveRelayActor::start() {
 }
 
 void ActiveRelayActor::stop() {
+    auto self = shared_from_this();
     stop_requested_ = true;
     if (state_ == State::Stopped || state_ == State::Closing) {
         return;
@@ -149,11 +170,15 @@ void ActiveRelayActor::stop() {
     if (test_backoff_complete_cb_) {
         auto cb = std::move(test_backoff_complete_cb_);
         cb(false);
+        if (state_ == State::Stopped || state_ == State::Closing) {
+            return;
+        }
     }
     begin_graceful_close();
 }
 
 void ActiveRelayActor::abort() {
+    auto self = shared_from_this();
     stop_requested_ = true;
     if (state_ == State::Stopped) {
         return;
@@ -161,11 +186,15 @@ void ActiveRelayActor::abort() {
     if (state_ == State::Connected) {
         ++metrics_->relay_conns_closed;
     }
+    cancel_all_timers();
+    state_ = State::Closing;
     if (test_backoff_complete_cb_) {
         auto cb = std::move(test_backoff_complete_cb_);
         cb(false);
+        if (state_ == State::Stopped) {
+            return;
+        }
     }
-    cancel_all_timers();
     if (ws_conn_) {
         auto conn = std::move(ws_conn_);
         conn->close(1000, "aborted");
@@ -174,6 +203,7 @@ void ActiveRelayActor::abort() {
 }
 
 bool ActiveRelayActor::try_send_datagram(RelaySendItem item) {
+    auto self = shared_from_this();
     if (state_ == State::Stopped || state_ == State::Closing || stop_requested_) {
         return false;
     }
@@ -219,6 +249,7 @@ void ActiveRelayActor::query_endpoint_route(const base::EndpointId& peer,
 }
 
 void ActiveRelayActor::set_home_relay(bool is_home) {
+    auto self = shared_from_this();
     is_home_relay_ = is_home;
     if (is_home_relay_ && state_ == State::Connected) {
         opts_.my_relay.set_status(opts_.url, RelayConnectionState::connected());
@@ -230,6 +261,7 @@ void ActiveRelayActor::set_home_relay(bool is_home) {
 }
 
 void ActiveRelayActor::check_connection(bool force_reconnect) {
+    auto self = shared_from_this();
     if (state_ != State::Connected) {
         return;
     }
@@ -242,10 +274,12 @@ void ActiveRelayActor::check_connection(bool force_reconnect) {
 }
 
 void ActiveRelayActor::ping_server(std::function<void(bool)> callback) {
+    auto self = shared_from_this();
     if (!callback) {
         return;
     }
-    if (state_ != State::Connected || !session_) {
+    if (state_ != State::Connected || !session_ ||
+        pending_test_pings_.size() >= kMaxPendingTestPings) {
         loop_.post([cb = std::move(callback)]() mutable { cb(false); });
         return;
     }
@@ -255,7 +289,28 @@ void ActiveRelayActor::ping_server(std::function<void(bool)> callback) {
         loop_.post([cb = std::move(callback)]() mutable { cb(false); });
         return;
     }
-    pending_test_pings_.push_back(PendingTestPing{payload, std::move(callback)});
+    const uint64_t ping_id = next_test_ping_id_++;
+    const int64_t timeout_ms = std::max<int64_t>(1, opts_.ping_timeout.count());
+    std::weak_ptr<ActiveRelayActor> weak = weak_from_this();
+    io::TimerId timer_id = loop_.schedule_after(timeout_ms, [weak, ping_id]() {
+        auto actor = weak.lock();
+        if (!actor) {
+            return;
+        }
+        std::function<void(bool)> expired_cb;
+        for (auto it = actor->pending_test_pings_.begin();
+             it != actor->pending_test_pings_.end(); ++it) {
+            if (it->id == ping_id) {
+                expired_cb = std::move(it->callback);
+                actor->pending_test_pings_.erase(it);
+                break;
+            }
+        }
+        if (expired_cb) {
+            expired_cb(false);
+        }
+    });
+    pending_test_pings_.push_back(PendingTestPing{ping_id, payload, std::move(callback), timer_id});
     flush_session_outgoing();
 }
 
@@ -344,6 +399,7 @@ void ActiveRelayActor::start_dial() {
     ws_opts.timeout_ms = kConnectTimeoutMs;
     ws_opts.max_message_size = req.max_ws_frame_size;
     ws_opts.insecure_skip_verify = opts_.insecure_skip_verify;
+    ws_opts.block_private_ips = opts_.block_private_ips;
 
     std::weak_ptr<ActiveRelayActor> weak = weak_from_this();
     connect_timer_ = loop_.schedule_after(kConnectTimeoutMs, [weak, attempt_id]() {
@@ -577,7 +633,20 @@ void ActiveRelayActor::record_endpoint_present(const base::EndpointId& id) {
         }
     }
     endpoints_lru_.push_front(id);
-    endpoints_present_.emplace(id, endpoints_lru_.begin());
+    struct LruRollback {
+        std::list<base::EndpointId>& list;
+        bool committed = false;
+        ~LruRollback() {
+            if (!committed) {
+                list.pop_front();
+            }
+        }
+    } rollback{endpoints_lru_};
+    auto [ins_it, inserted] = endpoints_present_.emplace(id, endpoints_lru_.begin());
+    (void)ins_it;
+    if (inserted) {
+        rollback.committed = true;
+    }
 }
 
 void ActiveRelayActor::erase_endpoint_present(const base::EndpointId& id) {
@@ -622,7 +691,8 @@ void ActiveRelayActor::handle_relay_frame(const relay::RelayToClientFrame& frame
         // Only mark the connection established when Pong actually matched our tracked Ping.
         if (pong_matched) {
             established_ = true;
-            if ((now_us().count() - connected_at_us_) >= kMinEstablishedDurationMs * 1'000) {
+            if (saturating_sub_nonneg(now_us().count(), connected_at_us_) >=
+                kMinEstablishedDurationMs * 1'000) {
                 fast_reconnect_streak_ = 0;
             }
             if (session_ && !session_->ping_tracker().has_pending_ping() &&
@@ -635,6 +705,9 @@ void ActiveRelayActor::handle_relay_frame(const relay::RelayToClientFrame& frame
         std::vector<std::function<void(bool)>> matched;
         for (auto it = pending_test_pings_.begin(); it != pending_test_pings_.end();) {
             if (it->payload == pong->payload) {
+                if (it->timeout_timer != io::kInvalidTimerId) {
+                    loop_.cancel_timer(it->timeout_timer);
+                }
                 matched.push_back(std::move(it->callback));
                 it = pending_test_pings_.erase(it);
             } else {
@@ -733,6 +806,9 @@ void ActiveRelayActor::send_ping_now() {
     if (state_ != State::Connected || !session_) {
         return;
     }
+    if (session_->ping_tracker().has_pending_ping()) {
+        return;
+    }
     auto res = session_->send_ping(now_us());
     if (res.is_ok()) {
         flush_session_outgoing();
@@ -774,8 +850,8 @@ void ActiveRelayActor::schedule_ping_timeout() {
         return;
     }
     const auto now = now_us();
-    const int64_t rem_us = (*deadline > now) ? (*deadline - now).count() : 0;
-    const int64_t delay_ms = (rem_us + 999) / 1000;
+    const int64_t rem_us = saturating_sub_nonneg(deadline->count(), now.count());
+    const int64_t delay_ms = (rem_us == 0) ? 0 : (((rem_us - 1) / 1000) + 1);
 
     const uint64_t attempt_id = current_attempt_id_;
     std::weak_ptr<ActiveRelayActor> weak = weak_from_this();
@@ -851,6 +927,7 @@ void ActiveRelayActor::schedule_undeliverable_flush() {
 
 void ActiveRelayActor::handle_connection_lost(std::shared_ptr<RelayConnectionFailure> failure,
                                               bool count_as_closed) {
+    auto self = shared_from_this();
     if (state_ == State::Stopped || state_ == State::Closing) {
         return;
     }
@@ -874,6 +951,9 @@ void ActiveRelayActor::handle_connection_lost(std::shared_ptr<RelayConnectionFai
     // cannot re-enter handle_connection_lost() or observe stale is_connected() == true.
     state_ = State::Backoff;
     fail_pending_test_pings();
+    if (state_ == State::Stopped) {
+        return;
+    }
 
     opts_.my_relay.set_status(opts_.url, RelayConnectionState::disconnected(std::move(failure)));
 
@@ -885,7 +965,8 @@ void ActiveRelayActor::handle_connection_lost(std::shared_ptr<RelayConnectionFai
     }
 
     const bool long_lived =
-        (now_us().count() - connected_at_us_) >= kMinEstablishedDurationMs * 1'000;
+        saturating_sub_nonneg(now_us().count(), connected_at_us_) >=
+        kMinEstablishedDurationMs * 1'000;
     if (was_established && (long_lived || fast_reconnect_streak_ == 0)) {
         if (long_lived) {
             fast_reconnect_streak_ = 0;
@@ -932,24 +1013,29 @@ void ActiveRelayActor::schedule_backoff(int64_t delay_ms) {
 }
 
 void ActiveRelayActor::begin_graceful_close() {
+    auto self = shared_from_this();
     if (state_ == State::Stopped || state_ == State::Closing) {
         return;
     }
     const bool was_connected = (state_ == State::Connected);
     cancel_all_timers();
     clear_endpoints_present();
-    fail_pending_test_pings();
 
     if (was_connected) {
+        // Transition state and account for the closed connection BEFORE firing callbacks.
         ++metrics_->relay_conns_closed;
         state_ = State::Closing;
+        fail_pending_test_pings();
+        if (state_ == State::Stopped) {
+            return;
+        }
         if (ws_conn_ && ws_conn_->is_open()) {
             std::weak_ptr<ActiveRelayActor> weak = weak_from_this();
             close_timer_ = loop_.schedule_after(kCloseTimeoutMs, [weak]() {
-                if (auto self = weak.lock()) {
-                    self->close_timer_ = io::kInvalidTimerId;
-                    if (self->state_ == State::Closing) {
-                        self->finish_stop();
+                if (auto actor = weak.lock()) {
+                    actor->close_timer_ = io::kInvalidTimerId;
+                    if (actor->state_ == State::Closing) {
+                        actor->finish_stop();
                     }
                 }
             });
@@ -973,6 +1059,8 @@ void ActiveRelayActor::finish_stop() {
     if (state_ == State::Stopped) {
         return;
     }
+    auto self = shared_from_this();
+    state_ = State::Stopped;
     cancel_all_timers();
     ++current_attempt_id_;
     if (ws_conn_) {
@@ -983,7 +1071,12 @@ void ActiveRelayActor::finish_stop() {
     send_queue_.clear();
     clear_endpoints_present();
     fail_pending_test_pings();
-    state_ = State::Stopped;
+    if (is_home_relay_) {
+        opts_.my_relay.set_status(
+            opts_.url,
+            RelayConnectionState::disconnected(
+                RelayConnectionFailure::other("Relay actor stopped")));
+    }
 
     auto on_exit = opts_.callbacks.on_exit;
     if (on_exit) {
@@ -1015,6 +1108,9 @@ void ActiveRelayActor::cancel_all_timers() {
     cancel(undeliverable_flush_timer_);
     cancel(inactive_timer_);
     cancel(close_timer_);
+    for (auto& item : pending_test_pings_) {
+        cancel(item.timeout_timer);
+    }
 }
 
 void ActiveRelayActor::fail_pending_test_pings() {
@@ -1023,6 +1119,12 @@ void ActiveRelayActor::fail_pending_test_pings() {
     }
     auto pending = std::move(pending_test_pings_);
     pending_test_pings_.clear();
+    for (auto& item : pending) {
+        if (item.timeout_timer != io::kInvalidTimerId) {
+            loop_.cancel_timer(item.timeout_timer);
+            item.timeout_timer = io::kInvalidTimerId;
+        }
+    }
     for (auto& item : pending) {
         if (item.callback) {
             item.callback(false);

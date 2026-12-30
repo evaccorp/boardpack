@@ -75,6 +75,9 @@ enum class ChannelSendStatus {
     Closed,
 };
 
+/// Maximum number of waiting sender callbacks retained by `RelaySendChannel`.
+inline constexpr size_t kMaxChannelWaiters = 1024;
+
 /// Bounded send queue with waiter-notification semantics matching Rust `RelaySender` / `RelaySendReceiver`.
 ///
 /// Multiple senders may call `try_send(item, on_wake)`. When full, `on_wake` is stored without

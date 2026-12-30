@@ -93,6 +93,15 @@ std::optional<RelayConfig> RelayMap::get(const base::RelayUrl& url) const {
 }
 
 std::optional<RelayConfig> RelayMap::insert(base::RelayUrl url, RelayConfig config) {
+    if (url.as_str().empty()) {
+        return std::nullopt;
+    }
+    if (!config.url.as_str().empty() && config.url != url) {
+        return std::nullopt;
+    }
+    if (config.url.as_str().empty()) {
+        config.url = url;
+    }
     auto it = relays_.find(url);
     if (it != relays_.end()) {
         RelayConfig prev = std::move(it->second);
@@ -216,8 +225,15 @@ Result<RelayConfig, base::RelayUrlParseError> relay_config_from_json(const nlohm
             return Err(base::RelayUrlParseError{"Invalid RelayQuicConfig JSON type"});
         }
     }
-    if (j.contains("auth_token") && j.at("auth_token").is_string()) {
-        cfg.auth_token = j.at("auth_token").get<std::string>();
+    if (j.contains("auth_token")) {
+        const auto& tok_j = j.at("auth_token");
+        if (tok_j.is_null()) {
+            cfg.auth_token = std::nullopt;
+        } else if (tok_j.is_string()) {
+            cfg.auth_token = tok_j.get<std::string>();
+        } else {
+            return Err(base::RelayUrlParseError{"RelayConfig 'auth_token' must be a string or null"});
+        }
     }
     return cfg;
 }

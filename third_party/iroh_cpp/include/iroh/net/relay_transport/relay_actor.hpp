@@ -147,6 +147,7 @@ private:
     std::map<base::RelayUrl, std::list<base::RelayUrl>::iterator> relay_lru_index_;
     std::vector<std::shared_ptr<ActiveRelayActor>> draining_relays_;
     bool closing_ = false;
+    uint64_t home_change_gen_ = 0;
     std::vector<std::function<void()>> close_waiters_;
     io::TimerId close_all_timer_ = io::kInvalidTimerId;
 };

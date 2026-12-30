@@ -1,9 +1,23 @@
 #include "iroh/net/routing/remote_map.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 namespace iroh::net {
+namespace {
+
+int64_t saturating_add_i64(int64_t a, int64_t b) noexcept {
+    if (b > 0 && a > std::numeric_limits<int64_t>::max() - b) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    if (b < 0 && a < std::numeric_limits<int64_t>::min() - b) {
+        return std::numeric_limits<int64_t>::min();
+    }
+    return a + b;
+}
+
+}  // namespace
 
 struct RemoteMap::State : public std::enable_shared_from_this<RemoteMap::State> {
     struct PendingInitialSend {
@@ -23,6 +37,8 @@ struct RemoteMap::State : public std::enable_shared_from_this<RemoteMap::State> 
         int64_t last_activity_us = 0;
         io::TimerId idle_timer = io::kInvalidTimerId;
         std::deque<PendingInitialSend> pending_sends;
+        size_t in_flight_sends = 0;
+        uint64_t watch_gen = 0;
         bool writable_watch_registered = false;
         bool in_lru = false;
         std::list<base::EndpointId>::iterator lru_it;
@@ -78,6 +94,7 @@ struct RemoteMap::State : public std::enable_shared_from_this<RemoteMap::State> 
         }
         auto pending = std::move(actor->pending_sends);
         actor->pending_sends.clear();
+        ++actor->watch_gen;
         actor->writable_watch_registered = false;
         for (auto& item : pending) {
             if (event_loop && item.expiry_timer != io::kInvalidTimerId) {
@@ -129,8 +146,7 @@ struct RemoteMap::State : public std::enable_shared_from_this<RemoteMap::State> 
             }
         }
         for (auto& victim : to_fail) {
-            victim->paths.address_lookup_finished(
-                Result<void, AddressLookupFailed>::err(AddressLookupFailed{}));
+            victim->paths.fail_pending_resolve_requests(AddressLookupFailed{});
         }
     }
 
@@ -253,16 +269,17 @@ struct RemoteMap::State : public std::enable_shared_from_this<RemoteMap::State> 
             return;
         }
         actor->writable_watch_registered = true;
+        const uint64_t gen = ++actor->watch_gen;
         std::weak_ptr<State> weak_state = weak_from_this();
         std::weak_ptr<PeerActor> weak_actor = actor;
-        const bool registered = sink->notify_on_writable([weak_state, weak_actor]() {
+        const bool registered = sink->notify_on_writable([weak_state, weak_actor, gen]() {
             auto st = weak_state.lock();
             auto act = weak_actor.lock();
-            if (!st || st->shutdown || !act || act->expired) return;
+            if (!st || st->shutdown || !act || act->expired || act->watch_gen != gen) return;
             act->writable_watch_registered = false;
             st->flush_pending_sends(act);
         });
-        if (!registered && !shutdown && !actor->expired) {
+        if (!registered && !shutdown && !actor->expired && actor->watch_gen == gen) {
             actor->writable_watch_registered = false;
         }
     }
@@ -285,6 +302,12 @@ struct RemoteMap::State : public std::enable_shared_from_this<RemoteMap::State> 
                 }
                 continue;
             }
+
+            ++actor->in_flight_sends;
+            struct InFlightGuard {
+                size_t& count;
+                ~InFlightGuard() { --count; }
+            } in_flight_guard{actor->in_flight_sends};
 
             const bool sent = item.sink->try_send(known_addrs.front(), item.payload);
             if (shutdown || actor->expired) {
@@ -341,6 +364,7 @@ void RemoteMap::resolve_remote(const base::EndpointAddr& addr,
         std::vector<base::TransportAddr> list(addr.addrs.begin(), addr.addrs.end());
         actor->paths.insert_multiple(list, PathSource::app(), now);
         if (st->shutdown || actor->expired) {
+            if (cb) cb(Result<void, AddressLookupFailed>::err(AddressLookupFailed{}));
             return;
         }
     }
@@ -392,9 +416,16 @@ void RemoteMap::send_initial(const base::EndpointId& peer,
         return;
     }
 
-    // Fast path: if no backlog, try immediate non-blocking send.
-    if (actor->pending_sends.empty() && sink->try_send(known_addrs.front(), payload)) {
-        return;
+    // Fast path: if no backlog or in-flight send, try immediate non-blocking send.
+    if (actor->pending_sends.empty() && actor->in_flight_sends == 0) {
+        ++actor->in_flight_sends;
+        struct InFlightGuard {
+            size_t& count;
+            ~InFlightGuard() { --count; }
+        } in_flight_guard{actor->in_flight_sends};
+        if (sink->try_send(known_addrs.front(), payload)) {
+            return;
+        }
     }
     // Re-check liveness in case sink->try_send() reentrantly triggered shutdown/eviction.
     if (st->shutdown || actor->expired) {
@@ -402,7 +433,7 @@ void RemoteMap::send_initial(const base::EndpointId& peer,
     }
 
     // Bounded pending work: drop excess initial sends above kMaxPendingInitialSends (16).
-    if (actor->pending_sends.size() >= kMaxPendingInitialSends) {
+    if (actor->pending_sends.size() + actor->in_flight_sends >= kMaxPendingInitialSends) {
         return;
     }
 
@@ -410,7 +441,7 @@ void RemoteMap::send_initial(const base::EndpointId& peer,
     State::PendingInitialSend item;
     item.payload = std::move(payload);
     item.sink = std::move(sink);
-    item.expires_at_us = now_us + kInitialSendExpiryMs * 1000;
+    item.expires_at_us = saturating_add_i64(now_us, kInitialSendExpiryMs * 1000);
 
     std::weak_ptr<State> weak_state = st;
     std::weak_ptr<State::PeerActor> weak_actor = actor;
@@ -420,13 +451,28 @@ void RemoteMap::send_initial(const base::EndpointId& peer,
                 auto locked = weak_state.lock();
                 auto act = weak_actor.lock();
                 if (!locked || locked->shutdown || !act || act->expired) return;
+                const std::shared_ptr<InitialPacketSink> old_front_sink =
+                    act->pending_sends.empty() ? nullptr : act->pending_sends.front().sink;
                 const int64_t cur_us = locked->event_loop->now_monotonic_us();
+                bool popped_head = false;
                 while (!act->pending_sends.empty() &&
                        act->pending_sends.front().expires_at_us <= cur_us) {
                     if (act->pending_sends.front().expiry_timer != io::kInvalidTimerId) {
                         locked->event_loop->cancel_timer(act->pending_sends.front().expiry_timer);
                     }
                     act->pending_sends.pop_front();
+                    popped_head = true;
+                }
+                if (popped_head) {
+                    const std::shared_ptr<InitialPacketSink> new_front_sink =
+                        act->pending_sends.empty() ? nullptr : act->pending_sends.front().sink;
+                    if (new_front_sink != old_front_sink || act->pending_sends.empty()) {
+                        ++act->watch_gen;
+                        act->writable_watch_registered = false;
+                        if (!act->pending_sends.empty()) {
+                            locked->register_writable_watch(act);
+                        }
+                    }
                 }
             });
     }
@@ -479,6 +525,9 @@ void RemoteMap::shutdown() {
         actor->expired = true;
         actor->in_lru = false;
         st->cancel_actor_resources(actor);
+    }
+    for (auto& [_, actor] : existing) {
+        actor->paths.fail_pending_resolve_requests(AddressLookupFailed{});
     }
 }
 

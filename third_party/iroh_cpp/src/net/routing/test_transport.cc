@@ -72,11 +72,15 @@ TestTransport::TestTransport(base::EndpointId id, std::shared_ptr<TestNetworkSta
 Result<void, Error> TestTransport::send(const base::CustomAddr& dst,
                                         std::span<const uint8_t> contents,
                                         std::optional<uint16_t> segment_size) {
+    auto st = state_;
+    if (!st) {
+        return Err(Error{"Unknown endpoint"});
+    }
     auto to_id_res = from_test_custom_addr(dst);
     if (to_id_res.is_err()) return Err(std::move(to_id_res).error());
     const base::EndpointId to_id = to_id_res.value();
 
-    if (state_->channels.find(to_id) == state_->channels.end()) {
+    if (st->channels.find(to_id) == st->channels.end()) {
         return Err(Error{"Unknown endpoint"});
     }
 
@@ -89,8 +93,8 @@ Result<void, Error> TestTransport::send(const base::CustomAddr& dst,
     do {
         // Re-lookup on every segment so reentrant remove_transport() in on_packet cannot
         // leave a dangling map iterator.
-        auto it = state_->channels.find(to_id);
-        if (it == state_->channels.end()) {
+        auto it = st->channels.find(to_id);
+        if (it == st->channels.end()) {
             return Err(Error{"Unknown endpoint"});
         }
         size_t len = std::min(seg, contents.size() - offset);
@@ -102,7 +106,7 @@ Result<void, Error> TestTransport::send(const base::CustomAddr& dst,
         if (it->second.on_packet) {
             auto cb = it->second.on_packet;
             cb(std::move(pkt));
-        } else if (it->second.queue.size() < state_->queue_capacity) {
+        } else if (it->second.queue.size() < st->queue_capacity) {
             it->second.queue.push_back(std::move(pkt));
         }
         offset += len;

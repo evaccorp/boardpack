@@ -38,6 +38,21 @@ void RelayLatencies::merge(const RelayLatencies& other) {
     }
 }
 
+void RelayLatencies::retain_relays(const std::set<base::RelayUrl>& allowed) {
+    auto prune = [&allowed](std::map<base::RelayUrl, int64_t>& map) {
+        for (auto it = map.begin(); it != map.end();) {
+            if (allowed.find(it->first) == allowed.end()) {
+                it = map.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+    prune(https_);
+    prune(ipv4_);
+    prune(ipv6_);
+}
+
 std::optional<int64_t> RelayLatencies::get(const base::RelayUrl& url) const {
     std::optional<int64_t> best;
     auto consider = [&best](const std::map<base::RelayUrl, int64_t>& map,

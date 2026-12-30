@@ -54,6 +54,9 @@ inline constexpr size_t kActiveRelaySendQueueCapacity = 64;
 /// Maximum number of distinct remote EndpointIds tracked per active relay connection (LRU cap).
 inline constexpr size_t kMaxTrackedEndpointsPerRelay = 1024;
 
+/// Maximum number of concurrent pending explicit `ping_server()` requests.
+inline constexpr size_t kMaxPendingTestPings = 64;
+
 /// Minimum connection duration before repeated fast reconnects reset backoff again (5s).
 inline constexpr int64_t kMinEstablishedDurationMs = 5'000;
 
@@ -120,6 +123,7 @@ struct ActiveRelayActorOptions {
     bool use_query_token = false;
 #endif
     bool insecure_skip_verify = false;
+    bool block_private_ips = false;
     size_t key_cache_capacity = relay::kDefaultClientKeyCacheCapacity;
     std::chrono::milliseconds ping_timeout = relay::kPingTimeout;
     bool is_home_relay = false;
@@ -277,9 +281,12 @@ private:
     std::optional<relay::StatusCode> last_status_;
 
     struct PendingTestPing {
+        uint64_t id = 0;
         std::array<uint8_t, 8> payload{};
         std::function<void(bool)> callback;
+        io::TimerId timeout_timer = io::kInvalidTimerId;
     };
+    uint64_t next_test_ping_id_ = 1;
     std::vector<PendingTestPing> pending_test_pings_;
     std::function<void(bool)> test_backoff_complete_cb_;
 

@@ -38,11 +38,14 @@ struct HttpsProbeError {
     bool operator==(const HttpsProbeError& other) const = default;
 };
 
+/// Maximum number of historical reports retained in `ReportHistory::prev_`.
+inline constexpr size_t kMaxReportHistoryEntries = 64;
+
 /// Executes a single HTTPS `GET <relay>/ping` latency probe via `io::HttpClient`.
 ///
-/// Measures latency via `loop->now_monotonic_us()`, accepts 2xx responses (ignoring
-/// response body bytes, safe for bodies larger than `kMaxHttpsProbeBodyBytes`), and
-/// rejects non-2xx responses with `HttpsProbeErrorKind::InvalidResponse`.
+/// Measures latency via `loop->now_monotonic_us()`, accepts 2xx responses whose body
+/// fits within `kMaxHttpsProbeBodyBytes` (8 KiB; oversized responses fail closed with
+/// an HTTP error), and rejects non-2xx responses with `HttpsProbeErrorKind::InvalidResponse`.
 ///
 /// Dropping the returned `io::RequestHandle` does NOT cancel the probe; call
 /// `cancel()` explicitly to abort and suppress the callback.
@@ -67,6 +70,7 @@ public:
 
     [[nodiscard]] bool should_do_full(bool is_major, int64_t now_us) const noexcept;
     void begin_full_report(int64_t now_us) noexcept;
+    void prune_removed_relays(const std::set<base::RelayUrl>& allowed);
 
     [[nodiscard]] size_t prev_len() const noexcept { return prev_.size(); }
     [[nodiscard]] const std::optional<Report>& last() const noexcept { return last_; }
@@ -146,7 +150,7 @@ public:
     NetReportClient(const NetReportClient&) = delete;
     NetReportClient& operator=(const NetReportClient&) = delete;
     NetReportClient(NetReportClient&&) noexcept = default;
-    NetReportClient& operator=(NetReportClient&&) noexcept = default;
+    NetReportClient& operator=(NetReportClient&& other) noexcept;
 
     /// Generates a network report asynchronously, updates history & preferred relay,
     /// notifies all `watch_report` subscribers, and invokes `on_complete`.

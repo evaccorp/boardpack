@@ -30,6 +30,9 @@ inline constexpr size_t kMaxRelayPathsPerPeer = 16;
 /// Hard upper bound on distinct `PathSource` entries retained per path.
 inline constexpr size_t kMaxSourcesPerPath = 16;
 
+/// Hard upper bound on pending resolve waiters queued per remote endpoint.
+inline constexpr size_t kMaxPendingResolveRequestsPerPeer = 64;
+
 /// Origin through which an address for a remote endpoint was learned.
 struct PathSource {
     enum class Kind {
@@ -73,6 +76,7 @@ struct PathStatus {
 enum class TransportAddrUsage {
     Active,
     Inactive,
+    Unusable,
 };
 
 struct TransportAddrInfo {
@@ -106,6 +110,9 @@ public:
 
     /// Notifies that an address lookup run completed; drains queued resolve waiters.
     void address_lookup_finished(Result<void, AddressLookupFailed> result);
+
+    /// Explicitly fails all queued resolve waiters regardless of known paths.
+    void fail_pending_resolve_requests(std::optional<AddressLookupFailed> err = std::nullopt);
 
     /// Prunes excess non-relay paths when `non_relay_count >= kMaxNonRelayPaths`.
     void prune_paths();

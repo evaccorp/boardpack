@@ -27,6 +27,11 @@ class KeyCache {
 public:
     explicit KeyCache(size_t capacity = kDefaultClientKeyCacheCapacity);
 
+    KeyCache(const KeyCache&) = delete;
+    KeyCache& operator=(const KeyCache&) = delete;
+    KeyCache(KeyCache&& other) noexcept;
+    KeyCache& operator=(KeyCache&& other) noexcept;
+
     [[nodiscard]] static KeyCache disabled() { return KeyCache(0); }
 
     /// Validates and returns an `EndpointId` from a byte slice (must be 32 bytes and on-curve).

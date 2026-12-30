@@ -483,10 +483,10 @@ Result<RelayToClientFrame, RelayProtoError> RelayToClientFrame::decode(
                     ft,
                 });
             }
-            if (content.empty()) {
+            if (content.size() != 1) {
                 return Err(RelayProtoError{
                     RelayProtoErrorKind::InvalidFrame,
-                    "Empty Status frame",
+                    "Invalid Status frame length (expected 1 byte)",
                     content.size(),
                     ft,
                 });

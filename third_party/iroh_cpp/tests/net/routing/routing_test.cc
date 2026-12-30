@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -770,6 +771,155 @@ TEST(TestTransportTest, SegmentedSendSurvivesReentrantRemoveTransport) {
     auto res = t1->send(t2->local_addr(), data, uint16_t{4});
     EXPECT_EQ(received, 1);
     EXPECT_TRUE(res.is_err());
+}
+
+TEST(RemotePathStateTest, PrunesIncrementallyCapsWaitersAndMapsUnusable) {
+    RemotePathState state;
+    const auto now = int64_t{1000};
+
+    std::vector<TransportAddr> many;
+    for (uint16_t i = 0; i < 120; ++i) {
+        many.push_back(ip_addr(static_cast<uint16_t>(1000 + i)));
+    }
+    bool waiter_saw_bounded = false;
+    state.resolve_remote([&](Result<void, AddressLookupFailed> r) {
+        waiter_saw_bounded = r.is_ok() && state.size() <= kMaxTotalPathsPerPeer;
+    });
+    state.insert_multiple(many, PathSource::app(), now);
+    EXPECT_TRUE(waiter_saw_bounded);
+    EXPECT_LE(state.size(), kMaxTotalPathsPerPeer);
+
+    // Unusable maps to TransportAddrUsage::Unusable.
+    RemotePathState status_state;
+    const auto a_open = ip_addr(1);
+    const auto a_unusable = ip_addr(2);
+    const auto a_inactive = ip_addr(3);
+    status_state.insert_path_for_test(a_open, PathState{{}, PathStatus::open()});
+    status_state.insert_path_for_test(a_unusable, PathState{{}, PathStatus::unusable()});
+    status_state.insert_path_for_test(a_inactive, PathState{{}, PathStatus::inactive(10)});
+    auto infos = status_state.to_remote_addrs();
+    ASSERT_EQ(infos.size(), 3u);
+    for (const auto& info : infos) {
+        if (info.addr == a_open) EXPECT_EQ(info.usage, TransportAddrUsage::Active);
+        if (info.addr == a_unusable) EXPECT_EQ(info.usage, TransportAddrUsage::Unusable);
+        if (info.addr == a_inactive) EXPECT_EQ(info.usage, TransportAddrUsage::Inactive);
+    }
+
+    // Pending resolve waiters capped at kMaxPendingResolveRequestsPerPeer.
+    RemotePathState capped;
+    size_t immediate_failures = 0;
+    size_t queued_failures = 0;
+    for (size_t i = 0; i < kMaxPendingResolveRequestsPerPeer; ++i) {
+        capped.resolve_remote([&](Result<void, AddressLookupFailed> r) {
+            if (r.is_err()) ++queued_failures;
+        });
+    }
+    capped.resolve_remote([&](Result<void, AddressLookupFailed> r) {
+        if (r.is_err()) ++immediate_failures;
+    });
+    EXPECT_EQ(immediate_failures, 1u);
+    EXPECT_EQ(queued_failures, 0u);
+    capped.fail_pending_resolve_requests();
+    EXPECT_EQ(queued_failures, kMaxPendingResolveRequestsPerPeer);
+}
+
+TEST(RemoteMapTest, ShutdownFailsPendingResolvesAndExpiryReregistersWatch) {
+    io::MockEventLoop loop;
+    AddressLookupServices svcs;
+    svcs.add(std::make_shared<HangingLookup>());
+    RemoteMap rm(&loop, &svcs);
+
+    const EndpointId p1 = SecretKey::generate().public_key();
+    bool failed_on_shutdown = false;
+    rm.resolve_remote(EndpointAddr(p1), [&](Result<void, AddressLookupFailed> r) {
+        failed_on_shutdown = r.is_err();
+    });
+    rm.shutdown();
+    EXPECT_TRUE(failed_on_shutdown);
+
+    // Watch re-registration on front expiry + stale callback ignored.
+    struct MockSink final : InitialPacketSink {
+        std::function<void()> watch;
+        int sends = 0;
+        int watches = 0;
+        bool try_send(const TransportAddr&, std::span<const uint8_t>) override {
+            ++sends;
+            return false;
+        }
+        bool notify_on_writable(std::function<void()> on_writable) override {
+            ++watches;
+            watch = std::move(on_writable);
+            return true;
+        }
+    };
+    io::MockEventLoop loop2;
+    RemoteMap rm2(&loop2, nullptr);
+    const EndpointId p2 = SecretKey::generate().public_key();
+    rm2.insert_open_path(p2, ip_addr(42), PathSource::connection());
+    auto s1 = std::make_shared<MockSink>();
+    auto s2 = std::make_shared<MockSink>();
+    rm2.send_initial(p2, {1}, s1);
+    loop2.advance_ms(100);
+    rm2.send_initial(p2, {2}, s2);
+    EXPECT_EQ(s1->watches, 1);
+    EXPECT_EQ(s2->watches, 0);
+
+    // Expire s1 only; s2 becomes front and gets watched.
+    loop2.advance_ms(kInitialSendExpiryMs - 100);
+    EXPECT_EQ(s2->watches, 1);
+
+    // Stale watch from s1 must be ignored (no try_send on s2).
+    const int s2_sends_before = s2->sends;
+    if (s1->watch) s1->watch();
+    EXPECT_EQ(s2->sends, s2_sends_before);
+}
+
+TEST(RemoteMapTest, ReentrantSendInitialAccountsForInFlightSend) {
+    struct ReentrantSink final : InitialPacketSink {
+        RemoteMap* rm = nullptr;
+        EndpointId peer;
+        int calls = 0;
+        bool try_send(const TransportAddr&, std::span<const uint8_t>) override {
+            ++calls;
+            if (calls == 1 && rm) {
+                for (int i = 0; i < 32; ++i) {
+                    rm->send_initial(peer, {static_cast<uint8_t>(i)},
+                                     std::shared_ptr<InitialPacketSink>(this, [](auto*) {}));
+                }
+            }
+            return false;
+        }
+        bool notify_on_writable(std::function<void()>) override { return true; }
+    };
+    io::MockEventLoop loop;
+    RemoteMap rm(&loop, nullptr);
+    const EndpointId peer = SecretKey::generate().public_key();
+    rm.insert_open_path(peer, ip_addr(77), PathSource::connection());
+    auto sink = std::make_shared<ReentrantSink>();
+    sink->rm = &rm;
+    sink->peer = peer;
+    rm.send_initial(peer, {0}, sink);
+    EXPECT_EQ(sink->calls, 1);
+}
+
+TEST(BiasedRttPathSelectorTest, SaturatingHelpersAndExtremeSelect) {
+    constexpr auto adv = TransportBias::primary().with_rtt_advantage_us(
+        std::numeric_limits<int64_t>::min());
+    EXPECT_EQ(adv.rtt_bias_us, std::numeric_limits<int64_t>::max());
+    constexpr auto disadv = TransportBias::primary().with_rtt_disadvantage_us(
+        std::numeric_limits<int64_t>::max());
+    EXPECT_EQ(disadv.rtt_bias_us, std::numeric_limits<int64_t>::max());
+
+    BiasedRttPathSelector sel;
+    const FourTuple p1 = FourTuple::from_remote(ip_addr(1));
+    const FourTuple p2 = FourTuple::from_remote(ip_addr(2));
+    // best == current -> std::nullopt
+    EXPECT_FALSE(sel.select(p1, {{p1, 100}, {p2, 200}}).has_value());
+    // Extreme signed RTTs must not overflow.
+    auto picked = sel.select(
+        p1, {{p1, std::numeric_limits<int64_t>::max()}, {p2, -1000}});
+    ASSERT_TRUE(picked.has_value());
+    EXPECT_EQ(*picked, p2);
 }
 
 }  // namespace

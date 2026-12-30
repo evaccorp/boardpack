@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -438,6 +440,93 @@ TEST(KeyCacheTest, SeededHashHandlesManyDistinctValidKeysCleanly) {
         EXPECT_EQ(r.value(), keys[i]);
     }
     EXPECT_EQ(cache.hits(), 256U);
+}
+
+TEST(KeyCacheTest, NonCopyableExplicitMovePreservesLruAndStats) {
+    static_assert(!std::is_copy_constructible_v<KeyCache>);
+    static_assert(!std::is_copy_assignable_v<KeyCache>);
+    static_assert(std::is_move_constructible_v<KeyCache>);
+    static_assert(std::is_move_assignable_v<KeyCache>);
+
+    KeyCache cache(/*capacity=*/2);
+    const PublicKey k1 = SecretKey::from_bytes(std::array<uint8_t, 32>{1}).public_key();
+    const PublicKey k2 = SecretKey::from_bytes(std::array<uint8_t, 32>{2}).public_key();
+    const PublicKey k3 = SecretKey::from_bytes(std::array<uint8_t, 32>{3}).public_key();
+    ASSERT_TRUE(cache.key_from_slice(k1.as_span()).is_ok());
+    ASSERT_TRUE(cache.key_from_slice(k2.as_span()).is_ok());
+    ASSERT_TRUE(cache.key_from_slice(k1.as_span()).is_ok());  // hit; k2 is now LRU
+
+    KeyCache moved(std::move(cache));
+    EXPECT_EQ(cache.len(), 0U);
+    EXPECT_EQ(cache.hits(), 0U);
+    EXPECT_EQ(cache.misses(), 0U);
+    EXPECT_EQ(moved.len(), 2U);
+    EXPECT_EQ(moved.hits(), 1U);
+    EXPECT_EQ(moved.misses(), 2U);
+
+    // Inserting k3 evicts k2 (LRU), verifying moved LRU iterators remain valid.
+    ASSERT_TRUE(moved.key_from_slice(k3.as_span()).is_ok());
+    EXPECT_EQ(moved.len(), 2U);
+    EXPECT_TRUE(moved.key_from_slice(k1.as_span()).is_ok());
+    EXPECT_EQ(moved.hits(), 2U);
+
+    KeyCache dst(/*capacity=*/1);
+    dst = std::move(moved);
+    EXPECT_EQ(moved.len(), 0U);
+    EXPECT_EQ(moved.hits(), 0U);
+    EXPECT_EQ(moved.misses(), 0U);
+    EXPECT_EQ(dst.len(), 2U);
+    EXPECT_EQ(dst.hits(), 2U);
+
+    // Self-move must remain safe and valid.
+    KeyCache* self_ptr = &dst;
+    dst = std::move(*self_ptr);
+    EXPECT_EQ(dst.len(), 2U);
+}
+
+TEST(PingTrackerTest, ExtremeTimestampsAndRttSaturateWithoutOverflow) {
+    PingTracker tracker(std::chrono::microseconds{std::numeric_limits<int64_t>::max()});
+    const auto now = std::chrono::microseconds{std::numeric_limits<int64_t>::min()};
+    const std::array<uint8_t, 8> payload{1, 2, 3, 4, 5, 6, 7, 8};
+    tracker.start_ping_with_payload(now, payload,
+                                    std::chrono::microseconds{std::numeric_limits<int64_t>::max()});
+    EXPECT_TRUE(tracker.pong_received(payload, std::chrono::microseconds{100}));
+    EXPECT_EQ(tracker.ping_timeout().count(), std::numeric_limits<int64_t>::max());
+
+    tracker.start_ping_with_payload(
+        std::chrono::microseconds{std::numeric_limits<int64_t>::max() - 5},
+        payload,
+        std::chrono::microseconds{1000});
+    ASSERT_TRUE(tracker.deadline().has_value());
+    EXPECT_EQ(tracker.deadline()->count(), std::numeric_limits<int64_t>::max());
+}
+
+TEST(RelayMapTest, RejectsEmptyOrMismatchedUrlAndInvalidAuthTokenJson) {
+    const RelayUrl u1 = RelayUrl::parse("https://one.relay.example.com/").value();
+    const RelayUrl u2 = RelayUrl::parse("https://two.relay.example.com/").value();
+    RelayMap map;
+
+    EXPECT_FALSE(map.insert(RelayUrl{}, RelayConfig(u1)).has_value());
+    EXPECT_EQ(map.size(), 0U);
+
+    EXPECT_FALSE(map.insert(u1, RelayConfig(u2)).has_value());
+    EXPECT_EQ(map.size(), 0U);
+
+    RelayConfig empty_url_cfg{};
+    empty_url_cfg.auth_token = "tok";
+    EXPECT_FALSE(map.insert(u1, empty_url_cfg).has_value());
+    ASSERT_TRUE(map.contains(u1));
+    EXPECT_EQ(map.get(u1)->url, u1);
+    EXPECT_EQ(map.get(u1)->auth_token, std::optional<std::string>("tok"));
+
+    auto bad_tok = relay_config_from_json(
+        nlohmann::json::parse(R"({"url":"https://one.relay.example.com/","auth_token":123})"));
+    EXPECT_TRUE(bad_tok.is_err());
+
+    auto null_tok = relay_config_from_json(
+        nlohmann::json::parse(R"({"url":"https://one.relay.example.com/","auth_token":null})"));
+    ASSERT_TRUE(null_tok.is_ok());
+    EXPECT_FALSE(null_tok.value().auth_token.has_value());
 }
 
 }  // namespace

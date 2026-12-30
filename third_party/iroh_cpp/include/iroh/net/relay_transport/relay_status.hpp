@@ -159,6 +159,7 @@ private:
     };
     struct SharedState {
         std::optional<RelayStatus> current;
+        uint64_t revision = 0;
         uint64_t next_sub_id = 1;
         std::vector<Subscriber> subscribers;
     };

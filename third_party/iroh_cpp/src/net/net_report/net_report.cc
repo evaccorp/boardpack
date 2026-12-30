@@ -1,12 +1,23 @@
 #include "iroh/net/net_report/net_report.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "iroh/net/discovery/defaults.hpp"
 
 namespace iroh::net::net_report {
 namespace {
+
+int64_t saturating_sub_nonneg(int64_t a, int64_t b) noexcept {
+    if (a <= b) {
+        return 0;
+    }
+    if (b < 0 && a > std::numeric_limits<int64_t>::max() + b) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    return a - b;
+}
 
 bool has_unsafe_probe_url_chars(std::string_view s) noexcept {
     for (char c : s) {
@@ -146,7 +157,7 @@ io::RequestHandle measure_https_latency(
             }
 
             const int64_t now_us = loop->now_monotonic_us();
-            const int64_t latency_us = now_us > start_us ? (now_us - start_us) : 0;
+            const int64_t latency_us = saturating_sub_nonneg(now_us, start_us);
 
             if (!resp.error.ok()) {
                 cb(ProbeResult::err(HttpsProbeError{
@@ -164,7 +175,7 @@ io::RequestHandle measure_https_latency(
                 }));
                 return;
             }
-            // Response body (even > kMaxHttpsProbeBodyBytes) is drained/discarded safely.
+            // Response body size is enforced fail-closed by req.max_response_bytes (8 KiB).
             cb(ProbeResult::ok(HttpsProbeReport{relay, latency_us}));
         });
 
@@ -195,7 +206,11 @@ void ReportHistory::add_report_history_and_set_preferred_relay(Report& report, i
     RelayLatencies best_recent;
 
     for (auto it = prev_.begin(); it != prev_.end();) {
-        const int64_t age_us = now_us > it->first ? (now_us - it->first) : 0;
+        if (it->first > now_us) {
+            it = prev_.erase(it);
+            continue;
+        }
+        const int64_t age_us = saturating_sub_nonneg(now_us, it->first);
         if (age_us > kMaxAgeUs) {
             it = prev_.erase(it);
             continue;
@@ -206,13 +221,9 @@ void ReportHistory::add_report_history_and_set_preferred_relay(Report& report, i
     best_recent.merge(report.relay_latency);
 
     int64_t best_any_us = 0;
-    int64_t old_relay_cur_latency_us = 0;
     report.preferred_relay.reset();
 
     for (const auto& entry : report.relay_latency.entries()) {
-        if (prev_relay.has_value() && entry.url == *prev_relay) {
-            old_relay_cur_latency_us = entry.latency_us;
-        }
         const auto best = best_recent.get(entry.url);
         if (best.has_value() && (!report.preferred_relay.has_value() || *best < best_any_us)) {
             best_any_us = *best;
@@ -220,18 +231,27 @@ void ReportHistory::add_report_history_and_set_preferred_relay(Report& report, i
         }
     }
 
-    if (prev_relay.has_value() && report.preferred_relay != prev_relay &&
-        old_relay_cur_latency_us > 0 && best_any_us > (old_relay_cur_latency_us / 3) * 2) {
-        report.preferred_relay = prev_relay;
+    if (prev_relay.has_value() && report.preferred_relay != prev_relay) {
+        const auto old_lat = report.relay_latency.get(*prev_relay);
+        if (old_lat.has_value() && *old_lat > 0) {
+            const int64_t old = *old_lat;
+            const int64_t threshold = (old / 3) * 2 + ((old % 3) * 2) / 3;
+            if (best_any_us > threshold) {
+                report.preferred_relay = prev_relay;
+            }
+        }
     }
 
     prev_[now_us] = report;
+    while (prev_.size() > kMaxReportHistoryEntries) {
+        prev_.erase(prev_.begin());
+    }
     last_ = report;
 }
 
 bool ReportHistory::should_do_full(bool is_major, int64_t now_us) const noexcept {
     constexpr int64_t kFullIntervalUs = kFullReportIntervalMs * 1'000;
-    const int64_t elapsed_us = now_us > last_full_us_ ? (now_us - last_full_us_) : 0;
+    const int64_t elapsed_us = saturating_sub_nonneg(now_us, last_full_us_);
     bool do_full = is_major || next_full_ || elapsed_us > kFullIntervalUs;
     if (!do_full && last_.has_value() && !last_->has_udp() &&
         last_->captive_portal == std::optional<bool>(true)) {
@@ -244,6 +264,32 @@ void ReportHistory::begin_full_report(int64_t now_us) noexcept {
     last_.reset();
     next_full_ = false;
     last_full_us_ = now_us;
+}
+
+void ReportHistory::prune_removed_relays(const std::set<base::RelayUrl>& allowed) {
+    for (auto it = prev_.begin(); it != prev_.end();) {
+        it->second.relay_latency.retain_relays(allowed);
+        if (it->second.preferred_relay.has_value() &&
+            allowed.find(*it->second.preferred_relay) == allowed.end()) {
+            it->second.preferred_relay.reset();
+        }
+        if (it->second.relay_latency.is_empty() && !it->second.preferred_relay.has_value()) {
+            it = prev_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (last_.has_value()) {
+        last_->relay_latency.retain_relays(allowed);
+        if (last_->preferred_relay.has_value() &&
+            allowed.find(*last_->preferred_relay) == allowed.end()) {
+            last_->preferred_relay.reset();
+        }
+        if (last_->relay_latency.is_empty() && !last_->preferred_relay.has_value() &&
+            !last_->has_udp() && !last_->captive_portal.has_value()) {
+            last_.reset();
+        }
+    }
 }
 
 // --- ReportHandle ---
@@ -414,7 +460,7 @@ ReportHandle ReportGen::run(io::EventLoop* loop,
                     }
 
                     const int64_t elapsed_ms =
-                        std::max<int64_t>(0, (state->loop->now_monotonic_us() - state->start_us) / 1'000);
+                        saturating_sub_nonneg(state->loop->now_monotonic_us(), state->start_us) / 1'000;
                     const int64_t rem_ms = std::max<int64_t>(1, state->probes_timeout_ms - elapsed_ms);
 
                     auto handle = measure_https_latency(
@@ -475,16 +521,23 @@ ReportHandle ReportGen::run(io::EventLoop* loop,
 // --- NetReportClient ---
 
 struct NetReportClient::State {
+    struct ActiveRun {
+        ReportHandle handle;
+        std::shared_ptr<ReportHandle::Control> outer_ctrl;
+        std::shared_ptr<ReportCallback> callback;
+    };
+
     io::EventLoop* loop = nullptr;
     io::HttpClient* http_client = nullptr;
     std::vector<base::RelayUrl> relays;
     NetReportConfig config;
     ReportHistory history;
     bool stopped = false;
+    uint64_t relays_gen = 0;
     WatcherId next_watcher_id = 1;
     std::map<WatcherId, WatchCallback> watchers;
     uint64_t next_run_id = 1;
-    std::map<uint64_t, ReportHandle> active_runs;
+    std::map<uint64_t, ActiveRun> active_runs;
 
     State(io::EventLoop* l,
           io::HttpClient* h,
@@ -513,6 +566,14 @@ NetReportClient::~NetReportClient() {
     stop();
 }
 
+NetReportClient& NetReportClient::operator=(NetReportClient&& other) noexcept {
+    if (this != &other) {
+        stop();
+        state_ = std::move(other.state_);
+    }
+    return *this;
+}
+
 ReportHandle NetReportClient::get_report(bool is_major, ReportCallback on_complete) {
     if (!state_ || state_->stopped) {
         auto ctrl = std::make_shared<ReportHandle::Control>();
@@ -522,7 +583,8 @@ ReportHandle NetReportClient::get_report(bool is_major, ReportCallback on_comple
 
     auto st = state_;
     const int64_t now_us = st->loop ? st->loop->now_monotonic_us() : 0;
-    if (st->history.should_do_full(is_major, now_us)) {
+    const bool did_full = st->history.should_do_full(is_major, now_us);
+    if (did_full) {
         st->history.begin_full_report(now_us);
     }
 
@@ -532,19 +594,76 @@ ReportHandle NetReportClient::get_report(bool is_major, ReportCallback on_comple
             ? ProbePlan::with_last_report(st->relays, *st->history.last(), protos)
             : ProbePlan::initial(st->relays, protos);
 
+    const uint64_t expected_gen = st->relays_gen;
+    if (!did_full && plan.is_empty() && st->history.last().has_value()) {
+        // Incremental run with no probes due: asynchronously emit a copy of the last report
+        // without overwriting history/preferred_relay with a synthetic empty Report{}.
+        const uint64_t run_id = st->next_run_id++;
+        auto outer_ctrl = std::make_shared<ReportHandle::Control>();
+        auto cb_slot = std::make_shared<ReportCallback>(std::move(on_complete));
+        const Report cached = *st->history.last();
+        std::weak_ptr<State> weak_st = st;
+        outer_ctrl->on_cancel = [weak_st, run_id, cb_slot]() mutable {
+            *cb_slot = {};
+            if (auto locked = weak_st.lock()) {
+                locked->active_runs.erase(run_id);
+            }
+        };
+        st->active_runs[run_id] = State::ActiveRun{ReportHandle{}, outer_ctrl, cb_slot};
+        auto settle = [st, run_id, outer_ctrl, expected_gen, cached, cb_slot]() mutable {
+            st->active_runs.erase(run_id);
+            if (outer_ctrl->cancelled || st->stopped || st->relays_gen != expected_gen) {
+                return;
+            }
+            ReportCallback local_cb = std::move(*cb_slot);
+            *cb_slot = {};
+            std::vector<std::pair<WatcherId, WatchCallback>> snapshot;
+            snapshot.reserve(st->watchers.size());
+            for (const auto& [id, fn] : st->watchers) {
+                if (fn) {
+                    snapshot.emplace_back(id, fn);
+                }
+            }
+            for (auto& [id, fn] : snapshot) {
+                if (outer_ctrl->cancelled || st->stopped || st->relays_gen != expected_gen) {
+                    break;
+                }
+                if (st->watchers.find(id) == st->watchers.end()) {
+                    continue;
+                }
+                fn(cached);
+            }
+            if (!outer_ctrl->cancelled && !st->stopped && st->relays_gen == expected_gen &&
+                local_cb) {
+                local_cb(cached);
+            }
+        };
+        if (st->loop) {
+            st->loop->post(std::move(settle));
+        } else {
+            settle();
+        }
+        return ReportHandle(outer_ctrl);
+    }
+
     const uint64_t run_id = st->next_run_id++;
     auto done_flag = std::make_shared<bool>(false);
+    auto cb_slot = std::make_shared<ReportCallback>(std::move(on_complete));
+    auto outer_ctrl = std::make_shared<ReportHandle::Control>();
 
     auto inner_handle = ReportGen::run(
         st->loop,
         st->http_client,
         plan,
-        [st, run_id, done_flag, cb = std::move(on_complete)](Report report) mutable {
+        [st, run_id, outer_ctrl, expected_gen, done_flag, cb_slot](Report report) mutable {
             *done_flag = true;
             st->active_runs.erase(run_id);
-            if (st->stopped) {
+            if (outer_ctrl->cancelled || st->stopped || st->relays_gen != expected_gen) {
                 return;
             }
+            ReportCallback local_cb = std::move(*cb_slot);
+            *cb_slot = {};
+
             const int64_t finish_us = st->loop ? st->loop->now_monotonic_us() : 0;
             st->history.add_report_history_and_set_preferred_relay(report, finish_us);
 
@@ -558,7 +677,7 @@ ReportHandle NetReportClient::get_report(bool is_major, ReportCallback on_comple
             }
             const Report report_copy = report;
             for (auto& [id, fn] : snapshot) {
-                if (st->stopped) {
+                if (outer_ctrl->cancelled || st->stopped || st->relays_gen != expected_gen) {
                     break;
                 }
                 if (st->watchers.find(id) == st->watchers.end()) {
@@ -567,23 +686,23 @@ ReportHandle NetReportClient::get_report(bool is_major, ReportCallback on_comple
                 fn(report_copy);
             }
 
-            if (!st->stopped && cb) {
-                auto local_cb = std::move(cb);
+            if (!outer_ctrl->cancelled && !st->stopped && st->relays_gen == expected_gen &&
+                local_cb) {
                 local_cb(std::move(report));
             }
         });
 
-    auto outer_ctrl = std::make_shared<ReportHandle::Control>();
     std::weak_ptr<State> weak_st = st;
-    outer_ctrl->on_cancel = [weak_st, run_id, inner_handle]() mutable {
+    outer_ctrl->on_cancel = [weak_st, run_id, inner_handle, cb_slot]() mutable {
+        *cb_slot = {};
         if (auto locked = weak_st.lock()) {
             locked->active_runs.erase(run_id);
         }
         inner_handle.cancel();
     };
 
-    if (!*done_flag && !st->stopped) {
-        st->active_runs[run_id] = inner_handle;
+    if (!*done_flag && !st->stopped && st->relays_gen == expected_gen) {
+        st->active_runs[run_id] = State::ActiveRun{inner_handle, outer_ctrl, cb_slot};
     }
 
     return ReportHandle(outer_ctrl);
@@ -609,8 +728,36 @@ void NetReportClient::set_relays(std::vector<base::RelayUrl> relays) {
     if (!state_) {
         return;
     }
-    state_->relays = std::move(relays);
-    state_->history.set_next_full(true);
+    auto st = state_;
+    ++st->relays_gen;
+    std::set<base::RelayUrl> allowed(relays.begin(), relays.end());
+    st->relays = std::move(relays);
+    st->history.prune_removed_relays(allowed);
+    st->history.set_next_full(true);
+
+    auto stale = std::move(st->active_runs);
+    st->active_runs.clear();
+    const Report fallback = st->history.last().value_or(Report{});
+    for (auto& [id, run] : stale) {
+        (void)id;
+        run.handle.cancel();
+        if (run.callback && *run.callback) {
+            ReportCallback cb = std::move(*run.callback);
+            *run.callback = {};
+            auto ctrl = std::move(run.outer_ctrl);
+            auto settle = [st, ctrl, fallback, cb = std::move(cb)]() mutable {
+                if (st->stopped || (ctrl && ctrl->cancelled)) {
+                    return;
+                }
+                cb(fallback);
+            };
+            if (st->loop) {
+                st->loop->post(std::move(settle));
+            } else {
+                settle();
+            }
+        }
+    }
 }
 
 const std::vector<base::RelayUrl>& NetReportClient::relays() const noexcept {
@@ -656,8 +803,12 @@ void NetReportClient::stop() {
     auto runs = std::move(state_->active_runs);
     state_->active_runs.clear();
     state_->watchers.clear();
-    for (auto& [id, handle] : runs) {
-        handle.cancel();
+    for (auto& [id, run] : runs) {
+        (void)id;
+        if (run.callback) {
+            *run.callback = {};
+        }
+        run.handle.cancel();
     }
 }
 

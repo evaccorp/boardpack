@@ -37,6 +37,33 @@ KeyCache::KeyCache(size_t capacity)
     }
 }
 
+KeyCache::KeyCache(KeyCache&& other) noexcept
+    : capacity_(other.capacity_),
+      map_(std::move(other.map_)),
+      hits_(other.hits_),
+      misses_(other.misses_) {
+    lru_.splice(lru_.end(), other.lru_);
+    other.map_.clear();
+    other.hits_ = 0;
+    other.misses_ = 0;
+}
+
+KeyCache& KeyCache::operator=(KeyCache&& other) noexcept {
+    if (this != &other) {
+        map_.clear();
+        lru_.clear();
+        capacity_ = other.capacity_;
+        map_ = std::move(other.map_);
+        lru_.splice(lru_.end(), other.lru_);
+        hits_ = other.hits_;
+        misses_ = other.misses_;
+        other.map_.clear();
+        other.hits_ = 0;
+        other.misses_ = 0;
+    }
+    return *this;
+}
+
 Result<base::EndpointId, base::KeyParsingError> KeyCache::key_from_slice(
     std::span<const uint8_t> slice) const {
     if (capacity_ == 0) {
@@ -70,8 +97,21 @@ Result<base::EndpointId, base::KeyParsingError> KeyCache::key_from_slice(
     }
 
     lru_.push_front(raw);
+    struct LruRollback {
+        LruList& list;
+        bool committed = false;
+        ~LruRollback() {
+            if (!committed) {
+                list.pop_front();
+            }
+        }
+    } rollback{lru_};
     base::EndpointId key = parsed.value();
-    map_.emplace(raw, CacheEntry{key, lru_.begin()});
+    auto [ins_it, inserted] = map_.emplace(raw, CacheEntry{key, lru_.begin()});
+    (void)ins_it;
+    if (inserted) {
+        rollback.committed = true;
+    }
     return key;
 }
 
