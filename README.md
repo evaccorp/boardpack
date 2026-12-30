@@ -37,8 +37,8 @@ The codebase cleanly separates the **engine + kernel fusion compiler** from **ea
 │   ├── web/                     # Game-agnostic tabletop UI shell, tutorial modal & parity harness
 │   ├── sdk/                     # Checkpoint parsers, quantization packers, PII auditor & calibration
 │   └── tests/                   # Fusion compiler unit tests (//engine/tests:fusion_compiler_test)
-├── games/                       # <<< 10 SELF-CONTAINED BOARD GAME INSTANCES >>>
-│   ├── BUILD.bazel              # //games:suite (10 HTMLs + gallery) and //games:publish
+├── games/                       # <<< 11 SELF-CONTAINED BOARD GAME INSTANCES >>>
+│   ├── BUILD.bazel              # //games:suite (11 HTMLs + gallery + companions) and //games:publish
 │   ├── go_common/               # Shared Go engine (9/13/19 bitboards, Chinese & Japanese scoring, Neural/MC territory)
 │   ├── othello/                 # MarsV4 H4 · Othello 8×8 (+ exact α-β endgame solver)
 │   ├── chess/                   # Poincaré H³ 130K · FIDE Chess 8×8 (+ Mate-in-2 solver)
@@ -47,6 +47,7 @@ The codebase cleanly separates the **engine + kernel fusion compiler** from **ea
 │   ├── go19/                    # Poincaré H³ 256K + 2D Loxo-Rel · Go 19×19 (16-plane + Neural Ownership)
 │   ├── hex9/                    # Poincaré H³ 32K · Hex 9×9 (+ Pie rule & 1-ply connection solver)
 │   ├── hex11/                   # Poincaré H³ 32K + 2D Loxo-Rel · Hex 11×11
+│   ├── hexode/                  # HexODE S7 128K · Hex 11×11 (Chiral S²-LLG PDE + 184-T H-Search + df-pn)
 │   ├── connect4/                # Poincaré H³ 18K · Connect Four 6×7 (+ Win/Block solver)
 │   ├── tak/                     # Poincaré H³ 18K · Tak 5×5 (stacks, walls, capstones & Tak check)
 │   └── santorini/               # Poincaré H³ 18K · Santorini 5×5 (360° rotatable isometric 3D diorama)
@@ -105,17 +106,18 @@ Go 9×9, 13×13, and 19×19 all support live-switchable **Chinese (Area, 7.5 Kom
 ### Build, Test & Publish
 
 ```bash
-# Build all 10 fused standalone HTML tabletop games + gallery index.html
+# Build all 11 fused standalone HTML tabletop games + gallery index.html + online companions
 bazel build //games:suite
 
 # Build a single game instance (fuses kernels -> compiles WASM -> bundles HTML)
 bazel build //games/go19:go19
+bazel build //games/hexode:hexode
 bazel build //games/santorini:santorini
 
-# Run all 21 Bazel tests (fusion compiler unit tests + 10 native C rules tests + 10 zero-PII/WASM audits)
+# Run all 24 Bazel tests (fusion compiler + net audit + 11 native rules tests + 11 zero-PII/WASM audits)
 bazel test //engine/... //games/...
 
-# Publish all 11 standalone offline HTML files into ./web/
+# Publish all 12 standalone offline HTML files + online companions into ./web/
 bazel run //games:publish
 ```
 
@@ -125,7 +127,7 @@ Open `web/index.html` (or any individual `web/*.html` file directly from disk or
 Every game includes an integrated replay bar directly under the board and clickable move history:
 - **1-turn stepping & playback**: Use `|<`, `‹`, `▶ / ❚❚`, `›`, `>|`, the scrubber slider, clickable moves in the **Moves** tab, or keyboard shortcuts (`←`, `→`, `Home`, `End`) to inspect or animate any turn with full piece motion and sound (plus `0.5× / 1× / 2×` speed).
 - **One-turn branching**: Play a move directly on the board from any paused replay position (or click **Play Here**) to branch and continue immediately from that turn.
-- **Transcript import/export**: Use **Copy Transcript** and **Load / Load Transcript** to share or replay complete games across all 8 board games.
+- **Transcript import/export**: Use **Copy Transcript** and **Load / Load Transcript** to share or replay complete games across all 11 board games.
 
 ### Deploying to GitHub Pages
 This repository is preconfigured to publish `web/` via GitHub Actions ([`.github/workflows/pages.yml`](.github/workflows/pages.yml), [`web/.nojekyll`](web/.nojekyll), and [`web/robots.txt`](web/robots.txt)):

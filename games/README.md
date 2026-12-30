@@ -12,6 +12,7 @@ Each subdirectory is a self-contained board game instance compiled against `//en
 | `go_common/` | `//games/go_common:go_common` | _(shared Go engine & board UI)_ | — | — |
 | `hex9/` | `//games/hex9:hex9` | `//games/hex9:hex9_rules_test` | `//games/hex9:hex9_audit_test` | `hex9_poincare32k.html` |
 | `hex11/` | `//games/hex11:hex11` | `//games/hex11:hex11_rules_test` | `//games/hex11:hex11_audit_test` | `hex11_poincare32k.html` |
+| `hexode/` | `//games/hexode:hexode` | `//games/hexode:hexode_rules_test` | `//games/hexode:hexode_audit_test` | `hexode_128k.html` |
 | `connect4/` | `//games/connect4:connect4` | `//games/connect4:connect4_rules_test` | `//games/connect4:connect4_audit_test` | `connect4_sdk_demo.html` |
 | `tak/` | `//games/tak:tak` | `//games/tak:tak_rules_test` | `//games/tak:tak_audit_test` | `tak_poincare20k.html` |
 | `santorini/` | `//games/santorini:santorini` | `//games/santorini:santorini_rules_test` | `//games/santorini:santorini_audit_test` | `santorini_poincare20k.html` |
