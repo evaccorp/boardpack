@@ -2310,9 +2310,12 @@ TEST(EndpointTest, SecurityEP4ZeroRttRequiresResumedAuthAndRunsAfterHandshakeHoo
         ASSERT_TRUE(s2_res->is_err());
         EXPECT_EQ(s2_res->error().kind, ConnectErrorKind::HookRejected);
         // RFC 9000 §10.2.3 converts application close codes sent before handshake completion
-        // (i.e. during 0-RTT rejection) into transport error APPLICATION_ERROR (0x0c).
+        // (i.e. during 0-RTT / 0.5-RTT rejection) into transport error APPLICATION_ERROR (0x0c),
+        // mapped to HandshakeFailed on the client when received before client handshake completion.
         const bool expected_close =
-            (c2_close->kind == quic::CloseKind::Transport && c2_close->error_code == 0x0cu) ||
+            ((c2_close->kind == quic::CloseKind::Transport ||
+              c2_close->kind == quic::CloseKind::HandshakeFailed) &&
+             c2_close->error_code == 0x0cu) ||
             (c2_close->kind == quic::CloseKind::Application && c2_close->error_code == 88u);
         EXPECT_TRUE(expected_close) << "kind=" << static_cast<int>(c2_close->kind)
                                     << " code=" << c2_close->error_code;
@@ -2607,6 +2610,462 @@ TEST(EndpointTest, SecurityEP6ReadExactCapsUpfrontAllocation) {
     ASSERT_TRUE(infra.drive_until([&]() { return read_res.has_value(); }));
     ASSERT_TRUE(read_res->is_err());
     EXPECT_EQ(read_res->error().kind, quic::StreamErrorKind::Finished);
+
+    client.close();
+    server.close();
+    loop.drain_ready();
+}
+
+// --- 25. Stage 2B Regression Tests ---
+
+// ASTRA6-CROSS-3: SendStream::write_all enforces op/stream-byte/conn-byte caps with
+// StreamErrorKind::WriteQueueFull and rejects closed writes asynchronously via loop->post.
+TEST(EndpointTest, SendStreamWriteAllQueueLimitsAndClosedReject) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    net::TestNetwork test_net;
+
+    quic::QuicTransportConfig cfg;
+    cfg.max_pending_write_ops_per_stream = 2;
+    cfg.max_pending_write_bytes_per_stream = 100;
+    cfg.max_pending_write_bytes_per_connection = 150;
+
+    const auto k_srv = make_test_key(220);
+    const auto k_cli = make_test_key(221);
+    auto server = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_srv)
+                      .alpns({to_bytes(kTestAlpn)})
+                      .add_custom_transport(test_net.create_transport(k_srv.public_key()).value())
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+    auto client = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_cli)
+                      .transport_config(cfg)
+                      .add_custom_transport(test_net.create_transport(k_cli.public_key()).value())
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+
+    std::optional<Connection> cli_conn;
+    server.accept([&](std::optional<Incoming> inc) {
+        ASSERT_TRUE(inc.has_value());
+        inc->accept([&](Result<Connection, ConnectError> r) { ASSERT_TRUE(r.is_ok()); });
+    });
+    client.connect(server.addr(), kTestAlpn, [&](Result<Connection, ConnectError> r) {
+        ASSERT_TRUE(r.is_ok()) << r.error().message;
+        cli_conn = r.value();
+    });
+    ASSERT_TRUE(infra.drive_until([&]() { return cli_conn.has_value(); }));
+
+    // 1. Per-stream op limit (2).
+    {
+        auto s1 = cli_conn->open_uni().value();
+        std::optional<Result<void, quic::StreamError>> r1, r2, r3;
+        s1.write_all("a", [&](Result<void, quic::StreamError> r) { r1 = std::move(r); });
+        s1.write_all("b", [&](Result<void, quic::StreamError> r) { r2 = std::move(r); });
+        s1.write_all("c", [&](Result<void, quic::StreamError> r) { r3 = std::move(r); });
+        // Rejection must be posted asynchronously, not inline.
+        EXPECT_FALSE(r3.has_value());
+        ASSERT_TRUE(infra.drive_until([&]() { return r1 && r2 && r3; }));
+        EXPECT_TRUE(r1->is_ok());
+        EXPECT_TRUE(r2->is_ok());
+        ASSERT_TRUE(r3->is_err());
+        EXPECT_EQ(r3->error().kind, quic::StreamErrorKind::WriteQueueFull);
+    }
+
+    // 2. Per-stream byte limit (100).
+    {
+        auto s2 = cli_conn->open_uni().value();
+        std::optional<Result<void, quic::StreamError>> r1, r2;
+        s2.write_all(std::vector<uint8_t>(60, 0x11),
+                     [&](Result<void, quic::StreamError> r) { r1 = std::move(r); });
+        s2.write_all(std::vector<uint8_t>(50, 0x22),
+                     [&](Result<void, quic::StreamError> r) { r2 = std::move(r); });
+        ASSERT_TRUE(infra.drive_until([&]() { return r1 && r2; }));
+        EXPECT_TRUE(r1->is_ok());
+        ASSERT_TRUE(r2->is_err());
+        EXPECT_EQ(r2->error().kind, quic::StreamErrorKind::WriteQueueFull);
+    }
+
+    // 3. Per-connection byte limit (150) across two streams.
+    {
+        auto s3 = cli_conn->open_uni().value();
+        auto s4 = cli_conn->open_uni().value();
+        std::optional<Result<void, quic::StreamError>> r1, r2;
+        s3.write_all(std::vector<uint8_t>(80, 0x33),
+                     [&](Result<void, quic::StreamError> r) { r1 = std::move(r); });
+        s4.write_all(std::vector<uint8_t>(80, 0x44),
+                     [&](Result<void, quic::StreamError> r) { r2 = std::move(r); });
+        ASSERT_TRUE(infra.drive_until([&]() { return r1 && r2; }));
+        EXPECT_TRUE(r1->is_ok());
+        ASSERT_TRUE(r2->is_err());
+        EXPECT_EQ(r2->error().kind, quic::StreamErrorKind::WriteQueueFull);
+    }
+
+    // 4. Closed connection rejects write_all asynchronously via loop->post.
+    {
+        auto s5 = cli_conn->open_uni().value();
+        cli_conn->close(0, "done");
+        bool called = false;
+        std::optional<quic::StreamErrorKind> err_kind;
+        s5.write_all("late", [&](Result<void, quic::StreamError> r) {
+            called = true;
+            if (r.is_err()) {
+                err_kind = r.error().kind;
+            }
+        });
+        EXPECT_FALSE(called);
+        loop.drain_ready();
+        EXPECT_TRUE(called);
+        EXPECT_EQ(err_kind, quic::StreamErrorKind::ConnectionClosed);
+    }
+
+    client.close();
+    server.close();
+    loop.drain_ready();
+}
+
+// ASTRA63-QUIC-1: Endpoint::connect_with_opts enforces RFC 7301 65535-byte aggregate ALPN wire cap.
+TEST(EndpointTest, ConnectRejectsOversizedAlpnWireList) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    net::TestNetwork test_net;
+
+    const auto k_srv = make_test_key(222);
+    const auto k_cli = make_test_key(223);
+    auto client = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_cli)
+                      .add_custom_transport(test_net.create_transport(k_cli.public_key()).value())
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+
+    // 258 entries * (1 + 255) = 66048 > 65535 bytes on the wire.
+    std::vector<uint8_t> first(255, 'a');
+    std::vector<std::vector<uint8_t>> extras;
+    extras.reserve(257);
+    for (int i = 0; i < 257; ++i) {
+        extras.emplace_back(255, static_cast<uint8_t>('b' + (i % 20)));
+    }
+
+    base::EndpointAddr target(k_srv.public_key());
+    target.with_custom_addr(net::to_test_custom_addr(k_srv.public_key()));
+
+    std::optional<Result<Connection, ConnectError>> res;
+    client.connect_with_opts(target, first, ConnectOptions{}.with_additional_alpns(extras),
+                             [&](Result<Connection, ConnectError> r) { res = std::move(r); });
+    ASSERT_TRUE(infra.drive_until([&]() { return res.has_value(); }));
+    ASSERT_TRUE(res->is_err());
+    EXPECT_EQ(res->error().kind, ConnectErrorKind::InvalidAlpn);
+
+    client.close();
+    loop.drain_ready();
+}
+
+// ASTRA63-QUIC-6: RecvStream::read(0) completes immediately without premature EOF when buffered.
+TEST(EndpointTest, RecvStreamOnceZeroBytesCompletesImmediately) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    net::TestNetwork test_net;
+
+    const auto k_srv = make_test_key(224);
+    const auto k_cli = make_test_key(225);
+    auto server = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_srv)
+                      .alpns({to_bytes(kTestAlpn)})
+                      .add_custom_transport(test_net.create_transport(k_srv.public_key()).value())
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+    auto client = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_cli)
+                      .add_custom_transport(test_net.create_transport(k_cli.public_key()).value())
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+
+    std::optional<RecvStream> srv_recv;
+    std::optional<SendStream> cli_send;
+    server.accept([&](std::optional<Incoming> inc) {
+        ASSERT_TRUE(inc.has_value());
+        inc->accept([&](Result<Connection, ConnectError> c_res) {
+            ASSERT_TRUE(c_res.is_ok());
+            auto conn = c_res.value();
+            conn.accept_uni([&, conn](Result<RecvStream, quic::StreamError> s_res) mutable {
+                ASSERT_TRUE(s_res.is_ok());
+                srv_recv = s_res.value();
+            });
+        });
+    });
+    client.connect(server.addr(), kTestAlpn, [&](Result<Connection, ConnectError> c_res) {
+        ASSERT_TRUE(c_res.is_ok());
+        cli_send = c_res.value().open_uni().value();
+        ASSERT_TRUE(cli_send->write(to_bytes("x")).is_ok());
+    });
+    ASSERT_TRUE(infra.drive_until([&]() { return srv_recv.has_value() && cli_send.has_value(); }));
+
+    // Deliver remaining payload + FIN and allow it to land in server rx_buf.
+    ASSERT_TRUE(cli_send->write(to_bytes("hello")).is_ok());
+    ASSERT_TRUE(cli_send->finish().is_ok());
+    loop.advance_ms(30);
+
+    std::optional<Result<quic::StreamReadResult, quic::StreamError>> z_res;
+    srv_recv->read(0, [&](Result<quic::StreamReadResult, quic::StreamError> r) {
+        z_res = std::move(r);
+    });
+    ASSERT_TRUE(infra.drive_until([&]() { return z_res.has_value(); }));
+    ASSERT_TRUE(z_res->is_ok()) << z_res->error().message;
+    EXPECT_TRUE(z_res->value().data.empty());
+    EXPECT_FALSE(z_res->value().fin);
+
+    std::optional<Result<std::vector<uint8_t>, quic::StreamError>> all_res;
+    srv_recv->read_to_end(64, [&](Result<std::vector<uint8_t>, quic::StreamError> r) {
+        all_res = std::move(r);
+    });
+    ASSERT_TRUE(infra.drive_until([&]() { return all_res.has_value(); }));
+    ASSERT_TRUE(all_res->is_ok()) << all_res->error().message;
+    EXPECT_EQ(to_str(all_res->value()), "xhello");
+
+    client.close();
+    server.close();
+    loop.drain_ready();
+}
+
+// ASTRA63-QUIC-7: Local SendStream::reset() and RecvStream::stop() wake & fail queued async ops.
+TEST(EndpointTest, StreamResetAndStopFailQueuedOps) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    net::TestNetwork test_net;
+
+    const auto k_srv = make_test_key(226);
+    const auto k_cli = make_test_key(227);
+    auto server = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_srv)
+                      .alpns({to_bytes(kTestAlpn)})
+                      .add_custom_transport(test_net.create_transport(k_srv.public_key()).value())
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+    auto client = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_cli)
+                      .add_custom_transport(test_net.create_transport(k_cli.public_key()).value())
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+
+    std::optional<Connection> cli_conn;
+    server.accept([&](std::optional<Incoming> inc) {
+        ASSERT_TRUE(inc.has_value());
+        inc->accept([&](Result<Connection, ConnectError> r) { ASSERT_TRUE(r.is_ok()); });
+    });
+    client.connect(server.addr(), kTestAlpn, [&](Result<Connection, ConnectError> r) {
+        ASSERT_TRUE(r.is_ok());
+        cli_conn = r.value();
+    });
+    ASSERT_TRUE(infra.drive_until([&]() { return cli_conn.has_value(); }));
+
+    auto bi = cli_conn->open_bi().value();
+    auto [send, recv] = std::move(bi);
+
+    std::optional<Result<void, quic::StreamError>> w_res;
+    std::optional<Result<quic::StreamReadResult, quic::StreamError>> r_res;
+    send.write_all("queued", [&](Result<void, quic::StreamError> r) { w_res = std::move(r); });
+    ASSERT_TRUE(send.reset(7).is_ok());
+    recv.read(64, [&](Result<quic::StreamReadResult, quic::StreamError> r) {
+        r_res = std::move(r);
+    });
+    ASSERT_TRUE(recv.stop(9).is_ok());
+
+    ASSERT_TRUE(infra.drive_until([&]() { return w_res.has_value() && r_res.has_value(); }));
+    EXPECT_TRUE(w_res->is_err());
+    EXPECT_TRUE(r_res->is_err());
+
+    client.close();
+    server.close();
+    loop.drain_ready();
+}
+
+// ASTRA63-QUIC-13 & ASTRA63-QUIC-16: Connection::close clamps error code and is_established
+// returns false once closed.
+TEST(EndpointTest, CloseClampsAppErrorCodeAndIsEstablishedChecksClosed) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    net::TestNetwork test_net;
+
+    const auto k_srv = make_test_key(228);
+    const auto k_cli = make_test_key(229);
+    auto server = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_srv)
+                      .alpns({to_bytes(kTestAlpn)})
+                      .add_custom_transport(test_net.create_transport(k_srv.public_key()).value())
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+    auto client = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_cli)
+                      .add_custom_transport(test_net.create_transport(k_cli.public_key()).value())
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+
+    std::optional<Connection> cli_conn;
+    server.accept([&](std::optional<Incoming> inc) {
+        ASSERT_TRUE(inc.has_value());
+        inc->accept([&](Result<Connection, ConnectError> r) { ASSERT_TRUE(r.is_ok()); });
+    });
+    client.connect(server.addr(), kTestAlpn, [&](Result<Connection, ConnectError> r) {
+        ASSERT_TRUE(r.is_ok());
+        cli_conn = r.value();
+    });
+    ASSERT_TRUE(infra.drive_until([&]() { return cli_conn.has_value(); }));
+
+    EXPECT_TRUE(cli_conn->is_established());
+    cli_conn->close(std::numeric_limits<uint64_t>::max(), "clamped");
+    EXPECT_FALSE(cli_conn->is_established());
+    EXPECT_TRUE(cli_conn->is_closed());
+    EXPECT_EQ(cli_conn->close_reason().error_code, quic::kMaxQuicVarInt);
+
+    client.close();
+    server.close();
+    loop.drain_ready();
+}
+
+// ASTRA63-EP-2: Lookup that synchronously closes Endpoint during resolve() cancels and fails once.
+TEST(EndpointTest, AddressLookupSyncCloseCancelsAndFailsOnce) {
+    class SyncClosingLookup final : public net::AddressLookup {
+    public:
+        std::string_view provenance() const override { return "sync_close"; }
+        void publish(const dns::EndpointData&) override {}
+        bool resolve(const base::EndpointId&,
+                     net::ResolveCallbacks,
+                     net::ResolveHandle* out_handle) override {
+            auto st = std::make_shared<net::ResolveHandle::State>();
+            st->on_cancel = [this]() { cancelled = true; };
+            if (out_handle) {
+                *out_handle = net::ResolveHandle(st);
+            }
+            if (ep) {
+                ep->close();
+            }
+            return true;
+        }
+        Endpoint* ep = nullptr;
+        bool cancelled = false;
+    };
+
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    auto lookup = std::make_shared<SyncClosingLookup>();
+    auto ep = Endpoint::builder(Preset::Minimal)
+                  .secret_key(make_test_key(230))
+                  .address_lookup(lookup)
+                  .bind(loop, infra.http(), infra.ws())
+                  .value();
+    lookup->ep = &ep;
+
+    int call_count = 0;
+    std::optional<ConnectErrorKind> err_kind;
+    ep.connect(make_test_key(231).public_key(), kTestAlpn,
+               [&](Result<Connection, ConnectError> r) {
+                   ++call_count;
+                   if (r.is_err()) {
+                       err_kind = r.error().kind;
+                   }
+               });
+    ASSERT_TRUE(infra.drive_until([&]() { return call_count > 0; }));
+    EXPECT_EQ(call_count, 1);
+    EXPECT_TRUE(lookup->cancelled);
+    EXPECT_EQ(err_kind, ConnectErrorKind::EndpointClosed);
+}
+
+// ASTRA6-CROSS-37: incoming_filter closing Endpoint and returning Accept must be ignored.
+TEST(EndpointTest, IncomingFilterClosingEndpointReturnsIgnore) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    net::TestNetwork test_net;
+
+    const auto k_srv = make_test_key(232);
+    const auto k_cli = make_test_key(233);
+    std::optional<Endpoint> server;
+    server = Endpoint::builder(Preset::Minimal)
+                 .secret_key(k_srv)
+                 .alpns({to_bytes(kTestAlpn)})
+                 .add_custom_transport(test_net.create_transport(k_srv.public_key()).value())
+                 .incoming_filter([&](const quic::IncomingInitialInfo&) {
+                     server->close();
+                     return quic::IncomingAction::Accept;
+                 })
+                 .bind(loop, infra.http(), infra.ws())
+                 .value();
+    auto client = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_cli)
+                      .add_custom_transport(test_net.create_transport(k_cli.public_key()).value())
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+
+    bool completed = false;
+    client.connect(server->addr(), kTestAlpn, [&](Result<Connection, ConnectError> r) {
+        EXPECT_TRUE(r.is_err());
+        completed = true;
+    });
+    (void)infra.drive_until([&]() { return completed; }, /*max_ms=*/300);
+    EXPECT_EQ(server->metrics().connections_accepted, 0u);
+    EXPECT_TRUE(server->is_closed());
+
+    client.close();
+    loop.drain_ready();
+}
+
+// ASTRA63-EP-14: EndpointBuilder::bind() preserves address_lookups_ across repeated calls.
+TEST(EndpointTest, EndpointBuilderBindIsReusable) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    auto lookup = std::make_shared<net::MemoryLookup>();
+    const auto peer = make_test_key(234).public_key();
+    base::EndpointAddr peer_addr(peer);
+    peer_addr.with_custom_addr(net::to_test_custom_addr(peer));
+    lookup->add_endpoint_info(peer_addr);
+
+    auto builder = Endpoint::builder(Preset::Minimal).address_lookup(lookup);
+    auto ep1 = builder.secret_key(make_test_key(235)).bind(loop, infra.http(), infra.ws()).value();
+    auto ep2 = builder.secret_key(make_test_key(236)).bind(loop, infra.http(), infra.ws()).value();
+
+    ASSERT_NE(ep1.address_lookup(), nullptr);
+    ASSERT_NE(ep2.address_lookup(), nullptr);
+    EXPECT_FALSE(ep1.address_lookup()->empty());
+    EXPECT_FALSE(ep2.address_lookup()->empty());
+
+    ep1.close();
+    ep2.close();
+    loop.drain_ready();
+}
+
+// VERIFY-EP-2: pending_incoming_count tracks queued and in-flight accept deliveries accurately.
+TEST(EndpointTest, VerifyEp2PendingIncomingCount) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    net::TestNetwork test_net;
+
+    const auto k_srv = make_test_key(237);
+    const auto k_cli = make_test_key(238);
+    auto server = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_srv)
+                      .alpns({to_bytes(kTestAlpn)})
+                      .add_custom_transport(test_net.create_transport(k_srv.public_key()).value())
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+    auto client = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_cli)
+                      .add_custom_transport(test_net.create_transport(k_cli.public_key()).value())
+                      .bind(loop, infra.http(), infra.ws())
+                      .value();
+
+    EXPECT_EQ(server.pending_incoming_count(), 0u);
+    client.connect(server.addr(), kTestAlpn, [](Result<Connection, ConnectError>) {});
+    ASSERT_TRUE(infra.drive_until([&]() { return server.pending_incoming_count() == 1u; }));
+
+    bool accept_delivered = false;
+    server.accept([&](std::optional<Incoming> inc) {
+        EXPECT_TRUE(inc.has_value());
+        accept_delivered = true;
+    });
+    // Still counted as in-flight until loop->post runs.
+    EXPECT_EQ(server.pending_incoming_count(), 1u);
+    loop.drain_ready();
+    EXPECT_TRUE(accept_delivered);
+    EXPECT_EQ(server.pending_incoming_count(), 0u);
 
     client.close();
     server.close();

@@ -173,6 +173,9 @@ public:
     /// Accepts the next incoming peer connection, or delivers `std::nullopt` once closed.
     void accept(std::function<void(std::optional<Incoming>)> cb);
 
+    /// Returns the number of non-closed incoming connections queued or in-flight to `accept()`.
+    [[nodiscard]] size_t pending_incoming_count() const noexcept;
+
     /// Installs an `IncomingFilter` (`Accept`, `AcceptZeroRtt`, `Retry`, `Reject`, `Ignore`).
     void set_incoming_filter(quic::IncomingFilter filter);
 

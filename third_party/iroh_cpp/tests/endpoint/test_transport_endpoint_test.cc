@@ -418,5 +418,138 @@ TEST(TestTransportEndpointTest, MultiEndpointDialByIdViaTestNetworkLookup) {
     loop.drain_ready();
 }
 
+// --- 6. Post-auth RemoteMap, Inactive Fallback, and Garbage-while-active Pinning ---
+
+TEST(TestTransportEndpointTest, CustomTransportPostAuthRemoteMapAndInactiveFallback) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    net::TestNetwork network;
+
+    const auto s1 = make_test_key(213);
+    const auto s2 = make_test_key(214);
+    auto t1 = network.create_transport(s1.public_key()).value();
+    auto t2 = network.create_transport(s2.public_key()).value();
+
+    class EmptyCountingLookup final : public net::AddressLookup {
+    public:
+        std::string_view provenance() const override { return "empty_counting"; }
+        void publish(const dns::EndpointData&) override {}
+        bool resolve(const base::EndpointId&,
+                     net::ResolveCallbacks cbs,
+                     net::ResolveHandle*) override {
+            ++resolve_calls;
+            if (cbs.on_complete) {
+                cbs.on_complete();
+            }
+            return true;
+        }
+        int resolve_calls = 0;
+    };
+
+    auto lookup = std::make_shared<EmptyCountingLookup>();
+    auto ep1 = Endpoint::builder(Preset::Minimal)
+                   .secret_key(s1)
+                   .add_custom_transport(t1)
+                   .address_lookup(lookup)
+                   .bind(loop, infra.http(), infra.ws())
+                   .value();
+    auto ep2 = Endpoint::builder(Preset::Minimal)
+                   .secret_key(s2)
+                   .alpns({to_bytes(kEchoAlpn)})
+                   .add_custom_transport(t2)
+                   .bind(loop, infra.http(), infra.ws())
+                   .value();
+
+    install_echo_accept_loop(ep2);
+
+    // 1. Connect with explicit addr -> no pre-auth RemoteMap entry before handshake completes.
+    std::optional<Connection> c1;
+    ep1.connect(ep2.addr(), kEchoAlpn, [&](Result<Connection, ConnectError> r) {
+        ASSERT_TRUE(r.is_ok()) << r.error().message;
+        c1 = r.value();
+    });
+    EXPECT_FALSE(ep1.remote_info(ep2.id()).has_value());
+
+    ASSERT_TRUE(infra.drive_until([&]() { return c1.has_value(); }));
+    auto info_active = ep1.remote_info(ep2.id());
+    ASSERT_TRUE(info_active.has_value());
+    ASSERT_FALSE(info_active->addrs.empty());
+    EXPECT_EQ(info_active->addrs.front().usage, net::TransportAddrUsage::Active);
+
+    // 2. Close connection -> path transitions to Inactive.
+    c1->close(0, "done");
+    loop.advance_ms(50);
+    auto info_inactive = ep1.remote_info(ep2.id());
+    ASSERT_TRUE(info_inactive.has_value());
+    ASSERT_FALSE(info_inactive->addrs.empty());
+    EXPECT_EQ(info_inactive->addrs.front().usage, net::TransportAddrUsage::Inactive);
+
+    // 3. Connect by ID only: Inactive does NOT short-circuit lookup; after lookup returns
+    //    no usable addresses, connect falls back to cached Inactive address and succeeds.
+    std::optional<Connection> c2;
+    ep1.connect(ep2.id(), kEchoAlpn, [&](Result<Connection, ConnectError> r) {
+        ASSERT_TRUE(r.is_ok()) << r.error().message;
+        c2 = r.value();
+    });
+    ASSERT_TRUE(infra.drive_until([&]() { return c2.has_value(); }));
+    EXPECT_EQ(lookup->resolve_calls, 1);
+    EXPECT_TRUE(verify_echo(infra, *c2, "fallback ok"));
+
+    c2->close(0, "done");
+    ep1.close();
+    ep2.close();
+    loop.drain_ready();
+}
+
+TEST(TestTransportEndpointTest, CustomTransportUnmappedGarbageWhileActiveConnectionExists) {
+    io::MockEventLoop loop;
+    MockNetworkInfra infra(loop);
+    net::TestNetwork network;
+
+    const auto s1 = make_test_key(215);
+    const auto s2 = make_test_key(216);
+    const auto s_bad = make_test_key(217);
+    auto t1 = network.create_transport(s1.public_key()).value();
+    auto t2 = network.create_transport(s2.public_key()).value();
+    auto t_bad = network.create_transport(s_bad.public_key()).value();
+
+    auto ep1 = Endpoint::builder(Preset::Minimal)
+                   .secret_key(s1)
+                   .add_custom_transport(t1)
+                   .bind(loop, infra.http(), infra.ws())
+                   .value();
+    auto ep2 = Endpoint::builder(Preset::Minimal)
+                   .secret_key(s2)
+                   .alpns({to_bytes(kEchoAlpn)})
+                   .add_custom_transport(t2)
+                   .bind(loop, infra.http(), infra.ws())
+                   .value();
+    install_echo_accept_loop(ep2);
+
+    std::optional<Connection> c1;
+    ep1.connect(ep2.addr(), kEchoAlpn, [&](Result<Connection, ConnectError> r) {
+        ASSERT_TRUE(r.is_ok()) << r.error().message;
+        c1 = r.value();
+    });
+    ASSERT_TRUE(infra.drive_until([&]() { return c1.has_value(); }));
+
+    // Send malformed / unknown-DCID packets from unmapped peer while c1 is active.
+    std::vector<uint8_t> short_garbage(32, 0x41);
+    std::vector<uint8_t> unknown_initial(1200, 0xC3);
+    const auto dst = net::to_test_custom_addr(s2.public_key());
+    EXPECT_TRUE(t_bad->send(dst, short_garbage).is_ok());
+    EXPECT_TRUE(t_bad->send(dst, unknown_initial).is_ok());
+    loop.advance_ms(30);
+
+    // Active connection must remain completely healthy.
+    EXPECT_TRUE(verify_echo(infra, *c1, "still alive"));
+    EXPECT_EQ(ep2.metrics().connections_accepted, 1u);
+
+    c1->close(0, "done");
+    ep1.close();
+    ep2.close();
+    loop.drain_ready();
+}
+
 }  // namespace
 }  // namespace iroh::endpoint

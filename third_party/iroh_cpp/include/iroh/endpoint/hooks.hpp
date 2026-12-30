@@ -66,6 +66,9 @@ public:
     }
 
     /// Called for both inbound and outbound connections once the TLS handshake completes.
+    /// For resumed 0-RTT/0.5-RTT connections, this hook is invoked once upon PSK identity and
+    /// ALPN verification before delivering the 0-RTT connection, and is not re-invoked on
+    /// 1-RTT handshake completion (`EP-4`).
     /// Returning `Reject` closes the connection with the supplied `error_code` and `reason`.
     virtual AfterHandshakeOutcome after_handshake(const Connection& /*conn*/) {
         return AfterHandshakeOutcome::accept();

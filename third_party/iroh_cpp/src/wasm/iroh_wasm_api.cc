@@ -118,6 +118,7 @@ struct WasmRuntime {
   iroh::io::WasmWebSocketClient ws;
 
   uint32_t next_handle = 1;
+  uint64_t next_conn_gen = 1;
   std::string last_error;
   std::string scratch_str;
 
@@ -135,6 +136,8 @@ struct WasmRuntime {
   struct ConnSlot {
     uint32_t ep_id = 0;
     iroh::endpoint::Connection conn;
+    bool in_ready_queue = false;
+    uint64_t gen = 0;
   };
 
   struct BiStreamSlot {
@@ -142,6 +145,8 @@ struct WasmRuntime {
     uint32_t conn_id = 0;
     iroh::endpoint::SendStream send;
     iroh::endpoint::RecvStream recv;
+    bool finish_called = false;
+    std::vector<uint32_t> pending_promises;
   };
 
   std::unordered_map<uint32_t, std::shared_ptr<EndpointSlot>> endpoints;
@@ -173,15 +178,21 @@ const char* ReturnScratch(std::string value) {
   return rt.scratch_str.c_str();
 }
 
-// Promise resolution bridge into iroh_browser.mjs (globalThis.__irohWasmPromises).
+// Promise resolution bridge into iroh_browser.mjs (per-module registry with
+// globalThis.__irohWasmPromises fallback for raw C-ABI callers).
 // kind: 0 = void, 1 = u32 handle, 2 = bytes (Uint8Array copy), 3 = utf8 string
 EM_JS(void, iroh_wasm_settle_promise,
       (uint32_t promise_id, int ok, int kind, uint32_t val_u32,
        const char* str_ptr, const uint8_t* bytes_ptr, uint32_t bytes_len),
       {
-        const map = globalThis.__irohWasmPromises;
-        if (!map) return;
         const pid = promise_id >>> 0;
+        const localMap = typeof Module !== 'undefined' &&
+                         Module["__irohWasmPromises"] &&
+                         Module["__irohWasmPromises"].map;
+        const map = (localMap && localMap.has(pid))
+                        ? localMap
+                        : globalThis.__irohWasmPromises;
+        if (!map) return;
         const p = map.get(pid);
         if (!p) return;
         map.delete(pid);
@@ -231,6 +242,39 @@ void ResolveBytes(uint32_t promise_id, std::span<const uint8_t> bytes) {
                            static_cast<uint32_t>(bytes.size()));
 }
 
+void DestroyBiStreamSlot(const std::shared_ptr<WasmRuntime::BiStreamSlot>& slot,
+                         const std::string& reason) {
+  if (!slot) return;
+  auto pids = std::move(slot->pending_promises);
+  slot->pending_promises.clear();
+  (void)slot->recv.stop(0);
+  if (!slot->finish_called) {
+    (void)slot->send.reset(0);
+  }
+  for (uint32_t pid : pids) {
+    RejectPromise(pid, reason);
+  }
+}
+
+void PruneClosedReadyConns(WasmRuntime& rt, WasmRuntime::EndpointSlot& slot) {
+  for (auto it = slot.ready_conns.begin(); it != slot.ready_conns.end();) {
+    const uint32_t cid = *it;
+    auto cit = rt.connections.find(cid);
+    if (cit == rt.connections.end()) {
+      it = slot.ready_conns.erase(it);
+    } else if (cit->second.conn.is_closed()) {
+      const bool owned_by_queue = cit->second.in_ready_queue;
+      it = slot.ready_conns.erase(it);
+      if (owned_by_queue) {
+        cit->second.in_ready_queue = false;
+        rt.connections.erase(cit);
+      }
+    } else {
+      ++it;
+    }
+  }
+}
+
 void SweepEndpointHandles(WasmRuntime& rt, uint32_t ep_id,
                           const std::shared_ptr<WasmRuntime::EndpointSlot>& slot) {
   if (slot) {
@@ -249,15 +293,21 @@ void SweepEndpointHandles(WasmRuntime& rt, uint32_t ep_id,
     slot->accept_pump_running = false;
   }
 
+  std::vector<std::shared_ptr<WasmRuntime::BiStreamSlot>> doomed_streams;
   for (auto it = rt.bistreams.begin(); it != rt.bistreams.end();) {
     if (it->second && it->second->ep_id == ep_id) {
+      doomed_streams.push_back(std::move(it->second));
       it = rt.bistreams.erase(it);
     } else {
       ++it;
     }
   }
+  for (const auto& ds : doomed_streams) {
+    DestroyBiStreamSlot(ds, "Endpoint closed");
+  }
   for (auto it = rt.connections.begin(); it != rt.connections.end();) {
     if (it->second.ep_id == ep_id) {
+      it->second.in_ready_queue = false;
       if (!it->second.conn.is_closed()) {
         it->second.conn.close(0, "endpoint_closed");
       }
@@ -294,6 +344,7 @@ void PumpEndpointAccept(uint32_t ep_id,
         // subsequent legitimate incoming connections.
         PumpEndpointAccept(ep_id, weak_slot);
 
+        PruneClosedReadyConns(Runtime(), *s);
         if (s->pending_handshakes >= kMaxPendingAcceptHandshakes ||
             s->ready_conns.size() >= kMaxReadyAcceptConns) {
           incoming->refuse(0, "accept backlog full");
@@ -312,6 +363,9 @@ void PumpEndpointAccept(uint32_t ep_id,
               if (res.is_err()) {
                 return;
               }
+              if (res.value().is_closed()) {
+                return;
+              }
               auto& runtime = Runtime();
               auto ep_it = runtime.endpoints.find(ep_id);
               if (!locked || locked->closing ||
@@ -325,17 +379,42 @@ void PumpEndpointAccept(uint32_t ep_id,
                 res.value().close(0, "handle table exhausted");
                 return;
               }
-              runtime.connections.emplace(
-                  cid, WasmRuntime::ConnSlot{ep_id, std::move(res.value())});
+              const uint64_t cgen = runtime.next_conn_gen++;
+              auto [cit, inserted] = runtime.connections.emplace(
+                  cid, WasmRuntime::ConnSlot{ep_id, std::move(res.value()),
+                                             false, cgen});
+              if (!inserted) {
+                return;
+              }
               if (!locked->accept_promise_ids.empty()) {
                 const uint32_t pid = locked->accept_promise_ids.front();
                 locked->accept_promise_ids.pop_front();
                 ResolveHandle(pid, cid);
-              } else if (locked->ready_conns.size() < kMaxReadyAcceptConns) {
-                locked->ready_conns.push_back(cid);
               } else {
-                auto cit = runtime.connections.find(cid);
-                if (cit != runtime.connections.end()) {
+                PruneClosedReadyConns(runtime, *locked);
+                if (locked->ready_conns.size() < kMaxReadyAcceptConns) {
+                  cit->second.in_ready_queue = true;
+                  locked->ready_conns.push_back(cid);
+                  cit->second.conn.on_closed(
+                      [weak_slot, cid, cgen](const iroh::quic::CloseReason&) {
+                        auto& rt_cb = Runtime();
+                        auto c = rt_cb.connections.find(cid);
+                        if (c == rt_cb.connections.end() ||
+                            c->second.gen != cgen ||
+                            !c->second.in_ready_queue) {
+                          return;
+                        }
+                        c->second.in_ready_queue = false;
+                        if (auto s_cb = weak_slot.lock()) {
+                          s_cb->ready_conns.erase(
+                              std::remove(s_cb->ready_conns.begin(),
+                                          s_cb->ready_conns.end(), cid),
+                              s_cb->ready_conns.end());
+                        }
+                        auto keepalive = std::move(c->second.conn);
+                        rt_cb.connections.erase(c);
+                      });
+                } else {
                   cit->second.conn.close(0, "accept backlog full");
                   runtime.connections.erase(cit);
                 }
@@ -440,6 +519,10 @@ EMSCRIPTEN_KEEPALIVE uint32_t iroh_wasm_endpoint_bind(const char* config_json) {
         return 0;
       }
       const auto s = item.get<std::string>();
+      if (s.empty() || s.size() > 255 || s.find('\0') != std::string::npos) {
+        rt.last_error = "Invalid alpn entry: must be 1..255 bytes without NUL";
+        return 0;
+      }
       alpns.emplace_back(s.begin(), s.end());
     }
     builder.alpns(std::move(alpns));
@@ -615,6 +698,10 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_endpoint_connect(uint32_t ep_id,
 
   std::string_view peer_sv(peer_id_or_addr);
   std::string_view alpn_sv(alpn);
+  if (alpn_sv.empty() || alpn_sv.size() > 255) {
+    RejectPromise(promise_id, "Invalid alpn: must be 1..255 bytes");
+    return;
+  }
 
   iroh::base::EndpointAddr target_addr;
   if (!peer_sv.empty() && peer_sv.front() == '{') {
@@ -661,8 +748,10 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_endpoint_connect(uint32_t ep_id,
           RejectPromise(promise_id, "WASM handle table exhausted");
           return;
         }
+        const uint64_t cgen = runtime.next_conn_gen++;
         runtime.connections.emplace(
-            cid, WasmRuntime::ConnSlot{ep_id, std::move(res.value())});
+            cid, WasmRuntime::ConnSlot{ep_id, std::move(res.value()), false,
+                                       cgen});
         ResolveHandle(promise_id, cid);
       });
 }
@@ -676,10 +765,20 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_endpoint_accept(uint32_t ep_id,
     return;
   }
   auto slot = it->second;
+  PruneClosedReadyConns(rt, *slot);
   while (!slot->ready_conns.empty()) {
     const uint32_t cid = slot->ready_conns.front();
     slot->ready_conns.pop_front();
-    if (rt.connections.find(cid) != rt.connections.end()) {
+    auto cit = rt.connections.find(cid);
+    if (cit != rt.connections.end()) {
+      if (cit->second.conn.is_closed()) {
+        if (cit->second.in_ready_queue) {
+          cit->second.in_ready_queue = false;
+          rt.connections.erase(cit);
+        }
+        continue;
+      }
+      cit->second.in_ready_queue = false;
       ResolveHandle(promise_id, cid);
       return;
     }
@@ -786,6 +885,8 @@ EMSCRIPTEN_KEEPALIVE uint32_t iroh_wasm_conn_open_bi(uint32_t conn_id) {
   }
   const uint32_t sid = rt.alloc_handle();
   if (sid == 0) {
+    (void)bi_res.value().first.reset(0);
+    (void)bi_res.value().second.stop(0);
     rt.last_error = "WASM handle table exhausted";
     return 0;
   }
@@ -819,11 +920,15 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_conn_accept_bi(uint32_t conn_id,
         }
         auto& runtime = Runtime();
         if (runtime.connections.find(conn_id) == runtime.connections.end()) {
+          (void)res.value().first.reset(0);
+          (void)res.value().second.stop(0);
           RejectPromise(promise_id, "Connection destroyed while accepting bi-stream");
           return;
         }
         const uint32_t sid = runtime.alloc_handle();
         if (sid == 0) {
+          (void)res.value().first.reset(0);
+          (void)res.value().second.stop(0);
           RejectPromise(promise_id, "WASM handle table exhausted");
           return;
         }
@@ -894,15 +999,21 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_conn_close(uint32_t conn_id,
 
 EMSCRIPTEN_KEEPALIVE void iroh_wasm_conn_destroy(uint32_t conn_id) {
   auto& rt = Runtime();
+  std::vector<std::shared_ptr<WasmRuntime::BiStreamSlot>> doomed_streams;
   for (auto it = rt.bistreams.begin(); it != rt.bistreams.end();) {
     if (it->second && it->second->conn_id == conn_id) {
+      doomed_streams.push_back(std::move(it->second));
       it = rt.bistreams.erase(it);
     } else {
       ++it;
     }
   }
+  for (const auto& ds : doomed_streams) {
+    DestroyBiStreamSlot(ds, "Connection destroyed");
+  }
   auto it = rt.connections.find(conn_id);
   if (it != rt.connections.end()) {
+    it->second.in_ready_queue = false;
     if (!it->second.conn.is_closed()) {
       it->second.conn.close(0, "destroyed");
     }
@@ -928,9 +1039,18 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_bistream_write_all(uint32_t stream_id,
   if (len > 0) {
     data.assign(ptr, ptr + len);
   }
-  it->second->send.write_all(
+  auto slot = it->second;
+  slot->pending_promises.push_back(promise_id);
+  std::weak_ptr<WasmRuntime::BiStreamSlot> weak_slot = slot;
+  slot->send.write_all(
       std::move(data),
-      [promise_id](iroh::Result<void, iroh::quic::StreamError> res) {
+      [weak_slot, promise_id](iroh::Result<void, iroh::quic::StreamError> res) {
+        auto s = weak_slot.lock();
+        if (!s) return;
+        auto pid_it = std::find(s->pending_promises.begin(),
+                                s->pending_promises.end(), promise_id);
+        if (pid_it == s->pending_promises.end()) return;
+        s->pending_promises.erase(pid_it);
         if (res.is_err()) {
           RejectPromise(promise_id, "write_all failed: " + res.error().message);
           return;
@@ -952,6 +1072,7 @@ EMSCRIPTEN_KEEPALIVE int iroh_wasm_bistream_finish(uint32_t stream_id) {
     rt.last_error = "finish failed: " + res.error().message;
     return 0;
   }
+  it->second->finish_called = true;
   return 1;
 }
 
@@ -968,10 +1089,19 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_bistream_read_to_end(uint32_t stream_id,
     RejectPromise(promise_id, "read_to_end max_bytes exceeds 64 MiB limit");
     return;
   }
-  it->second->recv.read_to_end(
+  auto slot = it->second;
+  slot->pending_promises.push_back(promise_id);
+  std::weak_ptr<WasmRuntime::BiStreamSlot> weak_slot = slot;
+  slot->recv.read_to_end(
       max_bytes,
-      [promise_id](
+      [weak_slot, promise_id](
           iroh::Result<std::vector<uint8_t>, iroh::quic::StreamError> res) {
+        auto s = weak_slot.lock();
+        if (!s) return;
+        auto pid_it = std::find(s->pending_promises.begin(),
+                                s->pending_promises.end(), promise_id);
+        if (pid_it == s->pending_promises.end()) return;
+        s->pending_promises.erase(pid_it);
         if (res.is_err()) {
           RejectPromise(promise_id,
                         "read_to_end failed: " + res.error().message);
@@ -982,7 +1112,12 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_bistream_read_to_end(uint32_t stream_id,
 }
 
 EMSCRIPTEN_KEEPALIVE void iroh_wasm_bistream_destroy(uint32_t stream_id) {
-  Runtime().bistreams.erase(stream_id);
+  auto& rt = Runtime();
+  auto it = rt.bistreams.find(stream_id);
+  if (it == rt.bistreams.end()) return;
+  auto slot = std::move(it->second);
+  rt.bistreams.erase(it);
+  DestroyBiStreamSlot(slot, "Stream destroyed");
 }
 
 }  // extern "C"

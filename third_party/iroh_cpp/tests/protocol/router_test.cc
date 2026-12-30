@@ -1174,5 +1174,139 @@ TEST(RouterTest, ShutdownBlocksNewInitialsWithoutUserFilter) {
     loop.drain_ready();
 }
 
+// ASTRA63-QUIC-1 & ASTRA63-EP-1: >65535-byte aggregate ALPN wire list fails closed AND
+// Router::shutdown(on_done) still closes the Endpoint and fires on_done after init_error.
+TEST(RouterTest, OversizedAlpnWireListFailsClosedAndShutdownCompletes) {
+    io::MockEventLoop loop;
+    ProtocolTestNetwork net_io(loop);
+    net::TestNetwork test_net;
+
+    const SecretKey k_srv = make_key(70);
+    auto server = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_srv)
+                      .add_custom_transport(test_net.create_transport(k_srv.public_key()).value())
+                      .bind(loop, net_io.http(), net_io.ws())
+                      .value();
+
+    RouterBuilder builder(server);
+    // 258 distinct 255-byte ALPNs => 258 * 256 = 66048 > 65535 wire bytes.
+    for (int i = 0; i < 258; ++i) {
+        std::string alpn(255, 'a');
+        alpn[0] = static_cast<char>('a' + (i % 26));
+        alpn[1] = static_cast<char>('a' + ((i / 26) % 26));
+        builder.accept(alpn, [](Connection) {});
+    }
+    Router router = builder.spawn();
+    EXPECT_TRUE(router.init_error().has_value());
+    EXPECT_TRUE(router.is_shutdown());
+
+    bool shut_done = false;
+    router.shutdown([&]() { shut_done = true; });
+    ASSERT_TRUE(net_io.drive_until([&]() { return shut_done; }));
+    EXPECT_TRUE(server.is_closed());
+    loop.drain_ready();
+}
+
+// ASTRA63-EP-11: RouterBuilder::spawn() fails closed on invalid or closed Endpoint.
+TEST(RouterTest, SpawnOnClosedAndInvalidEndpointFailsClosed) {
+    // 1. Default-constructed invalid endpoint.
+    {
+        Endpoint invalid;
+        Router router = Router::builder(invalid).accept(kEchoAlpn, [](Connection) {}).spawn();
+        EXPECT_TRUE(router.init_error().has_value());
+        EXPECT_TRUE(router.is_shutdown());
+        bool done = false;
+        router.shutdown([&]() { done = true; });
+        EXPECT_TRUE(done);
+    }
+
+    // 2. Closed endpoint.
+    {
+        io::MockEventLoop loop;
+        ProtocolTestNetwork net_io(loop);
+        auto ep = Endpoint::builder(Preset::Minimal)
+                      .secret_key(make_key(71))
+                      .bind(loop, net_io.http(), net_io.ws())
+                      .value();
+        bool ep_closed = false;
+        ep.close([&]() { ep_closed = true; });
+        ASSERT_TRUE(net_io.drive_until([&]() { return ep_closed; }));
+
+        Router router = Router::builder(ep).accept(kEchoAlpn, [](Connection) {}).spawn();
+        EXPECT_TRUE(router.init_error().has_value());
+        EXPECT_TRUE(router.is_shutdown());
+        bool done = false;
+        router.shutdown([&]() { done = true; });
+        ASSERT_TRUE(net_io.drive_until([&]() { return done; }));
+    }
+}
+
+// VERIFY-EP-2: Single-turn burst of Initials is bounded by max_pending_handshakes via
+// Endpoint::pending_incoming_count() in Router's incoming_filter.
+TEST(RouterTest, MaxPendingHandshakesCapsSingleTurnBurst) {
+    io::MockEventLoop loop;
+    ProtocolTestNetwork net_io(loop);
+    net::TestNetwork test_net;
+
+    const SecretKey k_srv = make_key(72);
+    const SecretKey k_c1 = make_key(73);
+    const SecretKey k_c2 = make_key(74);
+    const SecretKey k_c3 = make_key(75);
+    auto server = Endpoint::builder(Preset::Minimal)
+                      .secret_key(k_srv)
+                      .add_custom_transport(test_net.create_transport(k_srv.public_key()).value())
+                      .bind(loop, net_io.http(), net_io.ws())
+                      .value();
+    auto c1 = Endpoint::builder(Preset::Minimal)
+                  .secret_key(k_c1)
+                  .add_custom_transport(test_net.create_transport(k_c1.public_key()).value())
+                  .bind(loop, net_io.http(), net_io.ws())
+                  .value();
+    auto c2 = Endpoint::builder(Preset::Minimal)
+                  .secret_key(k_c2)
+                  .add_custom_transport(test_net.create_transport(k_c2.public_key()).value())
+                  .bind(loop, net_io.http(), net_io.ws())
+                  .value();
+    auto c3 = Endpoint::builder(Preset::Minimal)
+                  .secret_key(k_c3)
+                  .add_custom_transport(test_net.create_transport(k_c3.public_key()).value())
+                  .bind(loop, net_io.http(), net_io.ws())
+                  .value();
+
+    int accepted_count = 0;
+    auto handler = make_protocol_handler(
+        [&](Connection) { ++accepted_count; },
+        nullptr,
+        [&](Incoming inc, std::function<void(Result<Connection, ConnectError>)> cb) {
+            // Keep slot occupied so burst cannot drain during the test.
+            (void)inc;
+            (void)cb;
+        });
+
+    Router router = Router::builder(server)
+                        .accept(kEchoAlpn, std::move(handler))
+                        .max_pending_handshakes(1)
+                        .spawn();
+    ASSERT_FALSE(router.init_error().has_value());
+
+    int errs = 0;
+    auto on_res = [&](Result<Connection, ConnectError> r) {
+        if (r.is_err()) ++errs;
+    };
+    c1.connect(server.addr(), kEchoAlpn, on_res);
+    c2.connect(server.addr(), kEchoAlpn, on_res);
+    c3.connect(server.addr(), kEchoAlpn, on_res);
+
+    ASSERT_TRUE(net_io.drive_until([&]() { return errs >= 2; }, /*max_ms=*/1000));
+    EXPECT_EQ(server.metrics().connections_accepted, 1u);
+    EXPECT_EQ(accepted_count, 0);
+
+    router.shutdown();
+    c1.close();
+    c2.close();
+    c3.close();
+    loop.drain_ready();
+}
+
 }  // namespace
 }  // namespace iroh::protocol

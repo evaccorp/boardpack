@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -65,6 +66,7 @@ struct PendingWriteOp {
 struct StreamWaiterState {
     std::deque<PendingReadOp> reads;
     std::deque<PendingWriteOp> writes;
+    size_t pending_write_bytes = 0;
     std::vector<std::function<void(std::optional<uint64_t>)>> stopped_waiters;
     std::optional<uint64_t> peer_stop_code;
     bool stopped_notified = false;
@@ -97,7 +99,18 @@ struct ConnectionShared : std::enable_shared_from_this<ConnectionShared> {
 
     LocalTransportAddr local_addr;
     std::optional<base::TransportAddr> remote_addr;
+    std::optional<base::EndpointId> transport_claimed_peer_id;
     bool remote_addr_validated = false;
+    bool remote_path_recorded = false;
+
+    std::set<RelayPeerKey> pinned_relay_keys;
+    std::set<base::CustomAddr> pinned_custom_keys;
+
+    // Pending async write queue accounting & bounds (ASTRA6-CROSS-3).
+    size_t total_pending_write_bytes = 0;
+    size_t max_pending_write_ops_per_stream = 1024;
+    size_t max_pending_write_bytes_per_stream = 4ULL * 1024ULL * 1024ULL;
+    size_t max_pending_write_bytes_per_connection = 5ULL * 1024ULL * 1024ULL;
 
     // Pending async waiters (all callbacks copied/moved to locals before invocation).
     std::vector<std::function<void(Result<Connection, ConnectError>)>> handshake_waiters;
@@ -115,8 +128,15 @@ struct ConnectionShared : std::enable_shared_from_this<ConnectionShared> {
     void refresh_cached_info(quic::QuicConnection* qc);
     void attach_quic_callbacks(quic::QuicConnection* qc);
 
+    void init_write_queue_limits(const quic::QuicTransportConfig& cfg);
+    bool verify_claimed_peer_id(const std::shared_ptr<EndpointCore>& c,
+                                quic::QuicConnection* live_qc);
+    void record_remote_path(const std::shared_ptr<EndpointCore>& c);
+    void abandon_remote_path_if_last(const std::shared_ptr<EndpointCore>& c);
+    void release_pending_write_bytes(StreamWaiterState& st, size_t n) noexcept;
     bool run_after_handshake_hooks(const std::shared_ptr<EndpointCore>& c,
                                    quic::QuicConnection* live_qc);
+    void on_0rtt_ready();
     void on_handshake_completed();
     void on_closed(const quic::CloseReason& reason);
     void deliver_close_notifications();
@@ -166,12 +186,15 @@ struct EndpointCore : std::enable_shared_from_this<EndpointCore> {
     LocalTransportAddr last_incoming_local_addr;
     std::optional<base::TransportAddr> last_incoming_remote_addr;
     std::optional<base::EndpointId> last_incoming_peer_id;
+    std::optional<RelayPeerKey> last_incoming_relay_key;
+    std::optional<base::CustomAddr> last_incoming_custom_key;
     bool last_incoming_validated = false;
 
     // Incoming connection queue & waiters (bounded against pre-accept DoS).
     static constexpr size_t kMaxPendingIncoming = 256;
     std::deque<std::shared_ptr<ConnectionShared>> pending_incoming;
     std::deque<std::function<void(std::optional<Incoming>)>> accept_waiters;
+    size_t in_flight_accept_posts = 0;
 
     // Watchers & state snapshots.
     bool closed = false;
@@ -219,6 +242,9 @@ struct EndpointCore : std::enable_shared_from_this<EndpointCore> {
     std::shared_ptr<net::TestTransport> find_custom_transport_for(
         const base::CustomAddr& dst) const;
 
+    void pin_connection_relay_key(ConnectionShared& cs, const RelayPeerKey& key);
+    void pin_connection_custom_key(ConnectionShared& cs, const base::CustomAddr& key);
+    void unpin_connection_keys(ConnectionShared& cs);
     void pump_tx();
     void reap_closed();
     void reschedule_quic_timer();

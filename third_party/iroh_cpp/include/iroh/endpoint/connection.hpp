@@ -136,7 +136,9 @@ public:
     /// Initiates a graceful `APPLICATION_CLOSE(app_error_code, reason)` and immediately pumps TX.
     void close(uint64_t app_error_code = 0, std::string_view reason = {});
 
-    /// Invokes `cb` immediately if already closed, or once the connection closes.
+    /// Registers a callback invoked once the connection closes. Callbacks may be deferred onto
+    /// the `EventLoop` via `loop->post` even if the connection is already closed (`EP-1`
+    /// reentrancy safety).
     void on_closed(std::function<void(const quic::CloseReason&)> cb);
 
 private:

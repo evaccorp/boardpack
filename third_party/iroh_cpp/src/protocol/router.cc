@@ -16,6 +16,7 @@ struct RouterState : public std::enable_shared_from_this<RouterState> {
     size_t max_pending_handshakes = RouterBuilder::kDefaultMaxPendingHandshakes;
     size_t pending_handshakes = 0;
     std::optional<Error> init_error;
+    bool init_failed = false;
     bool shutdown_started = false;
     bool shutdown_complete = false;
     std::vector<std::function<void()>> shutdown_waiters;
@@ -39,7 +40,7 @@ struct RouterState : public std::enable_shared_from_this<RouterState> {
     ~RouterState() { shutdown_started = true; }
 
     void start_accept_loop() {
-        if (shutdown_started || endpoint.is_closed()) {
+        if (shutdown_started || init_failed || endpoint.is_closed()) {
             return;
         }
         std::weak_ptr<RouterState> weak_self = weak_from_this();
@@ -309,6 +310,17 @@ RouterBuilder& RouterBuilder::accept(std::span<const uint8_t> alpn,
             return *this;
         }
     }
+    constexpr size_t kMaxAlpnWireBytes = 65535;
+    size_t total_wire = 0;
+    for (const auto& entry : protocols_) {
+        total_wire += 1 + entry.alpn.size();
+    }
+    if (total_wire > kMaxAlpnWireBytes || kMaxAlpnWireBytes - total_wire < 1 + key.size()) {
+        if (!init_error_.has_value()) {
+            init_error_ = Error("ALPN ProtocolNameList exceeds RFC 7301 65535-byte limit");
+        }
+        return *this;
+    }
     protocols_.push_back(ProtocolEntry{std::move(key), std::move(handler)});
     return *this;
 }
@@ -348,6 +360,8 @@ Router RouterBuilder::spawn() {
 
     if (init_error_.has_value()) {
         state->init_error = init_error_;
+    } else if (!state->endpoint.valid() || state->endpoint.is_closed()) {
+        state->init_error = Error("Endpoint is invalid or closed");
     } else {
         auto alpn_res = state->endpoint.set_alpns(state->alpns);
         if (alpn_res.is_err()) {
@@ -360,7 +374,7 @@ Router RouterBuilder::spawn() {
         state->handlers.clear();
         state->alpns.clear();
         (void)state->endpoint.set_alpns({});
-        state->shutdown_started = true;
+        state->init_failed = true;
         state->endpoint.set_incoming_filter(
             [](const quic::IncomingInitialInfo&) { return quic::IncomingAction::Ignore; });
         return Router(std::move(state));
@@ -374,11 +388,13 @@ Router RouterBuilder::spawn() {
     state->endpoint.set_incoming_filter(
         [filter = std::move(filter), weak_state](const quic::IncomingInitialInfo& info) {
             auto locked = weak_state.lock();
-            if (!locked || locked->shutdown_started) {
+            if (!locked || locked->shutdown_started || locked->init_failed) {
                 return quic::IncomingAction::Ignore;
             }
+            const size_t pending_inc = locked->endpoint.pending_incoming_count();
             if (locked->max_pending_handshakes > 0 &&
-                locked->pending_handshakes >= locked->max_pending_handshakes) {
+                (locked->pending_handshakes >= locked->max_pending_handshakes ||
+                 pending_inc >= locked->max_pending_handshakes - locked->pending_handshakes)) {
                 return quic::IncomingAction::Reject;
             }
             if (filter) {
@@ -403,7 +419,7 @@ const endpoint::Endpoint& Router::endpoint() const noexcept {
 }
 
 bool Router::is_shutdown() const noexcept {
-    return !state_ || state_->shutdown_started;
+    return !state_ || state_->shutdown_started || state_->init_failed;
 }
 
 std::optional<Error> Router::init_error() const {
