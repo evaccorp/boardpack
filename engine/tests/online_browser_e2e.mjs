@@ -1154,34 +1154,113 @@ async function runSuiteA6Go13JapaneseSync(browser, srv) {
 }
 
 // =============================================================================
-// SUITE A7: HexODE S7 2-Tab Pie Rule SWAP Lockstep + Go 9x9 / Go 19x19 Smoke Boot
+// SUITE A7: Unified Hex 11x11 Dual-Bot (HexODE S7 + Poincaré H3) Offline & Online + Go Smoke
 // =============================================================================
-async function runSuiteA7HexodeAndGoSmoke(browser, srv) {
-  console.log('\n[Suite A7] HexODE S7 Pie Rule SWAP Online Lockstep + Go 9x9 / Go 19x19 Boot Smoke');
+async function runSuiteA7Hex11DualBotAndGoSmoke(browser, srv) {
+  console.log('\n[Suite A7] Unified Hex 11x11 Dual-Bot (HexODE S7 + Poincaré H3) Offline AI-vs-AI, Online Cross-Bot & Go Smoke');
   const ctx = await browser.createContext();
-  const host = await browser.newPage('hexode-host', ctx);
-  const guest = await browser.newPage('hexode-guest', ctx);
+  const host = await browser.newPage('hex11-host', ctx);
+  const guest = await browser.newPage('hex11-guest', ctx);
 
   try {
-    const url = `${srv.baseUrl}/hexode_128k.html?net=mock`;
+    const url = `${srv.baseUrl}/hex11.html?net=mock`;
     await host.goto(url);
     await clearOriginStorage(host);
 
+    // 1. Offline dual-bot UI & cross-engine AI-vs-AI (HexODE S7 vs Poincaré H3)
+    const botUi = await host.waitFor(() => {
+      const singleBtns = Array.from(document.querySelectorAll('#botSingleGroup button')).map((b) => ({
+        eid: b.dataset.eid,
+        text: b.textContent.trim(),
+        active: b.classList.contains('active'),
+      }));
+      const diffBtns = Array.from(document.querySelectorAll('#diffEngineBar button')).map((b) => b.dataset.eid);
+      return singleBtns.length === 2 ? { singleBtns, diffBtns } : null;
+    }, 8000, 'hex11 dual-bot picker');
+    assert.deepEqual(botUi.singleBtns.map((b) => b.eid), ['hexode', 'poincare']);
+    assert.equal(botUi.singleBtns[0].active, true, 'HexODE S7 must be active default engine');
+    assert.deepEqual(botUi.diffBtns, ['hexode', 'poincare']);
+
+    // Configure both engines to 1 eval so offline cross-engine AI-vs-AI & online cross-bot tests finish rapidly
+    await host.eval(() => {
+      for (const eid of ['hexode', 'poincare']) {
+        const b = document.querySelector(`#diffEngineBar button[data-eid="${eid}"]`);
+        if (b) b.click();
+        const inp = document.getElementById('inSims');
+        if (inp) {
+          inp.value = '1';
+          inp.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }
+      document.querySelector('#diffEngineBar button[data-eid="hexode"]')?.click();
+    });
+
+    // Switch to AI-vs-AI and pair HexODE S7 (Red) vs Poincaré H3 (Blue)
+    await host.click('#modeGroup button[data-mode="aivsai"]');
+    await host.waitFor(() => {
+      const wrap = document.getElementById('botPickerDual');
+      return wrap && getComputedStyle(wrap).display !== 'none';
+    }, 5000, 'dual AI-vs-AI bot picker visible');
+    await host.eval(() => {
+      const s1 = document.getElementById('selBotP1');
+      const s2 = document.getElementById('selBotP2');
+      s1.value = 'hexode';
+      s1.dispatchEvent(new Event('change', { bubbles: true }));
+      s2.value = 'poincare';
+      s2.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const dualNames = await host.eval(() => ({
+      p1: document.getElementById('nameP1')?.textContent?.trim(),
+      p2: document.getElementById('nameP2')?.textContent?.trim(),
+    }));
+    assert.equal(dualNames.p1, 'HexODE S7', 'P1 AI-vs-AI scoreboard label must show HexODE S7');
+    assert.equal(dualNames.p2, 'Poincaré H3', 'P2 AI-vs-AI scoreboard label must show Poincaré H3');
+
+    // Let HexODE S7 play Ply 1 and lazy-loaded Poincaré H3 boot & play Ply 2
+    await host.waitFor(() => {
+      const m = (document.getElementById('plyCount')?.textContent || '').match(/Ply (\d+)/);
+      return m && Number(m[1]) >= 2;
+    }, 15000, 'HexODE S7 vs Poincaré H3 AI-vs-AI reaches Ply 2');
+
+    // Return to Play Red and reset board before online tests
+    await host.click('#modeGroup button[data-mode="p1"]');
+    await host.click('#btnNew');
+    await host.waitFor(() => (document.getElementById('plyCount')?.textContent || '').includes('Ply 0'), 5000, 'hex11 reset to Ply 0');
+
+    // 2. Online Human vs Human Pie Rule SWAP (-2) lockstep + verify both bots listed in Host/Guest seat pickers
     await host.click('#btnOnline');
-    await host.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 8000, 'hexode host lobby');
+    await host.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 8000, 'hex11 host lobby');
+    const hostSeatOpts = await host.eval(() => {
+      const dlg = document.querySelector('dialog.bp-onl-dialog[open]');
+      const sels = Array.from(dlg.querySelectorAll('select.bp-onl-sel'));
+      const seatSel = sels.find((s) => Array.from(s.options).some((o) => o.value.startsWith('builtin_ai:')));
+      return seatSel ? Array.from(seatSel.options).map((o) => ({ value: o.value, text: o.textContent.trim() })) : [];
+    });
+    assert.ok(hostSeatOpts.some((o) => o.value === 'builtin_ai:hexode'), 'Host lobby must list HexODE S7');
+    assert.ok(hostSeatOpts.some((o) => o.value === 'builtin_ai:poincare'), 'Host lobby must list Poincaré H3');
+
     await host.clickButtonByText('dialog.bp-onl-dialog[open]', 'Continue');
-    await host.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 5000, 'hexode host consent');
+    await host.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 5000, 'hex11 host consent');
     await host.clickButtonByText('dialog.bp-onl-dialog[open]', 'Accept & Host Room');
     const ticket = await host.waitFor(() => {
       const inputs = Array.from(document.querySelectorAll('dialog.bp-onl-dialog[open] input.bp-onl-inp'));
       return inputs[1]?.value?.startsWith('bp1_') ? inputs[1].value : null;
-    }, 8000, 'hexode ticket');
+    }, 8000, 'hex11 ticket');
     await host.clickButtonByText('dialog.bp-onl-dialog[open]', 'Close');
 
     await guest.goto(`${url}#join=${encodeURIComponent(ticket)}`);
-    await guest.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 8000, 'hexode guest gate');
+    await guest.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 8000, 'hex11 guest gate');
+    const guestSeatOpts = await guest.eval(() => {
+      const dlg = document.querySelector('dialog.bp-onl-dialog[open]');
+      const sels = Array.from(dlg.querySelectorAll('select.bp-onl-sel'));
+      const seatSel = sels.find((s) => Array.from(s.options).some((o) => o.value.startsWith('builtin_ai:')));
+      return seatSel ? Array.from(seatSel.options).map((o) => ({ value: o.value, text: o.textContent.trim() })) : [];
+    });
+    assert.ok(guestSeatOpts.some((o) => o.value === 'builtin_ai:hexode'), 'Guest join gate must list HexODE S7');
+    assert.ok(guestSeatOpts.some((o) => o.value === 'builtin_ai:poincare'), 'Guest join gate must list Poincaré H3');
+
     await guest.clickButtonByText('dialog.bp-onl-dialog[open]', 'Join');
-    await host.waitFor(() => !document.getElementById('nameP2')?.textContent?.includes('Waiting'), 8000, 'hexode guest joined');
+    await host.waitFor(() => !document.getElementById('nameP2')?.textContent?.includes('Waiting'), 8000, 'hex11 guest joined');
 
     // Host plays center hex F6 (sq 60 on 11x11)
     await host.eval(() => {
@@ -1191,23 +1270,82 @@ async function runSuiteA7HexodeAndGoSmoke(browser, srv) {
     await guest.waitFor(() => {
       const btn = document.getElementById('btnSpecial');
       return btn && getComputedStyle(btn).display !== 'none' && btn.dataset.moveId === '-2';
-    }, 8000, 'HexODE Guest sees Pie Rule SWAP (-2)');
+    }, 8000, 'Hex11 Guest sees Pie Rule SWAP (-2)');
 
     await guest.click('#btnSpecial');
     for (const p of [host, guest]) {
       await p.waitFor(() => (document.getElementById('movesList')?.textContent || '').includes('SWAP') &&
-        (document.getElementById('plyCount')?.textContent || '').includes('Ply 2'), 8000, `${p.name} HexODE SWAP synced`);
+        (document.getElementById('plyCount')?.textContent || '').includes('Ply 2'), 8000, `${p.name} Hex11 SWAP synced`);
     }
 
-    // Smoke-boot Go 9x9 and Go 19x19 (verify clean WASM/UI boot, toolbar present, 0 errors)
+    // Leave human room cleanly
+    await guest.eval(() => { window.confirm = () => true; });
+    await host.eval(() => { window.confirm = () => true; });
+    await guest.click('#btnOnlineLeave');
+    await host.click('#btnOnlineLeave');
+    await host.waitFor(() => getComputedStyle(document.getElementById('onlineMatchBar')).display === 'none', 5000, 'host left human room');
+
+    // 3. Online Cross-Bot Match: Host = 🤖 HexODE S7 vs Guest = 🤖 Poincaré H3
+    await host.click('#btnOnline');
+    await host.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 8000, 'hex11 bot host lobby');
+    await host.eval(() => {
+      const dlg = document.querySelector('dialog.bp-onl-dialog[open]');
+      const seatSel = Array.from(dlg.querySelectorAll('select.bp-onl-sel'))
+        .find((s) => Array.from(s.options).some((o) => o.value === 'builtin_ai:hexode'));
+      seatSel.value = 'builtin_ai:hexode';
+      seatSel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await host.clickButtonByText('dialog.bp-onl-dialog[open]', 'Continue');
+    const botTicket = await host.waitFor(() => {
+      const inputs = Array.from(document.querySelectorAll('dialog.bp-onl-dialog[open] input.bp-onl-inp'));
+      return inputs[1]?.value?.startsWith('bp1_') ? inputs[1].value : null;
+    }, 8000, 'hex11 bot room ticket');
+    await host.clickButtonByText('dialog.bp-onl-dialog[open]', 'Close');
+    const hostBadge = await host.eval(() => document.getElementById('seatBadgeP1')?.textContent?.trim());
+    assert.ok(hostBadge.includes('HexODE S7'), `Host local seat badge should show HexODE S7, got ${hostBadge}`);
+
+    // Guest joins choosing 🤖 Poincaré H3 (via same-tab hashchange invite)
+    await guest.eval((tk) => { window.location.hash = `#join=${encodeURIComponent(tk)}`; }, botTicket);
+    await guest.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 8000, 'hex11 bot guest gate');
+    await guest.eval(() => {
+      const dlg = document.querySelector('dialog.bp-onl-dialog[open]');
+      const seatSel = Array.from(dlg.querySelectorAll('select.bp-onl-sel'))
+        .find((s) => Array.from(s.options).some((o) => o.value === 'builtin_ai:poincare'));
+      seatSel.value = 'builtin_ai:poincare';
+      seatSel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await guest.clickButtonByText('dialog.bp-onl-dialog[open]', 'Join');
+    await guest.waitFor(() => (document.getElementById('seatBadgeP2')?.textContent || '').includes('Poincaré H3'), 8000, 'Guest local seat badge shows Poincaré H3');
+    // Dial Poincaré H3 sims down to 1 so Guest replies swiftly in headless browser
+    await guest.eval(() => {
+      const inp = document.getElementById('inSims');
+      if (inp) {
+        inp.value = '1';
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    });
+
+    // Both HexODE S7 (Host P1) and Poincaré H3 (Guest P2) must automatically play & sync at least Ply 2 with 0 desyncs
+    for (const p of [host, guest]) {
+      await p.waitFor(() => {
+        const m = (document.getElementById('plyCount')?.textContent || '').match(/Ply (\d+)/);
+        return m && Number(m[1]) >= 2;
+      }, 20000, `${p.name} cross-bot online match reaches Ply 2`);
+    }
+    await guest.eval(() => { window.confirm = () => true; });
+    await host.eval(() => { window.confirm = () => true; });
+    await guest.click('#btnOnlineLeave');
+    await host.click('#btnOnlineLeave');
+
+    // 4. Smoke-boot Go 9x9 and Go 19x19 (verify clean WASM/UI boot, toolbar present, 0 errors)
     for (const file of ['go9_poincare32k.html', 'go19_poincare256k.html']) {
       await guest.goto(`${srv.baseUrl}/${file}`);
       await guest.waitFor(() => Boolean(document.getElementById('goRuleCn') && document.getElementById('goBtnTerr')), 10000, `${file} boot`);
     }
 
-    host.assertClean('Suite A7 HexODE');
-    guest.assertClean('Suite A7 HexODE & Go Smoke');
-    console.log('  [PASS] Suite A7 HexODE S7 Pie Rule SWAP Lockstep + Go 9x9 / Go 19x19 Boot Smoke');
+    host.assertClean('Suite A7 Hex11 Dual-Bot');
+    guest.assertClean('Suite A7 Hex11 Dual-Bot & Go Smoke');
+    console.log('  [PASS] Suite A7 Unified Hex 11x11 Dual-Bot (Offline AI-vs-AI, Online Cross-Bot & Pie SWAP) + Go Smoke');
   } finally {
     await host.close();
     await guest.close();
@@ -1327,7 +1465,7 @@ async function main() {
     'go13_poincare128k.html',
     'go19_poincare256k.html',
     'hex9_poincare32k.html',
-    'hexode_128k.html',
+    'hex11.html',
     'marsv4_othello.html',
     'connect4_sdk_demo.html',
     'boardpack_online.js',
@@ -1351,7 +1489,7 @@ async function main() {
       if (shouldRun('A4')) await runSuiteA4Connect4Bot(browser, srv);
       if (shouldRun('A5')) await runSuiteA5PrivacyGate(browser, srv);
       if (shouldRun('A6')) await runSuiteA6Go13JapaneseSync(browser, srv);
-      if (shouldRun('A7')) await runSuiteA7HexodeAndGoSmoke(browser, srv);
+      if (shouldRun('A7')) await runSuiteA7Hex11DualBotAndGoSmoke(browser, srv);
     }
     if (!SKIP_LIVE && shouldRun('B')) {
       await runSuiteBLiveIroh(browser, srv);
