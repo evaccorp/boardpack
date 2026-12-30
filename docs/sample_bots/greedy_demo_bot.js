@@ -158,18 +158,19 @@ function chooseHexMove(legalMoves, N, state) {
   return best;
 }
 
-function chooseGo9Move(legalMoves, state, turn) {
-  const GO_PASS = 81;
+function chooseGoMove(legalMoves, N, state, turn) {
+  const GO_PASS = N * N;
   if (state && state.passes >= 1) {
     const ahead = turn === 1 ? (state.scoreB > 0) : (state.scoreB < 0);
     if (ahead && legalMoves.includes(GO_PASS)) return GO_PASS;
   }
+  const mid = (N - 1) / 2;
   let best = legalMoves[0], bestScore = -1e9;
   for (const mv of legalMoves) {
     if (mv === GO_PASS) continue;
-    const r = Math.floor(mv / 9), c = mv % 9;
-    const edgeDist = Math.min(r, 8 - r, c, 8 - c);
-    const centerDist = Math.hypot(r - 4, c - 4);
+    const r = Math.floor(mv / N), c = mv % N;
+    const edgeDist = Math.min(r, N - 1 - r, c, N - 1 - c);
+    const centerDist = Math.hypot(r - mid, c - mid);
     // Prefer 3rd/4th line points over 1st-line edge crawls
     const sc = (edgeDist >= 2 ? 30 : edgeDist * 10) - centerDist * 3;
     if (sc > bestScore) {
@@ -258,8 +259,10 @@ function selectMove(msg) {
   if (g === 'chess') return chooseChessMove(legal, msg.state);
   if (g === 'connect4') return chooseConnect4Move(legal, msg.state, msg.turn);
   if (g === 'hex9') return chooseHexMove(legal, 9, msg.state);
-  if (g === 'hex11') return chooseHexMove(legal, 11, msg.state);
-  if (g === 'go9') return chooseGo9Move(legal, msg.state, msg.turn);
+  if (g === 'hex11' || g === 'hexode') return chooseHexMove(legal, 11, msg.state);
+  if (g === 'go9') return chooseGoMove(legal, 9, msg.state, msg.turn);
+  if (g === 'go13') return chooseGoMove(legal, 13, msg.state, msg.turn);
+  if (g === 'go19') return chooseGoMove(legal, 19, msg.state, msg.turn);
   if (g === 'tak') return chooseTakMove(legal, msg.ply || 0);
   if (g === 'santorini') return chooseSantoriniMove(legal, msg.state);
   return legal[0];
