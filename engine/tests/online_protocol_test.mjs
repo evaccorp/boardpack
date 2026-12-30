@@ -729,7 +729,7 @@ await runTest('9. Host reload re-binds same EndpointId + Guest resends un-ACKed 
 // -----------------------------------------------------------------------------
 // 10. Sandboxed Worker Bot Guardrails & 11-Game Reference Demo Bot
 // -----------------------------------------------------------------------------
-await runTest('10. Opaque-iframe CSP3 srcdoc, Worker Bot timeout/illegal fallback & 11-game greedy_demo_bot.js', async () => {
+await runTest('10. Opaque-iframe CSP3 srcdoc, Worker Bot timeout/illegal fallback & 10-game greedy_demo_bot.js', async () => {
   const srcdoc = Online.buildOpaqueIframeBotSrcdoc('test_secret_123');
   assert.match(srcdoc, /connect-src 'none'/);
   assert.match(srcdoc, /worker-src blob:/);
@@ -757,14 +757,13 @@ await runTest('10. Opaque-iframe CSP3 srcdoc, Worker Bot timeout/illegal fallbac
   assert.equal(fb2.moveId, 4);
   hangRunner.destroy();
 
-  // Verify greedy_demo_bot.js produces valid legal moves across all 8 games
+  // Verify greedy_demo_bot.js produces valid legal moves across all 10 games
   const gameSamples = [
     { gameId: 'othello', legalMoves: [19, 26, 37, 44, 0], expect: 0, state: {} },
     { gameId: 'chess', legalMoves: [(12 | (28 << 6) | (1 << 12)), (1 | (18 << 6))], state: { mailbox: new Array(64).fill(6) } },
     { gameId: 'connect4', legalMoves: [0, 1, 2, 3, 4, 5, 6], expect: 3, state: { board: new Array(42).fill(0), heights: [0,0,0,0,0,0,0] } },
     { gameId: 'hex9', legalMoves: [0, 12, 40, -2], expect: -2, state: { lastMove: 40 } },
     { gameId: 'hex11', legalMoves: [0, 60, 120], expect: 60, state: { lastMove: 0 } },
-    { gameId: 'hexode', legalMoves: [0, 60, 120], expect: 60, state: { lastMove: 0 } },
     { gameId: 'go9', legalMoves: [0, 40, 81], expect: 40, state: { passes: 0, scoreB: -7.5 } },
     { gameId: 'go13', legalMoves: [0, 84, 169], expect: 84, state: { passes: 0, scoreB: -7.5 } },
     { gameId: 'go19', legalMoves: [0, 180, 361], expect: 180, state: { passes: 0, scoreB: -7.5 } },
@@ -1394,9 +1393,9 @@ await runTest('18. IrohWasmTransport uses per-module promise registry, copies HE
 });
 
 // -----------------------------------------------------------------------------
-// 19. Go Chinese/Japanese Ruleset Sync, Security Hardening & New Games (go13, go19, hexode)
+// 19. Go Chinese/Japanese Ruleset Sync, Security Hardening & Unified Hex 11x11 / Go 13 & 19
 // -----------------------------------------------------------------------------
-await runTest('19. Go ruleset sync, non-string/bait-and-switch hardening, 520-ply Go19 frame budget & new games', async () => {
+await runTest('19. Go ruleset sync, non-string/bait-and-switch hardening, 520-ply Go19 frame budget & unified hex11', async () => {
   // CROSS-2: isGoGame & validateGoRulesSpec must never throw on null-prototype / non-string objects
   assert.equal(Online.isGoGame({ toString: null }), false, 'isGoGame({toString:null}) must return false');
   assert.equal(Online.isGoGame(Object.create(null)), false);
@@ -1405,9 +1404,11 @@ await runTest('19. Go ruleset sync, non-string/bait-and-switch hardening, 520-pl
   assert.equal(Online.validateGoRulesSpec(undefined, { toString: null }).ok, true);
   assert.equal(Online.validateGoRulesSpec('japanese', { toString: null }).ok, false);
 
-  // Verify new games are registered in GAME_HTML_MAP and encode/decode cleanly in tickets
+  // Verify unified hex11 (dual-bot) and new Go games are registered cleanly in GAME_HTML_MAP
+  assert.equal(Online.GAME_HTML_MAP.hex11?.file, 'hex11.html', 'hex11 must point to unified hex11.html');
+  assert.equal(Online.GAME_HTML_MAP.hexode, undefined, 'separate hexode entry must be unified into hex11');
   const dummyId = 'a'.repeat(64);
-  for (const g of ['go13', 'go19', 'hexode']) {
+  for (const g of ['go13', 'go19', 'hex11']) {
     assert.ok(Online.GAME_HTML_MAP[g], `${g} must be in GAME_HTML_MAP`);
     const tok = Online.encodeTicket({
       g,
@@ -1525,7 +1526,7 @@ await runTest('19. Go ruleset sync, non-string/bait-and-switch hardening, 520-pl
   gBoard.applyGoRules = origApplyGo;
 
   // Security: Non-Go game snapshots must strip injected wire goRules to null
-  const hexTok = Online.encodeTicket({ g: 'hexode', id: dummyId, r: 'https://use1-1.relay.n0.iroh.link/' });
+  const hexTok = Online.encodeTicket({ g: 'hex11', id: dummyId, r: 'https://use1-1.relay.n0.iroh.link/' });
   const hexDec = Online.decodeTicket(hexTok);
   let lastNonGoSnap = null;
   const nonGoDriver = {

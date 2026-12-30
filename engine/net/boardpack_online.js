@@ -108,8 +108,7 @@
     go13: Object.freeze({ file: 'go13_poincare128k.html', title: 'Go 13×13', R: 13, C: 13 }),
     go19: Object.freeze({ file: 'go19_poincare256k.html', title: 'Go 19×19', R: 19, C: 19 }),
     hex9: Object.freeze({ file: 'hex9_poincare32k.html', title: 'Hex 9×9', R: 9, C: 9 }),
-    hex11: Object.freeze({ file: 'hex11_poincare32k.html', title: 'Hex 11×11', R: 11, C: 11 }),
-    hexode: Object.freeze({ file: 'hexode_128k.html', title: 'Hex 11×11 (HexODE)', R: 11, C: 11 }),
+    hex11: Object.freeze({ file: 'hex11.html', title: 'Hex 11×11', R: 11, C: 11 }),
     connect4: Object.freeze({ file: 'connect4_sdk_demo.html', title: 'Connect Four', R: 6, C: 7 }),
     tak: Object.freeze({ file: 'tak_poincare20k.html', title: 'Tak 5×5', R: 5, C: 5 }),
     santorini: Object.freeze({ file: 'santorini_poincare20k.html', title: 'Santorini 5×5', R: 5, C: 5 }),
@@ -4418,6 +4417,55 @@
     let localPendingRematch = false;
     let incomingRematchOffer = null;
     let offerBannerOpen = false;
+    let localAiEngineId = typeof hostApi.getSelectedOnlineEngine === 'function'
+      ? (hostApi.getSelectedOnlineEngine() || null)
+      : null;
+
+    function getBuiltinEngines() {
+      const list = typeof hostApi.getBuiltinEngines === 'function' ? hostApi.getBuiltinEngines() : null;
+      return Array.isArray(list) && list.length > 1 ? list : null;
+    }
+
+    function parseSeatChoice(rawVal) {
+      if (typeof rawVal === 'string' && rawVal.startsWith('builtin_ai:')) {
+        return { seatType: 'builtin_ai', engineId: rawVal.slice('builtin_ai:'.length) || null };
+      }
+      return { seatType: rawVal || 'human', engineId: null };
+    }
+
+    function encodeSeatChoice(seatType, engineId) {
+      if (seatType !== 'builtin_ai') return seatType || 'human';
+      const engines = getBuiltinEngines();
+      if (!engines) return 'builtin_ai';
+      const chosen = engines.find((e) => e.id === engineId)
+        || engines.find((e) => e.id === localAiEngineId)
+        || engines[0];
+      return `builtin_ai:${chosen.id}`;
+    }
+
+    function appendBuiltinAiOptions(sel) {
+      const engines = getBuiltinEngines();
+      if (engines) {
+        for (const eng of engines) {
+          const o = document.createElement('option');
+          o.value = `builtin_ai:${eng.id}`;
+          o.textContent = `🤖 ${eng.label}`;
+          sel.appendChild(o);
+        }
+      } else {
+        const o = document.createElement('option');
+        o.value = 'builtin_ai';
+        o.textContent = '🤖 Built-in BoardPack AI';
+        sel.appendChild(o);
+      }
+    }
+
+    function getLocalBuiltinBotBadge() {
+      const engines = getBuiltinEngines();
+      if (!engines) return '';
+      const eng = engines.find((e) => e.id === localAiEngineId) || engines[0];
+      return eng ? `🤖 ${eng.label}` : '';
+    }
 
     let btnOnlineRematch = $('btnOnlineRematch');
     if (!btnOnlineRematch && dom.onlineMatchBar && typeof document !== 'undefined') {
@@ -4485,12 +4533,13 @@
         const d = seatsDesc?.[sNum];
         const isMine = myRole === 'player' && mySeat === sNum;
         const kind = isMine ? mapSeatKind(mySeatType) : 'remote';
+        const localBotBadge = (isMine && kind === 'builtin_ai') ? getLocalBuiltinBotBadge() : '';
         return {
           kind,
           isLocal: isMine,
           isAi: kind === 'builtin_ai' || kind === 'worker_bot',
           label: d?.name || (isMine ? 'You' : `Seat ${sNum}`),
-          badge: d?.badge || '',
+          badge: localBotBadge || d?.badge || '',
           connected: d ? d.connected !== false : true,
         };
       };
@@ -4588,13 +4637,22 @@
       }
 
       const seatsDesc = isHost ? hostEngine.buildSeatsDescriptor() : clientEngine?.seats;
+      const mySeatType = getMySeatType();
+      const seatBadgeFor = (sNum) => {
+        if (!active) return offlineBotSeat === sNum ? '⚙ Worker Bot' : '';
+        if (role === 'player' && mySeat === sNum && mySeatType === 'builtin_ai') {
+          const customBadge = getLocalBuiltinBotBadge();
+          if (customBadge) return customBadge;
+        }
+        return seatsDesc?.[sNum]?.badge || '';
+      };
       if (dom.seatBadgeP1) {
-        const b1 = active ? (seatsDesc?.[1]?.badge || '') : (offlineBotSeat === 1 ? '⚙ Worker Bot' : '');
+        const b1 = seatBadgeFor(1);
         dom.seatBadgeP1.textContent = b1;
         dom.seatBadgeP1.style.display = b1 ? 'inline-flex' : 'none';
       }
       if (dom.seatBadgeP2) {
-        const b2 = active ? (seatsDesc?.[2]?.badge || '') : (offlineBotSeat === 2 ? '⚙ Worker Bot' : '');
+        const b2 = seatBadgeFor(2);
         dom.seatBadgeP2.textContent = b2;
         dom.seatBadgeP2.style.display = b2 ? 'inline-flex' : 'none';
       }
@@ -4935,7 +4993,7 @@
           return;
         }
         if (typeof hostApi.runBuiltInAiMove === 'function') {
-          let chosen = await hostApi.runBuiltInAiMove(maxThinkMs);
+          let chosen = await hostApi.runBuiltInAiMove(maxThinkMs, localAiEngineId);
           if (!isStillSameTurn()) {
             if (aiTurnLockKey === lockKey) aiTurnLockKey = '';
             return;
@@ -5016,10 +5074,16 @@
     function persistCurrentSession() {
       if (hostEngine) {
         const data = hostEngine.exportPersistedState();
-        if (data) safeSessionSet(SESSION_KEY, JSON.stringify(data));
+        if (data) {
+          if (localAiEngineId) data.localAiEngineId = localAiEngineId;
+          safeSessionSet(SESSION_KEY, JSON.stringify(data));
+        }
       } else if (clientEngine) {
         const data = clientEngine.exportPersistedState();
-        if (data) safeSessionSet(SESSION_KEY, JSON.stringify(data));
+        if (data) {
+          if (localAiEngineId) data.localAiEngineId = localAiEngineId;
+          safeSessionSet(SESSION_KEY, JSON.stringify(data));
+        }
       }
     }
 
@@ -5498,10 +5562,7 @@
       sHuman.textContent = 'Human (You)';
       seatSel.appendChild(sHuman);
       if (t.allowAiSeats) {
-        const sAi = document.createElement('option');
-        sAi.value = 'builtin_ai';
-        sAi.textContent = '🤖 Built-in BoardPack AI';
-        seatSel.appendChild(sAi);
+        appendBuiltinAiOptions(seatSel);
         if (loadedBotScript) {
           const sBot = document.createElement('option');
           sBot.value = 'worker_bot';
@@ -5511,8 +5572,11 @@
       }
       seatWrap.appendChild(seatLbl);
       seatWrap.appendChild(seatSel);
-      if (opts.defaultSeatType && Array.from(seatSel.options || []).some((o) => o.value === opts.defaultSeatType)) {
-        seatSel.value = opts.defaultSeatType;
+      const defaultSeatVal = opts.defaultSeatType
+        ? (opts.defaultSeatType === 'builtin_ai' ? encodeSeatChoice('builtin_ai', opts.defaultAiEngineId) : opts.defaultSeatType)
+        : '';
+      if (defaultSeatVal && Array.from(seatSel.options || []).some((o) => o.value === defaultSeatVal)) {
+        seatSel.value = defaultSeatVal;
       }
       body.appendChild(seatWrap);
 
@@ -5562,9 +5626,11 @@
         inFlightJoin = true;
         try {
           const isPlayerRole = roleSel.value === 'player';
+          const seatChoice = isPlayerRole ? parseSeatChoice(seatSel.value) : { seatType: 'human', engineId: null };
           await startClientJoin(t, {
             role: roleSel.value,
-            seatType: isPlayerRole ? seatSel.value : 'human',
+            seatType: seatChoice.seatType,
+            aiEngineId: seatChoice.engineId,
             displayName: chosenName,
             resumeToken: (isPlayerRole && typeof opts.resumeToken === 'string') ? opts.resumeToken : null,
             secretKeyHex: (isPlayerRole && isValidHex64(opts.secretKeyHex)) ? opts.secretKeyHex : '',
@@ -5825,9 +5891,11 @@
           seatRow.innerHTML = '<label class="bp-onl-lbl">Your Seat Controller</label>';
           const seatSel = document.createElement('select');
           seatSel.className = 'bp-onl-sel';
-          [['human', 'Human (You)'], ['builtin_ai', '🤖 Built-in BoardPack AI']].forEach(([v, l]) => {
-            const o = document.createElement('option'); o.value = v; o.textContent = l; seatSel.appendChild(o);
-          });
+          const oHuman = document.createElement('option');
+          oHuman.value = 'human';
+          oHuman.textContent = 'Human (You)';
+          seatSel.appendChild(oHuman);
+          appendBuiltinAiOptions(seatSel);
           if (loadedBotScript) {
             const o = document.createElement('option');
             o.value = 'worker_bot';
@@ -5899,7 +5967,8 @@
           btnCreate.textContent = 'Continue →';
           btnCreate.addEventListener('click', () => {
             errEl.textContent = '';
-            if (seatSel.value !== 'human' && !chkAi.checked) {
+            const seatChoice = parseSeatChoice(seatSel.value);
+            if (seatChoice.seatType !== 'human' && !chkAi.checked) {
               errEl.textContent = 'Enable "Allow AI / Bot Seats" to use an AI controller.';
               return;
             }
@@ -5921,7 +5990,8 @@
             const hostParams = {
               hostName,
               hostSeat,
-              hostSeatType: seatSel.value,
+              hostSeatType: seatChoice.seatType,
+              hostAiEngineId: seatChoice.engineId,
               policy: polSel.value,
               allowSpectators: chkSpec.checked,
               allowAiSeats: chkAi.checked,
@@ -6052,6 +6122,11 @@
 
     async function startHostingRoom(hostParams, validatedCustom, savedRestore = null) {
       await leaveRoom({ silent: true, keepPersisted: true });
+      const hostAiEngineId = savedRestore?.localAiEngineId || hostParams.hostAiEngineId || null;
+      if (hostParams.hostSeatType === 'builtin_ai' && hostAiEngineId) {
+        localAiEngineId = hostAiEngineId;
+        hostApi.setSelectedOnlineEngine?.(localAiEngineId);
+      }
       await prepareLocalWorkerBotIfSelected(hostParams.hostSeatType, hostParams.hostSeat);
 
       const hostGoRules = normalizeGoRules(
@@ -6157,6 +6232,10 @@
 
     async function startClientJoin(decodedTicket, opts) {
       await leaveRoom({ silent: true, keepPersisted: true });
+      if (opts.role === 'player' && opts.seatType === 'builtin_ai' && opts.aiEngineId) {
+        localAiEngineId = opts.aiEngineId;
+        hostApi.setSelectedOnlineEngine?.(localAiEngineId);
+      }
 
       hostApi.setStatus(`Connecting to ${decodedTicket.hostName}'s room via ${decodedTicket.relayHost}…`, true);
       const myClient = new MatchPeerClient({
@@ -6482,6 +6561,7 @@
                 hostName: saved.hostName || 'Host',
                 hostSeat: saved.hostSeat || 1,
                 hostSeatType: saved.hostSeatType === 'worker_bot' ? 'human' : (saved.hostSeatType || 'human'),
+                hostAiEngineId: saved.localAiEngineId || null,
                 policy: saved.policy || 'fair',
                 allowSpectators: saved.allowSpectators !== false,
                 allowAiSeats: saved.allowAiSeats !== false,
@@ -6506,10 +6586,12 @@
           `Disconnected from ${dec.ticket.hostName}'s room — reconnect & resync?`,
           () => {
             if (!dec.ticket.isOfficialN0) {
+              const restoredSeatType = saved.seatType === 'worker_bot' ? 'human' : (saved.seatType || 'human');
               openGuestJoinGate(dec.ticket, {
                 defaultRole: saved.role,
                 defaultName: saved.displayName || 'Player',
-                defaultSeatType: saved.seatType === 'worker_bot' ? 'human' : (saved.seatType || 'human'),
+                defaultSeatType: encodeSeatChoice(restoredSeatType, saved.localAiEngineId || null),
+                defaultAiEngineId: saved.localAiEngineId || null,
                 resumeToken: saved.sessionToken || null,
                 secretKeyHex: saved.secretKeyHex || '',
               });
@@ -6518,6 +6600,7 @@
             startClientJoin(dec.ticket, {
               role: saved.role,
               seatType: saved.seatType === 'worker_bot' ? 'human' : (saved.seatType || 'human'),
+              aiEngineId: saved.localAiEngineId || null,
               displayName: saved.displayName || 'Player',
               resumeToken: saved.sessionToken || null,
               secretKeyHex: saved.secretKeyHex || '',
