@@ -193,15 +193,17 @@ def cmd_compile_wasm(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_pack(args: argparse.Namespace) -> int:
-    manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
-    tutorial = json.loads(Path(args.tutorial).read_text(encoding="utf-8"))
-    fusion_rep = json.loads(Path(args.fusion_report).read_text(encoding="utf-8"))
-    wasm_bytes = Path(args.wasm).read_bytes()
-    fused_webgl_js = Path(args.fused_js).read_text(encoding="utf-8")
-    board_js = Path(args.board_js).read_text(encoding="utf-8")
-    raw_ckpt = Path(args.checkpoint).read_bytes()
-
+def _prepare_engine_pack(
+    raw_ckpt: bytes,
+    manifest: Dict[str, Any],
+    fusion_rep: Dict[str, Any],
+    target_game: str,
+    game_disp: str,
+    *,
+    model_name: str | None = None,
+    engine_id: str | None = None,
+) -> Tuple[Dict[str, Any], bytes, Dict[str, Any]]:
+    """Decode one checkpoint + manifest + fusion report into an engine descriptor and packed weights."""
     if raw_ckpt[:4] == MARS_MAGIC:
         sp, params = parse_mars(raw_ckpt)
         fmt = "mars"
@@ -229,7 +231,6 @@ def cmd_pack(args: argparse.Namespace) -> int:
     else:
         raise ValueError("Unsupported checkpoint format")
 
-    target_game = manifest["name"].lower()
     if meta["R"] != int(manifest["rows"]) or meta["C"] != int(manifest["cols"]):
         raise ValueError(
             f"Checkpoint shape {meta['R']}x{meta['C']} != manifest {manifest['rows']}x{manifest['cols']}"
@@ -239,33 +240,123 @@ def cmd_pack(args: argparse.Namespace) -> int:
             f"Checkpoint C_in={meta['C_in']} != manifest c_in={manifest['c_in']} for {target_game}"
         )
 
-    model_disp = args.model_name or manifest.get("default_model_name") or _default_model_name(arch_code)
-    game_disp = manifest.get("display_name", target_game.title())
+    cal_key = str(manifest.get("calibration_key") or target_game).lower()
+    model_disp = model_name or manifest.get("default_model_name") or _default_model_name(arch_code)
     sub = f"{meta['pretty_arch']} · {size_desc} · Fused WebGL2 + WASM"
+
+    if manifest.get("calibration"):
+        cal = manifest["calibration"]
+    elif cal_key in BUILTIN_CALIBRATIONS:
+        cal = get_game_calibration(cal_key, meta)
+    else:
+        cal = default_calibration(game_disp, manifest.get("solver_label", "Tactical"))
+
+    about_p = manifest.get("about_paragraphs") or _build_about_paragraphs(
+        cal_key, fmt, meta, model_disp, fusion_rep
+    )
+    gpu_batch = int(fusion_rep.get("maxBatch", manifest.get("gpu_batch", 96)))
+    eng_id = (engine_id or manifest.get("engine_id") or fmt).lower()
+    eng_cfg: Dict[str, Any] = {
+        "id": eng_id,
+        "label": model_disp,
+        "format": fmt,
+        "arch": arch_code,
+        "subtitle": sub,
+        "nparams": int(meta["nparams"]),
+        "solverLabel": manifest.get("solver_label", "Tactical Solver"),
+        "marginStatLabel": manifest.get("margin_stat_label", "Est. Margin"),
+        "mctsMaxLegal": int(manifest.get("mcts_max_legal", meta["R"] * meta["C"] + 2)),
+        "gpuBatch": gpu_batch,
+        "defaultSpeed": int(manifest.get("default_speed", 45000)),
+        "cPuct": float(manifest.get("c_puct", 1.5)),
+        "fpuRed": float(manifest.get("fpu_red", 0.25)),
+        "calibration": cal,
+        "aboutParagraphs": about_p,
+        "fusion": fusion_rep,
+    }
+    return eng_cfg, weights_bytes, meta
+
+
+def cmd_pack(args: argparse.Namespace) -> int:
+    manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    tutorial = json.loads(Path(args.tutorial).read_text(encoding="utf-8"))
+    fusion_rep = json.loads(Path(args.fusion_report).read_text(encoding="utf-8"))
+    wasm_bytes = Path(args.wasm).read_bytes()
+    fused_webgl_js = Path(args.fused_js).read_text(encoding="utf-8")
+    board_js = Path(args.board_js).read_text(encoding="utf-8")
+    raw_ckpt = Path(args.checkpoint).read_bytes()
+
+    target_game = manifest["name"].lower()
+    game_disp = manifest.get("display_name", target_game.title())
+    primary_eng, weights_bytes, meta = _prepare_engine_pack(
+        raw_ckpt,
+        manifest,
+        fusion_rep,
+        target_game,
+        game_disp,
+        model_name=args.model_name,
+        engine_id=manifest.get("engine_id"),
+    )
+
+    extra_ids = list(args.extra_id or [])
+    extra_names = list(args.extra_name or [])
+    extra_ckpts = list(args.extra_checkpoint or [])
+    extra_wasms = list(args.extra_wasm or [])
+    extra_fjs = list(args.extra_fused_js or [])
+    extra_freps = list(args.extra_fusion_report or [])
+    extra_manifests = list(args.extra_manifest or [])
+    n_extra = len(extra_ckpts)
+    if not (
+        len(extra_ids) == n_extra
+        and len(extra_names) == n_extra
+        and len(extra_wasms) == n_extra
+        and len(extra_fjs) == n_extra
+        and len(extra_freps) == n_extra
+        and len(extra_manifests) == n_extra
+    ):
+        raise ValueError("Mismatched --extra-* argument counts in cmd_pack")
+
+    engines: List[Dict[str, Any]] = [primary_eng]
+    extra_blobs: List[Tuple[bytes, bytes]] = []
+    extra_js_parts: List[str] = []
+    for i in range(n_extra):
+        em = json.loads(Path(extra_manifests[i]).read_text(encoding="utf-8"))
+        em.setdefault("rows", manifest["rows"])
+        em.setdefault("cols", manifest["cols"])
+        efrep = json.loads(Path(extra_freps[i]).read_text(encoding="utf-8"))
+        eckpt = Path(extra_ckpts[i]).read_bytes()
+        ewasm = Path(extra_wasms[i]).read_bytes()
+        efjs = Path(extra_fjs[i]).read_text(encoding="utf-8")
+        ecfg, eweights, _ = _prepare_engine_pack(
+            eckpt,
+            em,
+            efrep,
+            target_game,
+            game_disp,
+            model_name=extra_names[i] or None,
+            engine_id=extra_ids[i] or None,
+        )
+        engines.append(ecfg)
+        extra_blobs.append((ewasm, eweights))
+        extra_js_parts.append(efjs)
 
     css_src = Path(args.shell_css).read_text(encoding="utf-8")
     if args.extra_css:
         css_src += "\n" + Path(args.extra_css).read_text(encoding="utf-8")
     body_html = Path(args.shell_html).read_text(encoding="utf-8")
     app_js = Path(args.shell_js).read_text(encoding="utf-8")
-    js_src = f"{fused_webgl_js}\n;\n{board_js}\n;\n{app_js}\n"
+    all_webgl_js = "\n;\n".join([fused_webgl_js] + extra_js_parts)
+    js_src = f"{all_webgl_js}\n;\n{board_js}\n;\n{app_js}\n"
 
-    if manifest.get("calibration"):
-        cal = manifest["calibration"]
-    elif target_game in BUILTIN_CALIBRATIONS:
-        cal = get_game_calibration(target_game, meta)
-    else:
-        cal = default_calibration(game_disp, manifest.get("solver_label", "Tactical"))
-
-    about_p = manifest.get("about_paragraphs") or _build_about_paragraphs(
-        target_game, fmt, meta, model_disp, fusion_rep
+    model_disp = primary_eng["label"]
+    gallery_model_name = (
+        " + ".join(e["label"] for e in engines) if len(engines) > 1 else model_disp
     )
-
-    gpu_batch = int(fusion_rep.get("maxBatch", manifest.get("gpu_batch", 96)))
+    sub = primary_eng["subtitle"]
     config: Dict[str, Any] = {
         "game": target_game,
-        "format": fmt,
-        "arch": arch_code,
+        "format": primary_eng["format"],
+        "arch": primary_eng["arch"],
         "R": meta["R"],
         "C": meta["C"],
         "modelDisplay": model_disp,
@@ -280,21 +371,23 @@ def cmd_pack(args: argparse.Namespace) -> int:
         "p1Role": manifest.get("p1_role", "First"),
         "p2Role": manifest.get("p2_role", "Second"),
         "evalBarClass": manifest.get("eval_bar_class", ""),
-        "solverLabel": manifest.get("solver_label", "Tactical Solver"),
-        "marginStatLabel": manifest.get("margin_stat_label", "Est. Margin"),
-        "mctsMaxLegal": int(manifest.get("mcts_max_legal", meta["R"] * meta["C"] + 2)),
+        "solverLabel": primary_eng["solverLabel"],
+        "marginStatLabel": primary_eng["marginStatLabel"],
+        "mctsMaxLegal": primary_eng["mctsMaxLegal"],
         "unsignedMoves": bool(manifest.get("unsigned_moves", False)),
-        "gpuBatch": gpu_batch,
-        "defaultSpeed": int(manifest.get("default_speed", 45000)),
-        "cPuct": float(manifest.get("c_puct", 1.5)),
-        "fpuRed": float(manifest.get("fpu_red", 0.25)),
-        "calibration": cal,
-        "aboutParagraphs": about_p,
+        "gpuBatch": primary_eng["gpuBatch"],
+        "defaultSpeed": primary_eng["defaultSpeed"],
+        "cPuct": primary_eng["cPuct"],
+        "fpuRed": primary_eng["fpuRed"],
+        "calibration": primary_eng["calibration"],
+        "aboutParagraphs": primary_eng["aboutParagraphs"],
         "howToPlay": tutorial,
-        "fusion": fusion_rep,
+        "fusion": primary_eng["fusion"],
     }
+    if len(engines) > 1:
+        config["engines"] = engines
 
-    title = f"{model_disp} {game_disp} — Standalone Fused WebGL2 + WASM Tabletop"
+    title = f"{gallery_model_name} {game_disp} — Standalone Fused WebGL2 + WASM Tabletop"
     favicon_svg = Path(args.favicon).read_text(encoding="utf-8") if getattr(args, "favicon", None) else None
     html_out, stats = build_standalone_html(
         title=title,
@@ -304,6 +397,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
         wasm_bytes=wasm_bytes,
         weights_bytes=weights_bytes,
         config=config,
+        extra_blobs=extra_blobs,
         favicon_svg=favicon_svg,
     )
 
@@ -315,14 +409,14 @@ def cmd_pack(args: argparse.Namespace) -> int:
         meta_out = {
             "game": target_game,
             "displayName": game_disp,
-            "modelName": model_disp,
+            "modelName": gallery_model_name,
             "filename": out_path.name,
-            "nparams": meta["nparams"],
+            "nparams": sum(e["nparams"] for e in engines) if len(engines) > 1 else meta["nparams"],
             "headline": manifest.get("headline", ""),
             "iconClass": manifest.get("gallery_icon_class", "c4-i"),
             "glyph": manifest.get("brand_glyph", "✦"),
             "stats": stats,
-            "fusion": fusion_rep,
+            "fusion": primary_eng["fusion"],
         }
         mp = Path(args.out_meta)
         mp.parent.mkdir(parents=True, exist_ok=True)
@@ -341,23 +435,40 @@ def cmd_audit(args: argparse.Namespace) -> int:
         comp = base64.b64decode(m.group(1))
         raw = zlib.decompress(comp, -15)
         lc, lh, lj, lg, lw, lp = struct.unpack("<6I", raw[:24])
-        if 24 + lc + lh + lj + lg + lw + lp != len(raw):
+        o = 24
+        if 24 + lc + lh + lj + lg + lw + lp > len(raw):
             issues.append("Bundle length header mismatch")
         else:
-            o = 24
             css_t = raw[o : o + lc].decode("utf-8"); o += lc
             htm_t = raw[o : o + lh].decode("utf-8"); o += lh
             js_t = raw[o : o + lj].decode("utf-8"); o += lj
             cfg_t = raw[o : o + lg].decode("utf-8"); o += lg
             wasm_b = raw[o : o + lw]; o += lw
+            o += lp
             cfg = json.loads(cfg_t)
-            issues.extend(audit_pii(css_t + "\n" + htm_t + "\n" + js_t + "\n" + cfg_t, wasm_b))
-            if not cfg.get("fusion"):
-                issues.append("Missing fusion compiler diagnostics in CFG")
-            elif cfg["fusion"]["fusedDrawCalls"] > cfg["fusion"]["baselineDrawCalls"]:
-                issues.append("Fused draw calls exceed baseline!")
-            if not cfg.get("howToPlay", {}).get("pages"):
-                issues.append("Missing How to Play tutorial pages in CFG")
+            extra_sizes = cfg.get("extraBlobSizes") or []
+            expected_total = 24 + lc + lh + lj + lg + lw + lp + sum(int(ew) + int(ep) for ew, ep in extra_sizes)
+            if expected_total != len(raw):
+                issues.append("Bundle length header mismatch")
+            else:
+                issues.extend(audit_pii(css_t + "\n" + htm_t + "\n" + js_t + "\n" + cfg_t, wasm_b))
+                for idx, (ew, ep) in enumerate(extra_sizes):
+                    ew_b = raw[o : o + int(ew)]; o += int(ew)
+                    o += int(ep)
+                    for iss in audit_pii("", ew_b):
+                        issues.append(f"extra_wasm[{idx}]: {iss}")
+                if not cfg.get("fusion"):
+                    issues.append("Missing fusion compiler diagnostics in CFG")
+                elif cfg["fusion"]["fusedDrawCalls"] > cfg["fusion"]["baselineDrawCalls"]:
+                    issues.append("Fused draw calls exceed baseline!")
+                for eng in cfg.get("engines") or []:
+                    ef = eng.get("fusion")
+                    if not ef:
+                        issues.append(f"Missing fusion diagnostics for engine {eng.get('id')}")
+                    elif ef["fusedDrawCalls"] > ef["baselineDrawCalls"]:
+                        issues.append(f"Fused draw calls exceed baseline for engine {eng.get('id')}!")
+                if not cfg.get("howToPlay", {}).get("pages"):
+                    issues.append("Missing How to Play tutorial pages in CFG")
     if issues:
         print(f"AUDIT FAILED for {html_path.name}: {issues}", file=sys.stderr)
         return 1
@@ -579,6 +690,13 @@ def main(argv: List[str] | None = None) -> int:
     pp.add_argument("--shell-js", required=True)
     pp.add_argument("--favicon", default=None)
     pp.add_argument("--model-name", default=None)
+    pp.add_argument("--extra-id", action="append", default=[])
+    pp.add_argument("--extra-name", action="append", default=[])
+    pp.add_argument("--extra-checkpoint", action="append", default=[])
+    pp.add_argument("--extra-wasm", action="append", default=[])
+    pp.add_argument("--extra-fused-js", action="append", default=[])
+    pp.add_argument("--extra-fusion-report", action="append", default=[])
+    pp.add_argument("--extra-manifest", action="append", default=[])
     pp.add_argument("--output", required=True)
     pp.add_argument("--out-meta", default=None)
     pp.set_defaults(func=cmd_pack)

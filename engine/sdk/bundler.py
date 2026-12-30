@@ -538,27 +538,40 @@ def build_standalone_html(
     wasm_bytes: bytes,
     weights_bytes: bytes,
     config: Dict[str, Any],
+    extra_blobs: Sequence[Tuple[bytes, bytes]] = (),
     favicon_svg: str | None = None,
 ) -> Tuple[str, Dict[str, Any]]:
-    """Pack CSS, HTML, JS, JSON config, WASM, and weights into a single deflate-raw Base64 HTML.
+    """Pack CSS, HTML, JS, JSON config, WASM, and weights (plus optional extra engines)
+    into a single deflate-raw Base64 HTML.
 
     Bundle binary format:
-      [6x uint32 LE lengths: css, html, js, cfg_json, wasm, weights]
-      + css + html + js + cfg_json + wasm + weights
+      [6x uint32 LE lengths: css, html, js, cfg_json, wasm0, weights0]
+      + css + html + js + cfg_json + wasm0 + weights0 [+ wasm_i + weights_i ...]
     """
     css_b = minify_css(css_src).encode("utf-8")
     htm_b = minify_html(body_html).encode("utf-8")
     js_b = safe_strip_js(js_src).encode("utf-8")
-    cfg_b = json.dumps(config, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
-    # Audit unpacked text + WASM before packing
+    cfg_pack = dict(config)
+    extra_raw = bytearray()
+    if extra_blobs:
+        cfg_pack["extraBlobSizes"] = [[len(ew), len(ep)] for ew, ep in extra_blobs]
+        for ew, ep in extra_blobs:
+            extra_raw.extend(ew)
+            extra_raw.extend(ep)
+    cfg_b = json.dumps(cfg_pack, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    # Audit unpacked text + primary & extra WASM binaries before packing
     issues = audit_pii((css_b + b"\n" + htm_b + b"\n" + js_b + b"\n" + cfg_b).decode("utf-8"), wasm_bytes)
+    for idx, (ew, _) in enumerate(extra_blobs):
+        for iss in audit_pii("", ew):
+            issues.append(f"extra_wasm[{idx}]: {iss}")
     if issues:
         raise ValueError(f"PII / metadata audit failed before packing: {issues}")
 
     raw_bundle = (
         struct.pack("<6I", len(css_b), len(htm_b), len(js_b), len(cfg_b), len(wasm_bytes), len(weights_bytes))
-        + css_b + htm_b + js_b + cfg_b + wasm_bytes + weights_bytes
+        + css_b + htm_b + js_b + cfg_b + wasm_bytes + weights_bytes + bytes(extra_raw)
     )
     comp = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-15, memLevel=9)
     def_bytes = comp.compress(raw_bundle) + comp.flush()
@@ -588,7 +601,8 @@ def build_standalone_html(
         f'const css=td.decode(r.subarray(o,o+=lc)),htm=td.decode(r.subarray(o,o+=lh)),'
         f'js=td.decode(r.subarray(o,o+=lj)),cfg=JSON.parse(td.decode(r.subarray(o,o+=lg)));'
         f'const wb=r.slice(o,o+=lw),wp=r.slice(o,o+=lp);'
-        f'window.__BP_BOOT={{cfg,wasmBytes:wb,weightsBytes:wp}};'
+        f'const eb=(cfg.extraBlobSizes||[]).map(([ew,ep])=>({{wasmBytes:r.slice(o,o+=ew),weightsBytes:r.slice(o,o+=ep)}}));'
+        f'window.__BP_BOOT={{cfg,wasmBytes:wb,weightsBytes:wp,extraBlobs:eb}};'
         f'const st=document.createElement("style");st.textContent=css;document.head.appendChild(st);'
         f'document.body.innerHTML=htm;await (0,eval)(js);'
         f'}}catch(e){{const p=document.createElement("pre");p.style.cssText="padding:24px;color:#f2cf88;white-space:pre-wrap";'
@@ -604,8 +618,8 @@ def build_standalone_html(
         "html_bytes": len(htm_b),
         "js_bytes": len(js_b),
         "cfg_bytes": len(cfg_b),
-        "wasm_bytes": len(wasm_bytes),
-        "weights_bytes": len(weights_bytes),
+        "wasm_bytes": len(wasm_bytes) + sum(len(ew) for ew, _ in extra_blobs),
+        "weights_bytes": len(weights_bytes) + sum(len(ep) for _, ep in extra_blobs),
         "raw_bundle_bytes": len(raw_bundle),
         "deflate_bytes": len(def_bytes),
         "final_html_bytes": len(html_out.encode("utf-8")),

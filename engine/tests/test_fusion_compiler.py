@@ -13,7 +13,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from engine.compiler.ctrl1_fusion import _detect_zero_bilinear, _int8_vec_round_scalar, compile_ctrl1_fused
 from engine.compiler.marsv4_fusion import compile_marsv4_fused
-from engine.sdk.bundler import audit_pii, minify_css, safe_strip_js
+from engine.compiler.cli import cmd_audit
+from engine.sdk.bundler import audit_pii, build_standalone_html, minify_css, safe_strip_js
 from engine.sdk.formats import CtrlSpec, MarsSpec, pack_ctrl1_native_int8
 
 
@@ -257,6 +258,52 @@ class FusionCompilerTests(unittest.TestCase):
         self.assertNotIn("// trailing", sj)
         self.assertIn("return 1;", sj)
         self.assertIn("#version 300 es\n  vec2 p = vec2(1.0);\n", sj)
+
+    def test_multi_engine_bundle_and_audit(self):
+        import argparse
+        import tempfile
+
+        min_wasm = b"\x00asm\x01\x00\x00\x00"
+        tainted_wasm = b"\x00asm\x01\x00\x00\x00\x00\x04name"
+        cfg = {
+            "game": "hex11",
+            "fusion": {"baselineDrawCalls": 100, "fusedDrawCalls": 50},
+            "howToPlay": {"pages": [{"title": "Rules"}]},
+            "engines": [
+                {"id": "hexode", "fusion": {"baselineDrawCalls": 100, "fusedDrawCalls": 50}},
+                {"id": "poincare", "fusion": {"baselineDrawCalls": 175, "fusedDrawCalls": 69}},
+            ],
+        }
+        # Extra WASM with custom section must be rejected at pack time
+        with self.assertRaises(ValueError):
+            build_standalone_html(
+                title="Test Multi",
+                css_src="body{color:#fff}",
+                body_html="<div>hi</div>",
+                js_src="console.log(1);",
+                wasm_bytes=min_wasm,
+                weights_bytes=b"w0",
+                config=cfg,
+                extra_blobs=[(tainted_wasm, b"w1")],
+            )
+
+        html_out, stats = build_standalone_html(
+            title="Test Multi",
+            css_src="body{color:#fff}",
+            body_html="<div>hi</div>",
+            js_src="console.log(1);",
+            wasm_bytes=min_wasm,
+            weights_bytes=b"weights0",
+            config=cfg,
+            extra_blobs=[(min_wasm, b"weights1")],
+        )
+        self.assertEqual(stats["wasm_bytes"], len(min_wasm) * 2)
+        self.assertEqual(stats["weights_bytes"], len(b"weights0") + len(b"weights1"))
+        self.assertIn("extraBlobs:eb", html_out)
+        with tempfile.TemporaryDirectory() as td:
+            hp = Path(td) / "multi.html"
+            hp.write_text(html_out, encoding="utf-8")
+            self.assertEqual(cmd_audit(argparse.Namespace(html=str(hp))), 0)
 
 
 if __name__ == "__main__":

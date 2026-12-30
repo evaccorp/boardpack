@@ -186,6 +186,20 @@ def _boardpack_pack_impl(ctx):
         args.add("--extra-css", ctx.file.extra_css)
     if ctx.attr.model_name:
         args.add("--model-name", ctx.attr.model_name)
+    for eid in ctx.attr.extra_ids:
+        args.add("--extra-id", eid)
+    for ename in ctx.attr.extra_names:
+        args.add("--extra-name", ename)
+    for f in ctx.files.extra_checkpoints:
+        args.add("--extra-checkpoint", f)
+    for f in ctx.files.extra_wasms:
+        args.add("--extra-wasm", f)
+    for f in ctx.files.extra_fused_jss:
+        args.add("--extra-fused-js", f)
+    for f in ctx.files.extra_fusion_reports:
+        args.add("--extra-fusion-report", f)
+    for f in ctx.files.extra_manifests:
+        args.add("--extra-manifest", f)
     args.add("--output", out_html)
     args.add("--out-meta", out_meta)
 
@@ -202,7 +216,7 @@ def _boardpack_pack_impl(ctx):
         ctx.file._shell_css,
         ctx.file._shell_js,
         ctx.file._logo_svg,
-    ]
+    ] + ctx.files.extra_checkpoints + ctx.files.extra_wasms + ctx.files.extra_fused_jss + ctx.files.extra_fusion_reports + ctx.files.extra_manifests
     if ctx.file.extra_css:
         inputs.append(ctx.file.extra_css)
 
@@ -230,6 +244,13 @@ boardpack_pack = rule(
         "board_js": attr.label(allow_single_file = [".js"], mandatory = True),
         "extra_css": attr.label(allow_single_file = [".css"]),
         "model_name": attr.string(default = ""),
+        "extra_ids": attr.string_list(),
+        "extra_names": attr.string_list(),
+        "extra_checkpoints": attr.label_list(allow_files = True),
+        "extra_wasms": attr.label_list(allow_files = [".wasm"]),
+        "extra_fused_jss": attr.label_list(allow_files = [".js"]),
+        "extra_fusion_reports": attr.label_list(allow_files = [".json"]),
+        "extra_manifests": attr.label_list(allow_files = [".json"]),
         "out_html": attr.output(mandatory = True),
         "out_meta": attr.output(mandatory = True),
         "_cli": attr.label(default = "//engine/compiler:cli.py", allow_single_file = True),
@@ -426,7 +447,7 @@ boardpack_publish = rule(
 # ---------------------------------------------------------------------------
 def boardpack_game(
         name,
-        output_html,
+        output_html = None,
         checkpoint = None,
         checkpoint_archive = None,
         checkpoint_inner = None,
@@ -441,7 +462,8 @@ def boardpack_game(
         defines = [],
         max_batch = 256,
         initial_memory_mb = 64,
-        max_memory_mb = 128):
+        max_memory_mb = 128,
+        pack_html = True):
     """Instantiate a board game folder against the BoardPack Engine + Fusion Compiler."""
     if checkpoint == None:
         if checkpoint_archive == None or checkpoint_inner == None:
@@ -481,26 +503,29 @@ def boardpack_game(
         visibility = ["//visibility:public"],
     )
 
-    boardpack_pack(
-        name = name,
-        checkpoint = ckpt_label,
-        wasm = ":" + name + ".wasm",
-        fused_js = ":" + name + "_fused_webgl.js",
-        fusion_report = ":" + name + "_fusion_report.json",
-        manifest = manifest,
-        tutorial = tutorial,
-        board_js = board_js,
-        extra_css = extra_css,
-        model_name = model_name,
-        out_html = output_html,
-        out_meta = name + "_meta.json",
-        visibility = ["//visibility:public"],
-    )
+    if pack_html:
+        if not output_html:
+            fail("boardpack_game(%s): output_html is required when pack_html=True" % name)
+        boardpack_pack(
+            name = name,
+            checkpoint = ckpt_label,
+            wasm = ":" + name + ".wasm",
+            fused_js = ":" + name + "_fused_webgl.js",
+            fusion_report = ":" + name + "_fusion_report.json",
+            manifest = manifest,
+            tutorial = tutorial,
+            board_js = board_js,
+            extra_css = extra_css,
+            model_name = model_name,
+            out_html = output_html,
+            out_meta = name + "_meta.json",
+            visibility = ["//visibility:public"],
+        )
 
-    boardpack_audit_test(
-        name = name + "_audit_test",
-        html = ":" + output_html,
-    )
+        boardpack_audit_test(
+            name = name + "_audit_test",
+            html = ":" + output_html,
+        )
 
     if rules_test:
         boardpack_rules_test(
