@@ -53,6 +53,9 @@ struct AddressLookupItem {
 };
 
 /// Cancellable handle for an in-flight resolve() operation.
+///
+/// Threading contract: `ResolveHandle` and `AddressLookup` callbacks have single-threaded
+/// `EventLoop` affinity. Invoke `cancel()` only from the owning `EventLoop` thread.
 class ResolveHandle {
 public:
     struct State {
@@ -83,6 +86,8 @@ struct ResolveCallbacks {
 };
 
 /// Abstract interface for publishing and resolving iroh endpoint addressing information.
+///
+/// Threading contract: implementations and callbacks have single-threaded `EventLoop` affinity.
 class AddressLookup {
 public:
     virtual ~AddressLookup() = default;

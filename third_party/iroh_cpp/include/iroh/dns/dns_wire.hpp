@@ -23,10 +23,12 @@ inline constexpr uint16_t kDnsClassIn = 1;
 enum class DnsWireErrorKind {
     PacketTooShort,
     PacketTooLarge,
+    InvalidHeader,
     InvalidName,
     CompressionLoop,
     InvalidPointer,
     TruncatedRecord,
+    TrailingBytes,
     InvalidTxtRdata,
     InvalidUtf8,
 };

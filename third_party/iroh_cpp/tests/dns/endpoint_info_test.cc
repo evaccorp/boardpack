@@ -146,7 +146,7 @@ TEST(EndpointInfoTest, AddrFilterModes) {
     EXPECT_EQ(data.apply_filter(AddrFilter::unfiltered()).addrs(), data.addrs());
     EXPECT_EQ(data.apply_filter(AddrFilter::relay_only()).addrs(), std::vector<TransportAddr>{r});
     EXPECT_EQ(data.apply_filter(AddrFilter::ip_only()).addrs(),
-              (std::vector<TransportAddr>{ip, custom}));
+              (std::vector<TransportAddr>{ip}));
     EXPECT_EQ(data.apply_filter(AddrFilter::relay_only()).user_data(), data.user_data());
 
     // Custom filter reordering
@@ -193,6 +193,19 @@ TEST(EndpointInfoTest, TxtAttrsErrorsAndMalformedValueSkipping) {
     EXPECT_EQ(info.relay_urls()[0].as_str(), "https://good.example/");
     ASSERT_EQ(info.ip_addrs().size(), 1u);
     EXPECT_EQ(info.ip_addrs()[0].to_string(), "10.0.0.1:9999");
+
+    // ASTRA6-BASE-14: uppercase _IROH and z32 labels accepted.
+    std::string upper_z32 = id.to_z32();
+    for (char& c : upper_z32) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    auto upper_id = endpoint_id_from_txt_name("_IROH." + upper_z32 + ".DNS.IROH.LINK.");
+    ASSERT_TRUE(upper_id.is_ok()) << upper_id.error().message;
+    EXPECT_EQ(upper_id.value(), id);
+
+    // ASTRA6-BASE-17: mismatched endpoint_id vs signing key fails.
+    auto other_sk = SecretKey::generate();
+    EXPECT_TRUE(attrs.value().to_pkarr_signed_packet(other_sk, 30).is_err());
 }
 
 }  // namespace

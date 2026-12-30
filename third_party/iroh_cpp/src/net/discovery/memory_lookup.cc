@@ -7,8 +7,8 @@ namespace {
 
 uint64_t now_unix_us() {
     auto dur = std::chrono::system_clock::now().time_since_epoch();
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(dur).count());
+    auto count = std::chrono::duration_cast<std::chrono::microseconds>(dur).count();
+    return (count < 0) ? 0u : static_cast<uint64_t>(count);
 }
 
 }  // namespace

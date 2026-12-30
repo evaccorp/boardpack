@@ -39,40 +39,54 @@ struct Ed25519Params {
     UniqueBn exp_p5_8;   // (p + 3) / 8 = 2^252 - 2
     UniqueBn sqrt_m1;    // 2^((p - 1) / 4) mod p
     UniqueBn l_order;    // 2^252 + 27742317777372353535851937790883648493
+    bool valid = false;
 
     Ed25519Params() {
         UniqueBnCtx ctx(BN_CTX_new());
+        if (!ctx) return;
+
         p.reset(BN_new());
-        BN_set_bit(p.get(), 255);
-        BN_sub_word(p.get(), 19);
+        if (!p || BN_set_bit(p.get(), 255) != 1 || BN_sub_word(p.get(), 19) != 1) return;
 
         // d = (p - 121665) * 121666^-1 mod p
         UniqueBn num(BN_dup(p.get()));
-        BN_sub_word(num.get(), 121665);
+        if (!num || BN_sub_word(num.get(), 121665) != 1) return;
         UniqueBn den(BN_new());
-        BN_set_word(den.get(), 121666);
+        if (!den || BN_set_word(den.get(), 121666) != 1) return;
         UniqueBn den_inv(BN_mod_inverse(nullptr, den.get(), p.get(), ctx.get()));
+        if (!den_inv) return;
         d.reset(BN_new());
-        BN_mod_mul(d.get(), num.get(), den_inv.get(), p.get(), ctx.get());
+        if (!d || BN_mod_mul(d.get(), num.get(), den_inv.get(), p.get(), ctx.get()) != 1) return;
 
         // (p + 3) / 8
         exp_p5_8.reset(BN_dup(p.get()));
-        BN_add_word(exp_p5_8.get(), 3);
-        BN_rshift(exp_p5_8.get(), exp_p5_8.get(), 3);
+        if (!exp_p5_8 || BN_add_word(exp_p5_8.get(), 3) != 1 ||
+            BN_rshift(exp_p5_8.get(), exp_p5_8.get(), 3) != 1) {
+            return;
+        }
 
         // sqrt(-1) = 2^((p - 1) / 4) mod p
         UniqueBn two(BN_new());
-        BN_set_word(two.get(), 2);
+        if (!two || BN_set_word(two.get(), 2) != 1) return;
         UniqueBn exp_q(BN_dup(p.get()));
-        BN_sub_word(exp_q.get(), 1);
-        BN_rshift(exp_q.get(), exp_q.get(), 2);
+        if (!exp_q || BN_sub_word(exp_q.get(), 1) != 1 ||
+            BN_rshift(exp_q.get(), exp_q.get(), 2) != 1) {
+            return;
+        }
         sqrt_m1.reset(BN_new());
-        BN_mod_exp(sqrt_m1.get(), two.get(), exp_q.get(), p.get(), ctx.get());
+        if (!sqrt_m1 ||
+            BN_mod_exp(sqrt_m1.get(), two.get(), exp_q.get(), p.get(), ctx.get()) != 1) {
+            return;
+        }
 
         // L = 2^252 + 27742317777372353535851937790883648493
         BIGNUM* l_raw = nullptr;
-        BN_hex2bn(&l_raw, "1000000000000000000000000000000014DEF9DEA2F79CD65812631A5CF5D3ED");
+        int l_rc =
+            BN_hex2bn(&l_raw, "1000000000000000000000000000000014DEF9DEA2F79CD65812631A5CF5D3ED");
         l_order.reset(l_raw);
+        if (l_rc == 0 || !l_order) return;
+
+        valid = true;
     }
 };
 
@@ -92,6 +106,9 @@ bool decompress_edwards_point(std::span<const uint8_t, 32> bytes,
         return false;
     }
     const auto& params = ed25519_params();
+    if (!params.valid) {
+        return false;
+    }
 
     std::array<uint8_t, 32> le{};
     std::memcpy(le.data(), bytes.data(), 32);
@@ -106,23 +123,23 @@ bool decompress_edwards_point(std::span<const uint8_t, 32> bytes,
 
     // y2 = y^2 mod p
     UniqueBn y2(BN_new());
-    if (!y2) return false;
-    BN_mod_sqr(y2.get(), y.get(), params.p.get(), ctx);
+    if (!y2 || BN_mod_sqr(y2.get(), y.get(), params.p.get(), ctx) != 1) return false;
 
     // u = y^2 - 1 mod p
     UniqueBn u(BN_dup(y2.get()));
     if (!u) return false;
     if (BN_is_zero(u.get())) {
-        BN_copy(u.get(), params.p.get());
+        if (!BN_copy(u.get(), params.p.get())) return false;
     }
-    BN_sub_word(u.get(), 1);
+    if (BN_sub_word(u.get(), 1) != 1) return false;
 
     // v = d * y^2 + 1 mod p
     UniqueBn v(BN_new());
-    if (!v) return false;
-    BN_mod_mul(v.get(), params.d.get(), y2.get(), params.p.get(), ctx);
-    BN_add_word(v.get(), 1);
-    BN_nnmod(v.get(), v.get(), params.p.get(), ctx);
+    if (!v || BN_mod_mul(v.get(), params.d.get(), y2.get(), params.p.get(), ctx) != 1 ||
+        BN_add_word(v.get(), 1) != 1 ||
+        BN_nnmod(v.get(), v.get(), params.p.get(), ctx) != 1) {
+        return false;
+    }
 
     // x2 = u * v^-1 mod p
     UniqueBn v_inv(BN_mod_inverse(nullptr, v.get(), params.p.get(), ctx));
@@ -130,8 +147,7 @@ bool decompress_edwards_point(std::span<const uint8_t, 32> bytes,
         return false;
     }
     UniqueBn x2(BN_new());
-    if (!x2) return false;
-    BN_mod_mul(x2.get(), u.get(), v_inv.get(), params.p.get(), ctx);
+    if (!x2 || BN_mod_mul(x2.get(), u.get(), v_inv.get(), params.p.get(), ctx) != 1) return false;
 
     UniqueBn x(BN_new());
     if (!x) return false;
@@ -139,15 +155,18 @@ bool decompress_edwards_point(std::span<const uint8_t, 32> bytes,
         BN_zero(x.get());
     } else {
         // Candidate square root: x = x2^((p + 3) / 8) mod p
-        BN_mod_exp(x.get(), x2.get(), params.exp_p5_8.get(), params.p.get(), ctx);
+        if (BN_mod_exp(x.get(), x2.get(), params.exp_p5_8.get(), params.p.get(), ctx) != 1) {
+            return false;
+        }
 
         UniqueBn check(BN_new());
-        if (!check) return false;
-        BN_mod_sqr(check.get(), x.get(), params.p.get(), ctx);
+        if (!check || BN_mod_sqr(check.get(), x.get(), params.p.get(), ctx) != 1) return false;
         if (BN_cmp(check.get(), x2.get()) != 0) {
             // Try x = x * sqrt(-1) mod p
-            BN_mod_mul(x.get(), x.get(), params.sqrt_m1.get(), params.p.get(), ctx);
-            BN_mod_sqr(check.get(), x.get(), params.p.get(), ctx);
+            if (BN_mod_mul(x.get(), x.get(), params.sqrt_m1.get(), params.p.get(), ctx) != 1 ||
+                BN_mod_sqr(check.get(), x.get(), params.p.get(), ctx) != 1) {
+                return false;
+            }
             if (BN_cmp(check.get(), x2.get()) != 0) {
                 return false;
             }
@@ -162,18 +181,20 @@ bool decompress_edwards_point(std::span<const uint8_t, 32> bytes,
     } else {
         const bool x_is_odd = BN_is_odd(x.get()) != 0;
         if (x_is_odd != sign_bit) {
-            BN_sub(x.get(), params.p.get(), x.get());
+            if (BN_sub(x.get(), params.p.get(), x.get()) != 1) return false;
         }
     }
 
-    if (out_x != nullptr) BN_copy(out_x, x.get());
-    if (out_y != nullptr) BN_copy(out_y, y.get());
+    if (out_x != nullptr && !BN_copy(out_x, x.get())) return false;
+    if (out_y != nullptr && !BN_copy(out_y, y.get())) return false;
     return true;
 }
 
 // Doubles a projective Edwards25519 point (X:Y:Z) in-place on -x^2 + y^2 = 1 + d*x^2*y^2.
-void edwards_projective_double(BIGNUM* X, BIGNUM* Y, BIGNUM* Z, BN_CTX* ctx) {
-    const BIGNUM* p = ed25519_params().p.get();
+bool edwards_projective_double(BIGNUM* X, BIGNUM* Y, BIGNUM* Z, BN_CTX* ctx) {
+    const auto& params = ed25519_params();
+    if (!params.valid || !ctx || !X || !Y || !Z) return false;
+    const BIGNUM* p = params.p.get();
 
     UniqueBn B(BN_new());
     UniqueBn C(BN_new());
@@ -183,45 +204,60 @@ void edwards_projective_double(BIGNUM* X, BIGNUM* Y, BIGNUM* Z, BN_CTX* ctx) {
     UniqueBn H(BN_new());
     UniqueBn J(BN_new());
     UniqueBn tmp(BN_new());
+    if (!B || !C || !D || !E || !F || !H || !J || !tmp) return false;
 
     // B = (X + Y)^2
-    BN_mod_add(tmp.get(), X, Y, p, ctx);
-    BN_mod_sqr(B.get(), tmp.get(), p, ctx);
+    if (BN_mod_add(tmp.get(), X, Y, p, ctx) != 1 ||
+        BN_mod_sqr(B.get(), tmp.get(), p, ctx) != 1) {
+        return false;
+    }
 
     // C = X^2, D = Y^2
-    BN_mod_sqr(C.get(), X, p, ctx);
-    BN_mod_sqr(D.get(), Y, p, ctx);
+    if (BN_mod_sqr(C.get(), X, p, ctx) != 1 || BN_mod_sqr(D.get(), Y, p, ctx) != 1) {
+        return false;
+    }
 
     // E = -C mod p
     if (BN_is_zero(C.get())) {
         BN_zero(E.get());
     } else {
-        BN_sub(E.get(), p, C.get());
+        if (BN_sub(E.get(), p, C.get()) != 1) return false;
     }
 
     // F = E + D mod p
-    BN_mod_add(F.get(), E.get(), D.get(), p, ctx);
+    if (BN_mod_add(F.get(), E.get(), D.get(), p, ctx) != 1) return false;
 
     // H = Z^2, J = F - 2*H mod p
-    BN_mod_sqr(H.get(), Z, p, ctx);
-    BN_mod_add(tmp.get(), H.get(), H.get(), p, ctx);
-    BN_mod_sub(J.get(), F.get(), tmp.get(), p, ctx);
+    if (BN_mod_sqr(H.get(), Z, p, ctx) != 1 ||
+        BN_mod_add(tmp.get(), H.get(), H.get(), p, ctx) != 1 ||
+        BN_mod_sub(J.get(), F.get(), tmp.get(), p, ctx) != 1) {
+        return false;
+    }
 
     // X2 = (B - C - D) * J mod p
-    BN_mod_sub(tmp.get(), B.get(), C.get(), p, ctx);
-    BN_mod_sub(tmp.get(), tmp.get(), D.get(), p, ctx);
-    BN_mod_mul(X, tmp.get(), J.get(), p, ctx);
+    if (BN_mod_sub(tmp.get(), B.get(), C.get(), p, ctx) != 1 ||
+        BN_mod_sub(tmp.get(), tmp.get(), D.get(), p, ctx) != 1 ||
+        BN_mod_mul(X, tmp.get(), J.get(), p, ctx) != 1) {
+        return false;
+    }
 
     // Y2 = F * (E - D) mod p
-    BN_mod_sub(tmp.get(), E.get(), D.get(), p, ctx);
-    BN_mod_mul(Y, F.get(), tmp.get(), p, ctx);
+    if (BN_mod_sub(tmp.get(), E.get(), D.get(), p, ctx) != 1 ||
+        BN_mod_mul(Y, F.get(), tmp.get(), p, ctx) != 1) {
+        return false;
+    }
 
     // Z2 = F * J mod p
-    BN_mod_mul(Z, F.get(), J.get(), p, ctx);
+    if (BN_mod_mul(Z, F.get(), J.get(), p, ctx) != 1) return false;
+    return true;
 }
 
 // Returns true if compressed Edwards25519 point P is invalid OR has small order ([8]P == identity).
 bool is_small_order_or_invalid(std::span<const uint8_t, 32> bytes) noexcept {
+    const auto& params = ed25519_params();
+    if (!params.valid) {
+        return true;
+    }
     UniqueBnCtx ctx(BN_CTX_new());
     UniqueBn X(BN_new());
     UniqueBn Y(BN_new());
@@ -232,64 +268,101 @@ bool is_small_order_or_invalid(std::span<const uint8_t, 32> bytes) noexcept {
     if (!decompress_edwards_point(bytes, X.get(), Y.get(), ctx.get())) {
         return true;
     }
-    BN_one(Z.get());
+    if (BN_one(Z.get()) != 1) {
+        return true;
+    }
     // Compute [8]P by doubling 3 times.
     for (int i = 0; i < 3; ++i) {
-        edwards_projective_double(X.get(), Y.get(), Z.get(), ctx.get());
+        if (!edwards_projective_double(X.get(), Y.get(), Z.get(), ctx.get())) {
+            return true;
+        }
     }
     // Identity (0, 1) in projective coords: X == 0 and Y == Z (mod p).
-    const BIGNUM* p = ed25519_params().p.get();
-    BN_nnmod(X.get(), X.get(), p, ctx.get());
-    BN_nnmod(Y.get(), Y.get(), p, ctx.get());
-    BN_nnmod(Z.get(), Z.get(), p, ctx.get());
+    const BIGNUM* p = params.p.get();
+    if (BN_nnmod(X.get(), X.get(), p, ctx.get()) != 1 ||
+        BN_nnmod(Y.get(), Y.get(), p, ctx.get()) != 1 ||
+        BN_nnmod(Z.get(), Z.get(), p, ctx.get()) != 1) {
+        return true;
+    }
     return BN_is_zero(X.get()) && (BN_cmp(Y.get(), Z.get()) == 0);
 }
 
 bool is_canonical_scalar(std::span<const uint8_t, 32> s_le) {
+    const auto& params = ed25519_params();
+    if (!params.valid) return false;
     UniqueBn s(BN_lebin2bn(s_le.data(), 32, nullptr));
     if (!s) return false;
-    return BN_cmp(s.get(), ed25519_params().l_order.get()) < 0;
+    return BN_cmp(s.get(), params.l_order.get()) < 0;
 }
 
-struct ScopedCleanseVec {
-    std::vector<uint8_t>* vec = nullptr;
-    ~ScopedCleanseVec() {
-        if (vec && !vec->empty()) {
-            OPENSSL_cleanse(vec->data(), vec->size());
+struct ScopedCleanseBuf {
+    std::span<uint8_t, 32> buf;
+    bool active = true;
+    ~ScopedCleanseBuf() {
+        if (active) {
+            OPENSSL_cleanse(buf.data(), buf.size());
         }
     }
 };
 
+int base32_std_val_ci(char c) noexcept {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a';
+    if (c >= '2' && c <= '7') return (c - '2') + 26;
+    return -1;
+}
+
+int hex_lower_nibble(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
 Result<void, KeyParsingError> decode_base32_or_hex_into(std::string_view s,
                                                         std::span<uint8_t, 32> out,
-                                                        bool cleanse_temp) {
+                                                        bool cleanse_on_error) {
+    ScopedCleanseBuf guard{out, cleanse_on_error};
     if (s.size() == PublicKey::kLength * 2) {
-        auto decoded = hex_decode_lower(s);
-        if (decoded.is_err()) {
-            return Err(KeyParsingError{KeyParsingErrorKind::FailedToDecodeHex,
-                                       "failed to decode hex string"});
+        for (size_t i = 0; i < 32; ++i) {
+            int hi = hex_lower_nibble(s[i * 2]);
+            int lo = hex_lower_nibble(s[i * 2 + 1]);
+            if (hi < 0 || lo < 0) {
+                return Err(KeyParsingError{KeyParsingErrorKind::FailedToDecodeHex,
+                                           "failed to decode hex string"});
+            }
+            out[i] = static_cast<uint8_t>((hi << 4) | lo);
         }
-        ScopedCleanseVec guard{cleanse_temp ? &decoded.value() : nullptr};
-        if (decoded.value().size() != 32) {
-            return Err(KeyParsingError{KeyParsingErrorKind::InvalidLength, "invalid length"});
-        }
-        std::memcpy(out.data(), decoded.value().data(), 32);
+        guard.active = false;
         return Result<void, KeyParsingError>::ok();
     }
-    // Base32 unpadded (52 characters for 32 bytes).
+    // Base32 unpadded (52 characters for 32 bytes: 52*5 = 260 bits = 256 data + 4 zero pad bits).
     if (s.size() != 52) {
         return Err(KeyParsingError{KeyParsingErrorKind::InvalidLength, "invalid length"});
     }
-    auto decoded = base32_decode_nopad_ci(s);
-    if (decoded.is_err()) {
+    uint32_t buffer = 0;
+    int bits = 0;
+    size_t idx = 0;
+    for (char c : s) {
+        int val = base32_std_val_ci(c);
+        if (val < 0) {
+            return Err(KeyParsingError{KeyParsingErrorKind::FailedToDecodeBase32,
+                                       "failed to decode base32 string"});
+        }
+        buffer = (buffer << 5) | static_cast<uint32_t>(val);
+        bits += 5;
+        if (bits >= 8) {
+            bits -= 8;
+            if (idx >= 32) {
+                return Err(KeyParsingError{KeyParsingErrorKind::InvalidLength, "invalid length"});
+            }
+            out[idx++] = static_cast<uint8_t>((buffer >> bits) & 0xFFU);
+        }
+    }
+    if (idx != 32 || (bits > 0 && (buffer & ((uint32_t{1} << bits) - 1)) != 0)) {
         return Err(KeyParsingError{KeyParsingErrorKind::FailedToDecodeBase32,
                                    "failed to decode base32 string"});
     }
-    ScopedCleanseVec guard{cleanse_temp ? &decoded.value() : nullptr};
-    if (decoded.value().size() != 32) {
-        return Err(KeyParsingError{KeyParsingErrorKind::InvalidLength, "invalid length"});
-    }
-    std::memcpy(out.data(), decoded.value().data(), 32);
+    guard.active = false;
     return Result<void, KeyParsingError>::ok();
 }
 
@@ -508,12 +581,14 @@ Result<SecretKey, KeyParsingError> SecretKey::try_from(std::span<const uint8_t> 
 }
 
 Result<SecretKey, KeyParsingError> SecretKey::from_str(std::string_view s) {
-    SecretKey key;
-    auto res = decode_base32_or_hex_into(s, key.seed_, /*cleanse_temp=*/true);
+    std::array<uint8_t, kLength> seed{};
+    ScopedCleanseBuf guard{seed, true};
+    auto res = decode_base32_or_hex_into(s, seed, /*cleanse_on_error=*/true);
     if (res.is_err()) {
-        key.zeroize();
         return Err(std::move(res).error());
     }
+    SecretKey key;
+    std::memcpy(key.seed_.data(), seed.data(), kLength);
     return key;
 }
 

@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -226,19 +227,19 @@ TEST(PkarrAndWireTest, DnsWireRejectsForwardPointersSizeCapAndForbiddenLabelChar
 
     // 2. Valid multi-hop backward pointer chain succeeds (RR2 -> RR1 suffix).
     // Header (12B), RR1 name at 12: [1,'a', 3,'c','o','m', 0] (7B; 'com' at offset 14),
-    // RR1 hdr (10B) + RDLEN=0 => RR2 at offset 29: [1,'b', 0xC0, 0x0E] -> "b.com",
-    // RR3 at offset 43: [1,'c', 0xC0, 0x1D] -> "c.b.com".
+    // RR1 hdr (10B) + RDLEN=1 [0x00] (1B) => RR2 at offset 30 (0x1E): [1,'b', 0xC0, 0x0E] -> "b.com",
+    // RR3 at offset 45: [1,'c', 0xC0, 0x1E] -> "c.b.com".
     std::vector<uint8_t> multi_hop = {
         0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
         // RR1 (offset 12): "a.com" TXT ""
         0x01, 'a', 0x03, 'c', 'o', 'm', 0x00,
-        0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x00,
-        // RR2 (offset 29): "b" + ptr(14 = "com")
+        0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x01, 0x00,
+        // RR2 (offset 30): "b" + ptr(14 = "com")
         0x01, 'b', 0xC0, 0x0E,
-        0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x00,
-        // RR3 (offset 43): "c" + ptr(29 = "b.com")
-        0x01, 'c', 0xC0, 0x1D,
-        0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x00,
+        0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x01, 0x00,
+        // RR3 (offset 45): "c" + ptr(30 = "b.com")
+        0x01, 'c', 0xC0, 0x1E,
+        0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x01, 0x00,
     };
     auto hop_res = decode_dns_packet(multi_hop);
     ASSERT_TRUE(hop_res.is_ok()) << hop_res.error().message;
@@ -271,6 +272,108 @@ TEST(PkarrAndWireTest, DnsWireRejectsForwardPointersSizeCapAndForbiddenLabelChar
     auto nul_res = decode_dns_packet(nul_in_label);
     ASSERT_TRUE(nul_res.is_err());
     EXPECT_EQ(nul_res.error().kind, DnsWireErrorKind::InvalidName);
+}
+
+TEST(PkarrAndWireTest, WireHardeningUtf8FramingHeaderTrailingAndPkarrChecks) {
+    // ASTRA6-BASE-11: multi-byte UTF-8 split across 255B TXT chunk boundary decodes cleanly.
+    std::string split_utf8(254, 'a');
+    split_utf8 += "\xC3\xA9";  // 'é' spans byte 254..255 across chunks.
+    auto enc_split = encode_dns_txt_reply("test.example", {split_utf8}, 30);
+    ASSERT_TRUE(enc_split.is_ok()) << enc_split.error().message;
+    auto dec_split = decode_dns_packet(enc_split.value());
+    ASSERT_TRUE(dec_split.is_ok()) << dec_split.error().message;
+    ASSERT_EQ(dec_split.value().txt_answers.size(), 1u);
+    EXPECT_EQ(dec_split.value().txt_answers[0].joined_text(), split_utf8);
+
+    // Invalid UTF-8 and NUL in encode_dns_txt_reply name rejected.
+    EXPECT_TRUE(encode_dns_txt_reply(std::string_view("a\0b", 3), {"x"}, 30).is_err());
+    EXPECT_TRUE(encode_dns_txt_reply("\xFF\xFE", {"x"}, 30).is_err());
+
+    // ASTRA6-BASE-12: rdlen == 0 rejected in Answer, Authority, Additional; bad framing in
+    // Authority/non-IN TXT rejected.
+    auto make_rr_pkt = [](uint16_t an, uint16_t ns, uint16_t ar, uint16_t rr_class,
+                          const std::vector<uint8_t>& rdata) {
+        std::vector<uint8_t> pkt = {
+            0x00, 0x00, 0x80, 0x00,
+            0x00, 0x00,
+            static_cast<uint8_t>(an >> 8), static_cast<uint8_t>(an & 0xFF),
+            static_cast<uint8_t>(ns >> 8), static_cast<uint8_t>(ns & 0xFF),
+            static_cast<uint8_t>(ar >> 8), static_cast<uint8_t>(ar & 0xFF),
+            0x01, 'a', 0x00,
+            0x00, 0x10,
+            static_cast<uint8_t>(rr_class >> 8), static_cast<uint8_t>(rr_class & 0xFF),
+            0x00, 0x00, 0x00, 0x1E,
+            static_cast<uint8_t>(rdata.size() >> 8), static_cast<uint8_t>(rdata.size() & 0xFF),
+        };
+        pkt.insert(pkt.end(), rdata.begin(), rdata.end());
+        return pkt;
+    };
+    EXPECT_TRUE(decode_dns_packet(make_rr_pkt(1, 0, 0, kDnsClassIn, {})).is_err());
+    EXPECT_TRUE(decode_dns_packet(make_rr_pkt(0, 1, 0, kDnsClassIn, {})).is_err());
+    EXPECT_TRUE(decode_dns_packet(make_rr_pkt(0, 0, 1, kDnsClassIn, {})).is_err());
+    EXPECT_TRUE(decode_dns_packet(make_rr_pkt(0, 1, 0, kDnsClassIn, {0x05, 'a'})).is_err());
+    EXPECT_TRUE(decode_dns_packet(make_rr_pkt(1, 0, 0, 3, {0x05, 'a'})).is_err());  // CH class
+
+    // ASTRA6-BASE-13: trailing bytes rejected.
+    std::vector<uint8_t> with_trailing(13, 0);
+    with_trailing[2] = 0x80;
+    auto trail_res = decode_dns_packet(with_trailing);
+    ASSERT_TRUE(trail_res.is_err());
+    EXPECT_EQ(trail_res.error().kind, DnsWireErrorKind::TrailingBytes);
+
+    // ASTRA6-BASE-15: huge TXT value rejected with PacketTooLarge before allocating RDATA.
+    auto huge_txt = encode_dns_txt_reply("a.example", {std::string(70000, 'x')}, 30);
+    ASSERT_TRUE(huge_txt.is_err());
+    EXPECT_EQ(huge_txt.error().kind, DnsWireErrorKind::PacketTooLarge);
+
+    // VERIFY-BASE-1: QR=1, OPCODE=0, TC=0, RCODE=0 required; AA/RD/RA/AD/CD allowed.
+    for (uint16_t bad_flags : {uint16_t{0x0000}, uint16_t{0x8800}, uint16_t{0x8200},
+                               uint16_t{0x8003}}) {
+        std::vector<uint8_t> hdr(12, 0);
+        hdr[2] = static_cast<uint8_t>(bad_flags >> 8);
+        hdr[3] = static_cast<uint8_t>(bad_flags & 0xFF);
+        auto res = decode_dns_packet(hdr);
+        ASSERT_TRUE(res.is_err()) << std::hex << bad_flags;
+        EXPECT_EQ(res.error().kind, DnsWireErrorKind::InvalidHeader);
+    }
+    {
+        std::vector<uint8_t> hdr(12, 0);
+        // QR=1 | AA | RD | RA | AD | CD (0x85B0)
+        hdr[2] = 0x85;
+        hdr[3] = 0xB0;
+        EXPECT_TRUE(decode_dns_packet(hdr).is_ok());
+    }
+
+    // ASTRA6-BASE-14: case-insensitive _iroh / origin / name normalization.
+    auto sk = SecretKey::generate();
+    std::string origin = sk.public_key().to_z32();
+    std::string upper_origin = origin;
+    for (char& c : upper_origin) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    EXPECT_EQ(normalize_pkarr_name(upper_origin, "_IROH." + upper_origin), "_iroh." + origin);
+
+    // ASTRA6-BASE-16: reject timestamps > INT64_MAX.
+    const uint64_t over_max = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1;
+    EXPECT_TRUE(SignedPacket::from_txt_strings(sk, "_iroh", {"relay=https://a.example/"}, 30,
+                                               Timestamp::from_micros(over_max))
+                    .is_err());
+    auto good_pkt = SignedPacket::from_txt_strings(sk, "_iroh", {"relay=https://a.example/"}, 30,
+                                                   Timestamp::from_micros(1234))
+                        .value();
+    auto bad_parts = SignedPacket::from_parts_unchecked(
+        good_pkt.public_key().as_bytes(), good_pkt.signature().to_bytes(),
+        Timestamp::from_micros(over_max), good_pkt.encoded_packet());
+    ASSERT_TRUE(bad_parts.is_err());
+    EXPECT_EQ(bad_parts.error().kind, SignedPacketVerifyErrorKind::InvalidTimestamp);
+
+    // ASTRA6-BASE-18: out-of-zone TXT records skipped in all_txt_records().
+    auto foreign_dns = encode_dns_txt_reply("_iroh.otherzone.example", {"k=v"}, 30).value();
+    auto foreign_pkt = SignedPacket::from_parts_unchecked(
+                           good_pkt.public_key().as_bytes(), good_pkt.signature().to_bytes(),
+                           Timestamp::from_micros(1234), foreign_dns)
+                           .value();
+    EXPECT_TRUE(foreign_pkt.all_txt_records().empty());
 }
 
 }  // namespace

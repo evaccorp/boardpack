@@ -86,7 +86,12 @@ public:
     auto map(Fn&& fn) const& -> Result<std::invoke_result_t<Fn, const T&>, E> {
         using U = std::invoke_result_t<Fn, const T&>;
         if (is_ok()) {
-            return Result<U, E>::ok(std::forward<Fn>(fn)(value()));
+            if constexpr (std::is_void_v<U>) {
+                std::forward<Fn>(fn)(value());
+                return Result<void, E>::ok();
+            } else {
+                return Result<U, E>::ok(std::forward<Fn>(fn)(value()));
+            }
         }
         return Result<U, E>::err(error());
     }

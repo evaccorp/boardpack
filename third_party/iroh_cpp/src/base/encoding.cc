@@ -1,5 +1,7 @@
 #include "iroh/base/encoding.hpp"
 
+#include <openssl/crypto.h>
+
 #include <array>
 #include <cctype>
 
@@ -60,6 +62,9 @@ Result<std::vector<uint8_t>, EncodingError> decode_5bit(std::string_view input,
         }
         int8_t val = table[uc];
         if (val < 0) {
+            if (!out.empty()) {
+                OPENSSL_cleanse(out.data(), out.size());
+            }
             return Err(
                 EncodingError{EncodingErrorKind::InvalidCharacter, "invalid base32 character"});
         }
@@ -73,6 +78,9 @@ Result<std::vector<uint8_t>, EncodingError> decode_5bit(std::string_view input,
     if (bits > 0) {
         uint32_t mask = (uint32_t{1} << bits) - 1;
         if ((buffer & mask) != 0) {
+            if (!out.empty()) {
+                OPENSSL_cleanse(out.data(), out.size());
+            }
             return Err(EncodingError{EncodingErrorKind::NonZeroTrailingBits,
                                      "non-zero trailing bits in base32"});
         }
@@ -229,6 +237,9 @@ Result<std::vector<uint8_t>, EncodingError> hex_decode_lower(std::string_view in
         int hi = nibble(input[i]);
         int lo = nibble(input[i + 1]);
         if (hi < 0 || lo < 0) {
+            if (!out.empty()) {
+                OPENSSL_cleanse(out.data(), out.size());
+            }
             return Err(
                 EncodingError{EncodingErrorKind::InvalidCharacter, "invalid lowercase hex char"});
         }

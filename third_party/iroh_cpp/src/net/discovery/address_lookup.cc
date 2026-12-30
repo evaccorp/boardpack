@@ -10,6 +10,7 @@ void ResolveHandle::cancel() {
     if (state_->cancelled.compare_exchange_strong(expected, true)) {
         if (state_->on_cancel) {
             auto fn = std::move(state_->on_cancel);
+            state_->on_cancel = nullptr;
             fn();
         }
     }
@@ -39,13 +40,15 @@ void AddressLookupServices::set_addr_filter(dns::AddrFilter filter) {
 }
 
 void AddressLookupServices::publish(const dns::EndpointData& data) {
-    if (addr_filter_.has_value()) {
-        auto filtered = data.apply_filter(*addr_filter_);
-        for (const auto& svc : services_) {
+    auto services_snapshot = services_;
+    auto filter_snapshot = addr_filter_;
+    if (filter_snapshot.has_value()) {
+        auto filtered = data.apply_filter(*filter_snapshot);
+        for (const auto& svc : services_snapshot) {
             svc->publish(filtered);
         }
     } else {
-        for (const auto& svc : services_) {
+        for (const auto& svc : services_snapshot) {
             svc->publish(data);
         }
     }
@@ -128,6 +131,14 @@ ResolveHandle AddressLookupServices::resolve(
     // Snapshot services so reentrant mutations or destruction during synchronous resolve are safe.
     auto services_snapshot = services_;
 
+    // Pre-register in active_resolves BEFORE fan-out so ~AddressLookupServices() triggered
+    // reentrantly inside a child resolve() finds and cancels this operation.
+    if (own_state->alive) {
+        own_state->active_resolves.emplace(
+            state->resolve_id,
+            ActiveResolve{ResolveHandle(state->handle_state), state});
+    }
+
     // Reserve `remaining = 1` sentinel during fan-out so synchronous resolvers don't finalize early.
     state->remaining = 1;
     bool any_started = false;
@@ -180,16 +191,29 @@ ResolveHandle AddressLookupServices::resolve(
                 state->child_handles.push_back(std::move(child));
             }
         }
+        if (!own_state->alive || state->handle_state->cancelled.load()) {
+            auto children = std::move(state->child_handles);
+            state->child_handles.clear();
+            for (auto& h : children) {
+                h.cancel();
+            }
+            break;
+        }
     }
 
     (void)any_started;
     state->remaining--;  // Release sentinel.
     try_finish(state);
 
-    if (!state->finished && !state->handle_state->cancelled.load() && own_state->alive) {
-        own_state->active_resolves.emplace(
-            state->resolve_id,
-            ActiveResolve{ResolveHandle(state->handle_state), state});
+    if (!own_state->alive || state->handle_state->cancelled.load()) {
+        own_state->active_resolves.erase(state->resolve_id);
+        auto children = std::move(state->child_handles);
+        state->child_handles.clear();
+        for (auto& h : children) {
+            h.cancel();
+        }
+    } else if (state->finished) {
+        own_state->active_resolves.erase(state->resolve_id);
     }
 
     return ResolveHandle(state->handle_state);

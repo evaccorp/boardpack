@@ -111,6 +111,10 @@ void to_json(nlohmann::json& j, const RelayUrl& url);
 /// Percent-encodes a query parameter value per WHATWG form-urlencoded / RFC 3986.
 [[nodiscard]] std::string percent_encode_query_component(std::string_view value);
 
+/// Returns true if `host` matches the WHATWG URL "ends in a number" check
+/// (ignoring at most one trailing '.': final label is all ASCII digits or 0x/0X hex).
+[[nodiscard]] bool host_ends_in_number(std::string_view host) noexcept;
+
 }  // namespace iroh::base
 
 namespace std {

@@ -64,7 +64,7 @@ private:
 };
 
 /// Strict, bounds-checked Postcard v1.x binary decoder.
-/// Guarantees no panics, OOMs, or UB on arbitrary/malformed byte inputs.
+/// Guarantees no panics, amplification OOMs, or UB on arbitrary/malformed byte inputs.
 class PostcardDecoder {
 public:
     explicit PostcardDecoder(std::span<const uint8_t> input) : buf_(input) {}

@@ -48,6 +48,13 @@ std::string to_ascii_lower(std::string_view s) {
 }
 
 Result<std::vector<std::string_view>, DnsWireError> split_dns_labels(std::string_view name) {
+    if (name.find('\0') != std::string_view::npos) {
+        return Err(DnsWireError{DnsWireErrorKind::InvalidName, "NUL byte in DNS name"});
+    }
+    if (!base::is_valid_utf8(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(name.data()), name.size()))) {
+        return Err(DnsWireError{DnsWireErrorKind::InvalidUtf8, "invalid UTF-8 in DNS name"});
+    }
     if (!name.empty() && name.back() == '.') {
         name.remove_suffix(1);
     }
@@ -227,33 +234,42 @@ Result<std::vector<uint8_t>, DnsWireError> encode_dns_txt_reply(
         auto w = write_compressed_name(labels, out, compression_table);
         if (w.is_err()) return Err(std::move(w).error());
 
+        // Pre-check TXT RDATA size and 1000-byte packet budget before allocating/copying.
+        if (val.size() > 65535u) {
+            return Err(DnsWireError{DnsWireErrorKind::PacketTooLarge, "TXT RDATA too large"});
+        }
+        size_t rdata_len = 1;
+        if (!val.empty()) {
+            const size_t num_chunks = (val.size() + 254u) / 255u;
+            if (val.size() > 65535u - num_chunks) {
+                return Err(DnsWireError{DnsWireErrorKind::PacketTooLarge, "TXT RDATA too large"});
+            }
+            rdata_len = val.size() + num_chunks;
+        }
+        // Account for 10B RR header + rdata_len bytes.
+        if (out.size() > kMaxDnsPacketSize || 10u > kMaxDnsPacketSize - out.size() ||
+            rdata_len > kMaxDnsPacketSize - out.size() - 10u) {
+            return Err(DnsWireError{DnsWireErrorKind::PacketTooLarge,
+                                    "DNS packet exceeds 1000-byte Pkarr limit"});
+        }
+
         put_u16_be(out, kDnsTypeTxt);
         put_u16_be(out, kDnsClassIn);
         put_u32_be(out, ttl);
+        put_u16_be(out, static_cast<uint16_t>(rdata_len));
 
-        // Encode TXT RDATA as 1 or more <=255-byte character-strings.
-        std::vector<uint8_t> rdata;
+        // Encode TXT RDATA directly as 1 or more <=255-byte character-strings.
         if (val.empty()) {
-            rdata.push_back(0);
+            out.push_back(0);
         } else {
             size_t off = 0;
             while (off < val.size()) {
                 size_t chunk_len = std::min<size_t>(255, val.size() - off);
-                rdata.push_back(static_cast<uint8_t>(chunk_len));
-                rdata.insert(rdata.end(), reinterpret_cast<const uint8_t*>(val.data() + off),
-                             reinterpret_cast<const uint8_t*>(val.data() + off + chunk_len));
+                out.push_back(static_cast<uint8_t>(chunk_len));
+                out.insert(out.end(), reinterpret_cast<const uint8_t*>(val.data() + off),
+                           reinterpret_cast<const uint8_t*>(val.data() + off + chunk_len));
                 off += chunk_len;
             }
-        }
-        if (rdata.size() > 65535u) {
-            return Err(DnsWireError{DnsWireErrorKind::PacketTooLarge, "TXT RDATA too large"});
-        }
-        put_u16_be(out, static_cast<uint16_t>(rdata.size()));
-        out.insert(out.end(), rdata.begin(), rdata.end());
-
-        if (out.size() > kMaxDnsPacketSize) {
-            return Err(DnsWireError{DnsWireErrorKind::PacketTooLarge,
-                                    "DNS packet exceeds 1000-byte Pkarr limit"});
         }
     }
 
@@ -277,6 +293,14 @@ Result<DnsPacket, DnsWireError> decode_dns_packet(std::span<const uint8_t> bytes
     read_u16_be(bytes, pos, ancount);
     read_u16_be(bytes, pos, nscount);
     read_u16_be(bytes, pos, arcount);
+
+    // Require QR=1 (response), OPCODE=0 (standard query), TC=0 (not truncated), RCODE=0 (NOERROR).
+    // AA, RD, RA, AD, CD remain permitted.
+    if ((pkt.flags & 0x8000u) == 0 || (pkt.flags & 0x7800u) != 0 ||
+        (pkt.flags & 0x0200u) != 0 || (pkt.flags & 0x000Fu) != 0) {
+        return Err(DnsWireError{DnsWireErrorKind::InvalidHeader,
+                                "DNS packet header must have QR=1, OPCODE=0, TC=0, RCODE=0"});
+    }
 
     // Parse Question section
     for (uint16_t i = 0; i < qdcount; ++i) {
@@ -304,10 +328,20 @@ Result<DnsPacket, DnsWireError> decode_dns_packet(std::span<const uint8_t> bytes
         auto rdata = bytes.subspan(pos, rdlen);
         pos += rdlen;
 
-        if (collect_txt && rr_type == kDnsTypeTxt && rr_class == kDnsClassIn) {
+        if (rr_type == kDnsTypeTxt) {
+            // RFC 1035 §3.3.14: TXT RDATA must contain at least one character-string (>= 1 byte).
+            // Validating framing across all sections and classes prevents smuggling or dual
+            // empty-TXT wire representations.
+            if (rdlen == 0) {
+                return Err(DnsWireError{DnsWireErrorKind::InvalidTxtRdata,
+                                        "TXT RDATA must be at least 1 byte"});
+            }
+            const bool keep_record = collect_txt && rr_class == kDnsClassIn;
             DnsTxtRecord rec;
-            rec.name = std::move(name).value();
-            rec.ttl = ttl;
+            if (keep_record) {
+                rec.name = std::move(name).value();
+                rec.ttl = ttl;
+            }
             size_t rpos = 0;
             while (rpos < rdata.size()) {
                 uint8_t slen = rdata[rpos++];
@@ -315,15 +349,23 @@ Result<DnsPacket, DnsWireError> decode_dns_packet(std::span<const uint8_t> bytes
                     return Err(DnsWireError{DnsWireErrorKind::InvalidTxtRdata,
                                             "TXT character-string extends past RDLENGTH"});
                 }
-                auto chunk = rdata.subspan(rpos, slen);
-                if (!base::is_valid_utf8(chunk)) {
+                if (keep_record) {
+                    auto chunk = rdata.subspan(rpos, slen);
+                    rec.chunks.emplace_back(reinterpret_cast<const char*>(chunk.data()),
+                                            chunk.size());
+                }
+                rpos += slen;
+            }
+            if (keep_record) {
+                // Validate UTF-8 on concatenated TXT chunks (not per-255B chunk boundary).
+                const std::string joined = rec.joined_text();
+                if (!base::is_valid_utf8(std::span<const uint8_t>(
+                        reinterpret_cast<const uint8_t*>(joined.data()), joined.size()))) {
                     return Err(
                         DnsWireError{DnsWireErrorKind::InvalidUtf8, "invalid UTF-8 in TXT record"});
                 }
-                rec.chunks.emplace_back(reinterpret_cast<const char*>(chunk.data()), chunk.size());
-                rpos += slen;
+                pkt.txt_answers.push_back(std::move(rec));
             }
-            pkt.txt_answers.push_back(std::move(rec));
         }
         return Result<void, DnsWireError>::ok();
     };
@@ -339,6 +381,11 @@ Result<DnsPacket, DnsWireError> decode_dns_packet(std::span<const uint8_t> bytes
     for (uint16_t i = 0; i < arcount; ++i) {
         auto r = parse_rr(false);
         if (r.is_err()) return Err(std::move(r).error());
+    }
+
+    if (pos != bytes.size()) {
+        return Err(DnsWireError{DnsWireErrorKind::TrailingBytes,
+                                "trailing bytes after DNS packet sections"});
     }
 
     return pkt;

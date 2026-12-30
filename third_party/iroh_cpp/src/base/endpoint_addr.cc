@@ -84,6 +84,75 @@ std::string Ipv4Addr::to_string() const {
            std::to_string(octets[2]) + "." + std::to_string(octets[3]);
 }
 
+bool is_disallowed_ipv4(const Ipv4Addr& ip) noexcept {
+    const uint8_t a = ip.octets[0];
+    const uint8_t b = ip.octets[1];
+    const uint8_t c = ip.octets[2];
+    if (a == 0) return true;                                  // 0.0.0.0/8
+    if (a == 10) return true;                                 // 10.0.0.0/8
+    if (a == 100 && (b & 0xC0u) == 64) return true;           // 100.64.0.0/10
+    if (a == 127) return true;                                // 127.0.0.0/8
+    if (a == 169 && b == 254) return true;                    // 169.254.0.0/16
+    if (a == 172 && (b & 0xF0u) == 16) return true;           // 172.16.0.0/12
+    if (a == 192 && b == 0 && c == 0) return true;            // 192.0.0.0/24
+    if (a == 192 && b == 0 && c == 2) return true;            // 192.0.2.0/24
+    if (a == 192 && b == 168) return true;                    // 192.168.0.0/16
+    if (a == 198 && (b == 18 || b == 19)) return true;        // 198.18.0.0/15
+    if (a == 198 && b == 51 && c == 100) return true;         // 198.51.100.0/24
+    if (a == 203 && b == 0 && c == 113) return true;          // 203.0.113.0/24
+    if (a >= 224) return true;                                // 224.0.0.0/4..255.255.255.255
+    return false;
+}
+
+bool is_disallowed_ipv6(const Ipv6Addr& ip) noexcept {
+    const auto& b = ip.octets;
+    const bool zero_0_7 = b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 &&
+                          b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0;
+    const bool zero_8_9 = b[8] == 0 && b[9] == 0;
+    const bool zero_10_11 = b[10] == 0 && b[11] == 0;
+
+    // ::/96 (includes ::, ::1, deprecated IPv4-compatible)
+    if (zero_0_7 && zero_8_9 && zero_10_11) return true;
+    // ::ffff:0:0/96 (IPv4-mapped)
+    if (zero_0_7 && zero_8_9 && b[10] == 0xFFu && b[11] == 0xFFu) {
+        return is_disallowed_ipv4(Ipv4Addr{{b[12], b[13], b[14], b[15]}});
+    }
+    // ::ffff:0:0:0/96 (RFC 6890 non-global IPv4-translated)
+    if (zero_0_7 && b[8] == 0xFFu && b[9] == 0xFFu && zero_10_11) return true;
+    // 64:ff9b::/96 (NAT64 well-known prefix)
+    if (b[0] == 0x00u && b[1] == 0x64u && b[2] == 0xFFu && b[3] == 0x9Bu &&
+        b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 && zero_8_9 && zero_10_11) {
+        return is_disallowed_ipv4(Ipv4Addr{{b[12], b[13], b[14], b[15]}});
+    }
+    // 64:ff9b:1::/48 (NAT64 local-use)
+    if (b[0] == 0x00u && b[1] == 0x64u && b[2] == 0xFFu && b[3] == 0x9Bu &&
+        b[4] == 0x00u && b[5] == 0x01u) {
+        return true;
+    }
+    // 100::/64 (discard-only)
+    if (b[0] == 0x01u && b[1] == 0x00u && b[2] == 0 && b[3] == 0 &&
+        b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0) {
+        return true;
+    }
+    // 2001::/32 (Teredo)
+    if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x00u && b[3] == 0x00u) return true;
+    // 2001:db8::/32 (documentation)
+    if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x0Du && b[3] == 0xB8u) return true;
+    // 2002::/16 (6to4)
+    if (b[0] == 0x20u && b[1] == 0x02u) {
+        return is_disallowed_ipv4(Ipv4Addr{{b[2], b[3], b[4], b[5]}});
+    }
+    // fc00::/7 (ULA)
+    if ((b[0] & 0xFEu) == 0xFCu) return true;
+    // fe80::/10 (link-local)
+    if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return true;
+    // fec0::/10 (deprecated site-local)
+    if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0xC0u) return true;
+    // ff00::/8 (multicast)
+    if (b[0] == 0xFFu) return true;
+    return false;
+}
+
 // --- Ipv6Addr ---
 
 Result<Ipv6Addr, Error> Ipv6Addr::parse(std::string_view s) {
@@ -307,7 +376,7 @@ Result<CustomAddr, CustomAddrParseError> CustomAddr::from_str(std::string_view s
     }
     std::string_view id_str = s.substr(0, sep);
     std::string_view data_str = s.substr(sep + 1);
-    if (id_str.empty() || id_str.size() > 16) {
+    if (id_str.empty() || id_str.size() > 16 || (id_str.size() > 1 && id_str[0] == '0')) {
         return Err(CustomAddrParseError{CustomAddrParseErrorKind::InvalidId, "invalid id"});
     }
     uint64_t id = 0;
@@ -317,8 +386,6 @@ Result<CustomAddr, CustomAddrParseError> CustomAddr::from_str(std::string_view s
             d = static_cast<uint64_t>(c - '0');
         } else if (c >= 'a' && c <= 'f') {
             d = static_cast<uint64_t>(c - 'a' + 10);
-        } else if (c >= 'A' && c <= 'F') {
-            d = static_cast<uint64_t>(c - 'A' + 10);
         } else {
             return Err(CustomAddrParseError{CustomAddrParseErrorKind::InvalidId, "invalid id"});
         }

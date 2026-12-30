@@ -64,6 +64,7 @@ enum class SignedPacketVerifyErrorKind {
     SignatureError,
     DnsError,
     InvalidKey,
+    InvalidTimestamp,
 };
 
 struct SignedPacketVerifyError {

@@ -278,6 +278,11 @@ TEST(KeyTest, SmallOrderDetectionAndCanonicalPointValidation) {
 
     // SecretKey::from_str rejects malformed keys cleanly and move-ctor zeroizes source.
     EXPECT_TRUE(SecretKey::from_str("not-a-valid-key").is_err());
+    // ASTRA6-BASE-5: invalid hex, invalid base32, and non-zero trailing base32 bits.
+    EXPECT_TRUE(SecretKey::from_str(std::string(64, 'g')).is_err());
+    EXPECT_TRUE(SecretKey::from_str(std::string(64, 'A')).is_err());  // uppercase hex rejected
+    EXPECT_TRUE(SecretKey::from_str(std::string(52, '0')).is_err());  // invalid base32 char
+    EXPECT_TRUE(SecretKey::from_str(std::string(51, 'A') + "B").is_err());  // non-zero pad bits
     SecretKey sk1 = SecretKey::generate();
     const auto orig_seed = sk1.to_bytes();
     SecretKey sk2(std::move(sk1));

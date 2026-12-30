@@ -1,6 +1,19 @@
 #include "iroh/dns/attrs.hpp"
 
+#include <string>
+
 namespace iroh::dns {
+namespace {
+
+std::string ascii_lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+}  // namespace
 
 std::string_view iroh_attr_to_str(IrohAttr attr) noexcept {
     switch (attr) {
@@ -26,15 +39,16 @@ Result<base::EndpointId, ParseError> endpoint_id_from_txt_name(std::string_view 
     if (dot1 == std::string_view::npos) {
         return Err(ParseError{ParseErrorKind::NumLabels, "Expected at least 2 labels in DNS name"});
     }
-    std::string_view label0 = name.substr(0, dot1);
-    if (label0 != kIrohTxtName) {
+    std::string label0_lower = ascii_lower(name.substr(0, dot1));
+    if (label0_lower != kIrohTxtName) {
         return Err(ParseError{ParseErrorKind::NotAnIrohRecord,
-                              "Record is not an '_iroh' record, got: " + std::string(label0)});
+                              "Record is not an '_iroh' record, got: " + label0_lower});
     }
     std::string_view rest = name.substr(dot1 + 1);
     size_t dot2 = rest.find('.');
-    std::string_view label1 = (dot2 == std::string_view::npos) ? rest : rest.substr(0, dot2);
-    auto id = base::EndpointId::from_z32(label1);
+    std::string label1_lower =
+        ascii_lower((dot2 == std::string_view::npos) ? rest : rest.substr(0, dot2));
+    auto id = base::EndpointId::from_z32(label1_lower);
     if (id.is_err()) {
         return Err(ParseError{ParseErrorKind::DecodingError, id.error().message});
     }
@@ -102,6 +116,10 @@ Result<SignedPacket, EncodingError> TxtAttrs::to_pkarr_signed_packet(
     const base::SecretKey& secret_key,
     uint32_t ttl,
     std::optional<Timestamp> timestamp_override) const {
+    if (endpoint_id_ != secret_key.public_key()) {
+        return Err(EncodingError{EncodingErrorKind::FailedBuildingPacket,
+                                 "endpoint_id does not match secret_key public key"});
+    }
     auto pkt = SignedPacket::from_txt_strings(secret_key, kIrohTxtName, to_txt_strings(), ttl,
                                               timestamp_override);
     if (pkt.is_err()) {

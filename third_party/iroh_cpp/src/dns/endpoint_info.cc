@@ -55,7 +55,7 @@ AddrFilter AddrFilter::ip_only() {
     return AddrFilter([](const std::vector<base::TransportAddr>& addrs) {
         std::vector<base::TransportAddr> out;
         for (const auto& a : addrs) {
-            if (!a.is_relay()) out.push_back(a);
+            if (a.is_ip()) out.push_back(a);
         }
         return out;
     });

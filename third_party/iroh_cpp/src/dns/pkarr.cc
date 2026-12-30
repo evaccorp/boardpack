@@ -4,12 +4,23 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <sstream>
 
 namespace iroh::dns {
 namespace {
 
+constexpr uint64_t kMaxBep44Timestamp = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+
 std::atomic<uint64_t> g_last_timestamp{0};
+
+std::string ascii_lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
 
 }  // namespace
 
@@ -17,11 +28,13 @@ std::atomic<uint64_t> g_last_timestamp{0};
 
 Timestamp Timestamp::now() noexcept {
     auto dur = std::chrono::system_clock::now().time_since_epoch();
+    auto count = std::chrono::duration_cast<std::chrono::microseconds>(dur).count();
     uint64_t micros =
-        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(dur).count());
+        (count < 0) ? 0u : std::min<uint64_t>(static_cast<uint64_t>(count), kMaxBep44Timestamp);
     uint64_t last = g_last_timestamp.load(std::memory_order_relaxed);
     while (true) {
-        uint64_t next = std::max(micros, last + 1);
+        uint64_t bumped = (last >= kMaxBep44Timestamp) ? kMaxBep44Timestamp : (last + 1);
+        uint64_t next = std::max(micros, bumped);
         if (g_last_timestamp.compare_exchange_weak(last, next, std::memory_order_relaxed,
                                                    std::memory_order_relaxed)) {
             return Timestamp(next);
@@ -62,17 +75,20 @@ std::string normalize_pkarr_name(std::string_view origin, std::string_view name)
     if (!name.empty() && name.back() == '.') {
         name.remove_suffix(1);
     }
+    std::string origin_lower = ascii_lower(origin);
+    std::string name_lower = ascii_lower(name);
     // Extract last label.
-    size_t last_dot = name.rfind('.');
+    size_t last_dot = name_lower.rfind('.');
     std::string_view last =
-        (last_dot == std::string_view::npos) ? name : name.substr(last_dot + 1);
-    if (last == origin) {
-        return std::string(name);
+        (last_dot == std::string::npos) ? std::string_view(name_lower)
+                                        : std::string_view(name_lower).substr(last_dot + 1);
+    if (last == origin_lower) {
+        return name_lower;
     }
     if (last == "@" || last.empty()) {
-        return std::string(origin);
+        return origin_lower;
     }
-    return std::string(name) + "." + std::string(origin);
+    return name_lower + "." + origin_lower;
 }
 
 // --- SignedPacket ---
@@ -103,6 +119,10 @@ Result<SignedPacket, SignedPacketBuildError> SignedPacket::from_txt_strings(
     }
 
     const Timestamp ts = timestamp_override.value_or(Timestamp::now());
+    if (ts.as_micros() > kMaxBep44Timestamp) {
+        return Err(SignedPacketBuildError{SignedPacketBuildErrorKind::DnsError,
+                                          "timestamp exceeds BEP-44 INT64_MAX"});
+    }
     const auto msg = bep44_signable(ts.as_micros(), encoded_packet);
     const base::Signature sig = secret_key.sign(msg);
 
@@ -139,6 +159,10 @@ Result<SignedPacket, SignedPacketVerifyError> SignedPacket::from_bytes(
         base::Signature::from_bytes(std::span<const uint8_t, 64>(bytes.data() + 32, 64));
     const Timestamp ts =
         Timestamp::from_be_bytes(std::span<const uint8_t, 8>(bytes.data() + 96, 8));
+    if (ts.as_micros() > kMaxBep44Timestamp) {
+        return Err(SignedPacketVerifyError{SignedPacketVerifyErrorKind::InvalidTimestamp,
+                                           "timestamp exceeds BEP-44 INT64_MAX"});
+    }
     const auto encoded_dns = bytes.subspan(kPkarrHeaderSize);
 
     const auto msg = bep44_signable(ts.as_micros(), encoded_dns);
@@ -187,6 +211,12 @@ Result<SignedPacket, SignedPacketVerifyError> SignedPacket::from_bytes_unchecked
         return Err(SignedPacketVerifyError{SignedPacketVerifyErrorKind::InvalidKey,
                                            pk_res.error().message});
     }
+    const Timestamp ts =
+        Timestamp::from_be_bytes(std::span<const uint8_t, 8>(bytes.data() + 96, 8));
+    if (ts.as_micros() > kMaxBep44Timestamp) {
+        return Err(SignedPacketVerifyError{SignedPacketVerifyErrorKind::InvalidTimestamp,
+                                           "timestamp exceeds BEP-44 INT64_MAX"});
+    }
     auto dns_res = decode_dns_packet(bytes.subspan(kPkarrHeaderSize));
     if (dns_res.is_err()) {
         return Err(SignedPacketVerifyError{SignedPacketVerifyErrorKind::DnsError,
@@ -207,6 +237,10 @@ Result<SignedPacket, SignedPacketVerifyError> SignedPacket::from_parts_unchecked
     if (encoded_packet.size() > kMaxDnsPacketSize) {
         return Err(SignedPacketVerifyError{SignedPacketVerifyErrorKind::TooLarge,
                                            "encoded DNS packet > 1000 bytes"});
+    }
+    if (timestamp.as_micros() > kMaxBep44Timestamp) {
+        return Err(SignedPacketVerifyError{SignedPacketVerifyErrorKind::InvalidTimestamp,
+                                           "timestamp exceeds BEP-44 INT64_MAX"});
     }
     std::vector<uint8_t> bytes;
     bytes.reserve(kPkarrHeaderSize + encoded_packet.size());
@@ -258,14 +292,16 @@ std::vector<std::string> SignedPacket::txt_records(std::string_view name) const 
     std::vector<std::string> out;
     if (bytes_.size() < kPkarrHeaderSize) return out;
     const std::string origin = public_key().to_z32();
-    const std::string normalized = normalize_pkarr_name(origin, name);
+    const std::string name_lower = ascii_lower(name);
+    const std::string normalized = normalize_pkarr_name(origin, name_lower);
     auto parsed = decode_dns_packet(encoded_packet());
     if (parsed.is_err()) return out;
 
     for (const auto& rr : parsed.value().txt_answers) {
-        if (rr.name == normalized) {
+        if (ascii_lower(rr.name) == normalized) {
             out.push_back(rr.joined_text());
-        } else if (auto rel = strip_dns_zone(rr.name, origin); rel.has_value() && *rel == name) {
+        } else if (auto rel = strip_dns_zone(rr.name, origin);
+                   rel.has_value() && ascii_lower(*rel) == name_lower) {
             out.push_back(rr.joined_text());
         }
     }
@@ -280,8 +316,11 @@ std::vector<std::pair<std::string, std::string>> SignedPacket::all_txt_records()
     if (parsed.is_err()) return out;
 
     for (const auto& rr : parsed.value().txt_answers) {
-        std::string rel = strip_dns_zone(rr.name, origin).value_or("");
-        out.emplace_back(std::move(rel), rr.joined_text());
+        auto rel = strip_dns_zone(rr.name, origin);
+        if (!rel.has_value()) {
+            continue;
+        }
+        out.emplace_back(std::move(*rel), rr.joined_text());
     }
     return out;
 }

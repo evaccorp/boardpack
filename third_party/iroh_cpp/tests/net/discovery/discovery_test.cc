@@ -714,5 +714,169 @@ TEST(PkarrLookupTest, AntiRollbackCacheAndMaxResponseBytesLimit) {
     ASSERT_EQ(items.size(), 1u);
 }
 
+TEST(AddressLookupServicesTest, ReentrantPublishAndResolveDestructionAreSafe) {
+    // ASTRA6-BASE-1 + CROSS-8: mutating services_ during publish() must not invalidate iteration.
+    struct ReentrantPublisher final : public AddressLookup {
+        explicit ReentrantPublisher(AddressLookupServices* owner) : owner_(owner) {}
+        std::string_view provenance() const override { return "reentrant-pub"; }
+        void publish(const EndpointData&) override {
+            calls++;
+            if (calls == 1) {
+                for (int i = 0; i < 32; ++i) {
+                    owner_->add(std::make_shared<RecordingLookup>());
+                }
+            }
+        }
+        bool resolve(const EndpointId&, ResolveCallbacks, ResolveHandle*) override { return false; }
+        AddressLookupServices* owner_;
+        int calls = 0;
+    };
+
+    AddressLookupServices services;
+    auto first = std::make_shared<ReentrantPublisher>(&services);
+    auto second = std::make_shared<RecordingLookup>();
+    services.add(first);
+    services.add(second);
+
+    EndpointData data({TransportAddr::relay(RelayUrl::parse("https://r.example/").value())});
+    services.publish(data);
+    EXPECT_EQ(first->calls, 1);
+    EXPECT_EQ(second->published.size(), 1u);
+
+    // ASTRA6-BASE-3: destroying AddressLookupServices inside a child resolve() cancels cleanly
+    // and never starts subsequent services.
+    struct DestroyOwnerOnResolve final : public AddressLookup {
+        std::string_view provenance() const override { return "destroy-owner"; }
+        void publish(const EndpointData&) override {}
+        bool resolve(const EndpointId&, ResolveCallbacks, ResolveHandle* out_handle) override {
+            auto st = std::make_shared<ResolveHandle::State>();
+            st->on_cancel = [this]() { ++cancelled_count; };
+            if (out_handle) *out_handle = ResolveHandle(st);
+            if (owner) owner->reset();
+            return true;
+        }
+        std::unique_ptr<AddressLookupServices>* owner = nullptr;
+        int cancelled_count = 0;
+    };
+    struct NeverCalledLookup final : public AddressLookup {
+        std::string_view provenance() const override { return "never"; }
+        void publish(const EndpointData&) override {}
+        bool resolve(const EndpointId&, ResolveCallbacks, ResolveHandle*) override {
+            ++started_count;
+            return true;
+        }
+        int started_count = 0;
+    };
+
+    auto svc_ptr = std::make_unique<AddressLookupServices>();
+    auto killer = std::make_shared<DestroyOwnerOnResolve>();
+    auto never = std::make_shared<NeverCalledLookup>();
+    killer->owner = &svc_ptr;
+    svc_ptr->add(killer);
+    svc_ptr->add(never);
+
+    auto peer = SecretKey::generate().public_key();
+    auto handle = svc_ptr->resolve(peer, [](AddressLookupItem) {}, [](auto) {});
+    EXPECT_EQ(svc_ptr, nullptr);
+    EXPECT_EQ(never->started_count, 0);
+    EXPECT_GE(killer->cancelled_count, 1);
+    (void)handle;
+
+    // ASTRA6-BASE-2 hygiene: cancel() clears on_cancel immediately.
+    auto tok = std::make_shared<int>(7);
+    std::weak_ptr<int> weak_tok = tok;
+    auto hstate = std::make_shared<ResolveHandle::State>();
+    hstate->on_cancel = [tok]() { (void)*tok; };
+    tok.reset();
+    ResolveHandle h(hstate);
+    EXPECT_FALSE(weak_tok.expired());
+    h.cancel();
+    EXPECT_TRUE(weak_tok.expired());
+}
+
+TEST(PkarrLookupTest, BaseUrlValidationSplicingReentrantStopAndRetryCap) {
+    io::MockEventLoop loop;
+    MockPkarrHttpClient http;
+    auto sk = SecretKey::generate();
+    auto id = sk.public_key();
+
+    // ASTRA6-BASE-10: splice /<z32> before ? or #.
+    EXPECT_EQ(PkarrResolver::build_pkarr_url("https://dns.example/pkarr?foo=1", id),
+              "https://dns.example/pkarr/" + id.to_z32() + "?foo=1");
+    EXPECT_EQ(PkarrResolver::build_pkarr_url("https://dns.example/pkarr/#frag", id),
+              "https://dns.example/pkarr/" + id.to_z32() + "#frag");
+
+    // Reject invalid base URLs (query, fragment, control chars, userinfo) before send().
+    for (const char* bad_base : {
+             "https://dns.example/pkarr?x=1",
+             "https://dns.example/pkarr#frag",
+             "https://dns.example/pkarr\r\n",
+             "https://user:pass@dns.example/pkarr",
+         }) {
+        PkarrPublisherOptions pub_opts;
+        pub_opts.pkarr_relay_url = bad_base;
+        PkarrPublisher bad_pub(sk, &http, &loop, pub_opts);
+        EndpointData d({TransportAddr::relay(RelayUrl::parse("https://r.example/").value())});
+        bad_pub.publish(d);
+        EXPECT_EQ(http.recorded_requests.size(), 0u) << bad_base;
+
+        PkarrResolverOptions res_opts;
+        res_opts.pkarr_relay_url = bad_base;
+        PkarrResolver bad_res(&http, res_opts);
+        int errs = 0;
+        bool done = false;
+        bad_res.resolve(id, ResolveCallbacks{
+                                .on_item = nullptr,
+                                .on_error = [&](AddressLookupError) { ++errs; },
+                                .on_complete = [&]() { done = true; },
+                            });
+        EXPECT_TRUE(done) << bad_base;
+        EXPECT_EQ(errs, 1) << bad_base;
+        EXPECT_EQ(http.recorded_requests.size(), 0u) << bad_base;
+    }
+
+    // ASTRA6-CROSS-8: reentrant stop() inside AddrFilter does not UAF or send.
+    PkarrPublisher* pub_raw = nullptr;
+    PkarrPublisherOptions stop_opts = PkarrPublisherOptions::n0_staging();
+    stop_opts.addr_filter = AddrFilter([&](const std::vector<TransportAddr>& addrs) {
+        if (pub_raw) pub_raw->stop();
+        return addrs;
+    });
+    PkarrPublisher stopping_pub(sk, &http, &loop, stop_opts);
+    pub_raw = &stopping_pub;
+    EndpointData d({TransportAddr::relay(RelayUrl::parse("https://r.example/").value())});
+    stopping_pub.publish(d);
+    EXPECT_EQ(http.recorded_requests.size(), 0u);
+
+    // VERIFY-BASE-2: retry backoff caps at republish_interval_ms.
+    http.force_error_count = 10;
+    PkarrPublisherOptions cap_opts = PkarrPublisherOptions::n0_staging();
+    cap_opts.republish_interval_ms = 2500;
+    PkarrPublisher capped_pub(sk, &http, &loop, cap_opts);
+    capped_pub.publish(d);  // attempt 1 fails -> retry in 1000ms
+    loop.advance_ms(1000);  // attempt 2 fails -> retry in 2000ms
+    loop.advance_ms(2000);  // attempt 3 fails -> retry capped at 2500ms (not 3000ms!)
+    EXPECT_EQ(capped_pub.failed_attempts(), 3u);
+    loop.advance_ms(2400);
+    EXPECT_EQ(capped_pub.failed_attempts(), 3u);
+    loop.advance_ms(100);
+    EXPECT_EQ(capped_pub.failed_attempts(), 4u);
+
+    // VERIFY-BASE-2: deterministic local build error (PacketTooLarge) does not schedule retries.
+    PkarrPublisherOptions big_opts = PkarrPublisherOptions::n0_staging();
+    big_opts.addr_filter = AddrFilter::unfiltered();
+    PkarrPublisher big_pub(sk, &http, &loop, big_opts);
+    EndpointData big_data;
+    for (int i = 0; i < 40; ++i) {
+        big_data.add_relay_url(
+            RelayUrl::parse("https://very-long-relay-host-" + std::to_string(i) + ".example.com/")
+                .value());
+    }
+    big_pub.publish(big_data);
+    EXPECT_EQ(big_pub.failed_attempts(), 1u);
+    loop.advance_ms(60000);
+    EXPECT_EQ(big_pub.failed_attempts(), 1u);
+}
+
 }  // namespace
 }  // namespace iroh::net

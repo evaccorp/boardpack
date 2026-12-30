@@ -42,6 +42,14 @@ struct Ipv6Addr {
     auto operator<=>(const Ipv6Addr& other) const = default;
 };
 
+/// Returns true if `ip` belongs to a non-global / special-purpose IPv4 range
+/// disallowed for untrusted outbound connections (RFC 6890 / SSRF defense).
+[[nodiscard]] bool is_disallowed_ipv4(const Ipv4Addr& ip) noexcept;
+
+/// Returns true if `ip` belongs to a non-global / special-purpose IPv6 range
+/// or embeds a disallowed IPv4 address (RFC 6890 / SSRF defense).
+[[nodiscard]] bool is_disallowed_ipv6(const Ipv6Addr& ip) noexcept;
+
 /// IPv4 or IPv6 socket address (IP + port).
 class SocketAddr {
 public:

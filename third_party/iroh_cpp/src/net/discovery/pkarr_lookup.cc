@@ -10,6 +10,56 @@
 #include "iroh/net/discovery/defaults.hpp"
 
 namespace iroh::net {
+namespace {
+
+bool is_valid_pkarr_base_url(std::string_view base_url) noexcept {
+    if (base_url.empty()) return false;
+    for (char c : base_url) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20 || uc == 0x7F || c == '?' || c == '#' || c == '\\') {
+            return false;
+        }
+    }
+    size_t scheme_end = base_url.find("://");
+    if (scheme_end == std::string_view::npos || scheme_end == 0) {
+        return false;
+    }
+    std::string_view rest = base_url.substr(scheme_end + 3);
+    size_t path_start = rest.find('/');
+    std::string_view authority =
+        (path_start == std::string_view::npos) ? rest : rest.substr(0, path_start);
+    if (authority.empty() || authority.find('@') != std::string_view::npos) {
+        return false;
+    }
+    return true;
+}
+
+std::string splice_pkarr_url(std::string_view base_url, const base::EndpointId& id) {
+    size_t suffix_pos = base_url.find_first_of("?#");
+    std::string_view path_part =
+        (suffix_pos == std::string_view::npos) ? base_url : base_url.substr(0, suffix_pos);
+    std::string_view suffix_part =
+        (suffix_pos == std::string_view::npos) ? std::string_view{} : base_url.substr(suffix_pos);
+    std::string url(path_part);
+    if (!url.empty() && url.back() == '/') {
+        url.pop_back();
+    }
+    url.push_back('/');
+    url += id.to_z32();
+    url += suffix_part;
+    return url;
+}
+
+int64_t capped_retry_delay_ms(uint64_t failed_attempts, int64_t cap_ms) noexcept {
+    if (cap_ms <= 0) return 0;
+    const uint64_t cap_u = static_cast<uint64_t>(cap_ms);
+    if (failed_attempts > cap_u / 1000u) {
+        return cap_ms;
+    }
+    return static_cast<int64_t>(failed_attempts * 1000u);
+}
+
+}  // namespace
 
 // --- PkarrPublisherOptions ---
 
@@ -34,13 +84,7 @@ PkarrPublisherOptions PkarrPublisherOptions::n0_staging() {
 // --- PkarrPublisher ---
 
 std::string PkarrPublisher::build_pkarr_url(std::string_view base_url, const base::EndpointId& id) {
-    std::string url(base_url);
-    if (!url.empty() && url.back() == '/') {
-        url.pop_back();
-    }
-    url.push_back('/');
-    url += id.to_z32();
-    return url;
+    return splice_pkarr_url(base_url, id);
 }
 
 PkarrPublisher::PkarrPublisher(base::SecretKey secret_key,
@@ -71,19 +115,22 @@ void PkarrPublisher::stop() {
 }
 
 void PkarrPublisher::publish(const dns::EndpointData& data) {
-    if (!state_ || state_->stopped) return;
-    auto filtered = data.apply_filter(state_->options.addr_filter);
-    state_->latest_info = dns::EndpointInfo::from_parts(state_->endpoint_id, std::move(filtered));
+    auto st = state_;
+    if (!st || st->stopped) return;
+    auto filter = st->options.addr_filter;
+    auto filtered = data.apply_filter(filter);
+    if (st->stopped) return;
+    st->latest_info = dns::EndpointInfo::from_parts(st->endpoint_id, std::move(filtered));
 
-    if (state_->in_flight) {
-        state_->dirty_while_in_flight = true;
+    if (st->in_flight) {
+        st->dirty_while_in_flight = true;
         return;
     }
-    if (state_->event_loop && state_->timer_id != io::kInvalidTimerId) {
-        state_->event_loop->cancel_timer(state_->timer_id);
-        state_->timer_id = io::kInvalidTimerId;
+    if (st->event_loop && st->timer_id != io::kInvalidTimerId) {
+        st->event_loop->cancel_timer(st->timer_id);
+        st->timer_id = io::kInvalidTimerId;
     }
-    trigger_publish(state_);
+    trigger_publish(st);
 }
 
 bool PkarrPublisher::resolve(const base::EndpointId& /*endpoint_id*/,
@@ -108,10 +155,16 @@ void PkarrPublisher::schedule_timer(const std::shared_ptr<InternalState>& st, in
 void PkarrPublisher::trigger_publish(const std::shared_ptr<InternalState>& st) {
     if (st->stopped || !st->http_client || !st->latest_info.has_value()) return;
 
+    if (!is_valid_pkarr_base_url(st->options.pkarr_relay_url)) {
+        st->failed_attempts++;
+        return;
+    }
+
     auto pkt_res = st->latest_info->to_pkarr_signed_packet(st->secret_key, st->options.ttl);
     if (pkt_res.is_err()) {
         st->failed_attempts++;
-        schedule_timer(st, static_cast<int64_t>(st->failed_attempts) * 1000);
+        // Deterministic local build error (PacketTooLarge/DnsError): do not retry until
+        // publish() updates latest_info.
         return;
     }
 
@@ -142,8 +195,10 @@ void PkarrPublisher::trigger_publish(const std::shared_ptr<InternalState>& st) {
             if (st->dirty_while_in_flight) {
                 trigger_publish(st);
             } else {
-                // Linear retry backoff: failed_attempts seconds (1s, 2s, 3s, ...).
-                schedule_timer(st, static_cast<int64_t>(st->failed_attempts) * 1000);
+                // Linear retry backoff capped at republish_interval_ms (overflow-safe).
+                schedule_timer(
+                    st, capped_retry_delay_ms(st->failed_attempts,
+                                              st->options.republish_interval_ms));
             }
         }
     });
@@ -219,9 +274,22 @@ struct PkarrResolver::AntiRollbackCache {
             lru.pop_back();
         }
         lru.push_front(id);
-        entries.emplace(
+        struct LruRollbackGuard {
+            std::list<base::EndpointId>& lru_ref;
+            bool committed = false;
+            ~LruRollbackGuard() {
+                if (!committed) {
+                    lru_ref.pop_front();
+                }
+            }
+        } guard{lru};
+        auto [ins_it, inserted] = entries.emplace(
             id, Entry{ts, std::vector<uint8_t>(dns_span.begin(), dns_span.end()), lru.begin()});
-        return true;
+        (void)ins_it;
+        if (inserted) {
+            guard.committed = true;
+        }
+        return inserted;
     }
 
     size_t capacity = 1024;
@@ -230,13 +298,7 @@ struct PkarrResolver::AntiRollbackCache {
 };
 
 std::string PkarrResolver::build_pkarr_url(std::string_view base_url, const base::EndpointId& id) {
-    std::string url(base_url);
-    if (!url.empty() && url.back() == '/') {
-        url.pop_back();
-    }
-    url.push_back('/');
-    url += id.to_z32();
-    return url;
+    return splice_pkarr_url(base_url, id);
 }
 
 PkarrResolver::PkarrResolver(io::HttpClient* http_client, PkarrResolverOptions options)
@@ -250,6 +312,14 @@ bool PkarrResolver::resolve(const base::EndpointId& endpoint_id,
                             ResolveCallbacks callbacks,
                             ResolveHandle* out_handle) {
     if (!http_client_) return false;
+    if (!is_valid_pkarr_base_url(options_.pkarr_relay_url)) {
+        if (callbacks.on_error) {
+            callbacks.on_error(
+                AddressLookupError{std::string(kProvenance), "invalid Pkarr relay base URL"});
+        }
+        if (callbacks.on_complete) callbacks.on_complete();
+        return true;
+    }
 
     auto handle_state = std::make_shared<ResolveHandle::State>();
     io::HttpRequest req;

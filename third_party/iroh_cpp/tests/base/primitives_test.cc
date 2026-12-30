@@ -20,10 +20,21 @@ TEST(ResultTest, ValueAndVoidOperations) {
     EXPECT_EQ(ok.value_or(0), 42);
     EXPECT_EQ(ok.map([](int x) { return x * 2; }).value(), 84);
 
+    // ASTRA6-BASE-22: map() supports void-returning functors.
+    int side_effect = 0;
+    auto mapped_void_ok = ok.map([&](int x) { side_effect = x + 1; });
+    EXPECT_TRUE(mapped_void_ok.is_ok());
+    EXPECT_EQ(side_effect, 43);
+
     auto err = Result<int, Error>::err(Error{"boom"});
     EXPECT_TRUE(err.is_err());
     EXPECT_EQ(err.value_or(7), 7);
     EXPECT_EQ(err.error().message, "boom");
+    side_effect = 0;
+    auto mapped_void_err = err.map([&](int x) { side_effect = x; });
+    EXPECT_TRUE(mapped_void_err.is_err());
+    EXPECT_EQ(mapped_void_err.error().message, "boom");
+    EXPECT_EQ(side_effect, 0);
 
     auto v_ok = Result<void, Error>::ok();
     EXPECT_TRUE(v_ok.is_ok());
