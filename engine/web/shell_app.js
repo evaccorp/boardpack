@@ -7,8 +7,70 @@
   const BOOT = window.__BP_BOOT;
   if (!BOOT) throw new Error('Missing __BP_BOOT payload');
   const CFG = BOOT.cfg;
-  const CAL = CFG.calibration;
   const BOARD = window.BoardAdapter;
+
+  // --- Multi-Engine Registry (Single-Engine Games transparently run with length 1) ---
+  const RAW_ENGINE_SPECS = (Array.isArray(CFG.engines) && CFG.engines.length > 0)
+    ? CFG.engines
+    : [{
+        id: CFG.format || 'default',
+        label: CFG.modelDisplay,
+        format: CFG.format,
+        arch: CFG.arch,
+        subtitle: CFG.subtitle,
+        solverLabel: CFG.solverLabel || 'Tactical Solver',
+        marginStatLabel: CFG.marginStatLabel || 'Est. Margin',
+        mctsMaxLegal: CFG.mctsMaxLegal,
+        gpuBatch: CFG.gpuBatch,
+        defaultSpeed: CFG.defaultSpeed,
+        cPuct: CFG.cPuct,
+        fpuRed: CFG.fpuRed,
+        calibration: CFG.calibration,
+        aboutParagraphs: CFG.aboutParagraphs,
+        fusion: CFG.fusion,
+      }];
+
+  const ENGINES = RAW_ENGINE_SPECS.map((spec, idx) => {
+    const cal = spec.calibration || CFG.calibration;
+    const defPr = cal.presets.find(p => p.id === cal.defaultPreset) || cal.presets[4] || cal.presets[0];
+    return {
+      idx,
+      id: String(spec.id || `eng${idx}`),
+      label: String(spec.label || CFG.modelDisplay),
+      cfg: spec,
+      cal,
+      W: null,
+      gpu: null,
+      useGpu: false,
+      ready: false,
+      initPromise: null,
+      targetSims: defPr.sims,
+      solverMode: defPr.solver,
+      measuredSimsPerSec: spec.defaultSpeed || CFG.defaultSpeed || 6000,
+      mctsTreeDirty: true,
+      syncedMoves: [],
+    };
+  });
+  const HAS_MULTI_ENGINES = ENGINES.length > 1;
+  function getEngineById(id) {
+    if (id) {
+      const hit = ENGINES.find(e => e.id === id);
+      if (hit) return hit;
+    }
+    return ENGINES[0];
+  }
+  let uiEngineId = ENGINES[0].id;
+  let singleBotId = ENGINES[0].id;
+  const dualBotIds = { 1: ENGINES[0].id, 2: ENGINES[0].id };
+  let onlineBotId = ENGINES[0].id;
+  let preferGpu = true;
+  function getUiEngine() { return getEngineById(uiEngineId); }
+  function getEngineForSide(side, overrideId = null) {
+    if (overrideId) return getEngineById(overrideId);
+    if (onlineState.active) return getEngineById(onlineBotId);
+    if (gameMode === 'aivsai') return getEngineById(dualBotIds[side]);
+    return getEngineById(singleBotId);
+  }
 
   // --- DOM Handles ---
   const $ = (id) => document.getElementById(id);
@@ -61,6 +123,10 @@
   const elChatMessages = $('chatMessages'), elChatForm = $('chatForm'), elChatInput = $('chatInput'), elBtnChatSend = $('btnChatSend');
   const elModalMount = $('bpOnlineModalMount');
   const elBtnNew = $('btnNew'), elBtnRematch = $('btnRematch');
+  const elBotPickerSingle = $('botPickerSingle'), elBotSingleGroup = $('botSingleGroup');
+  const elBotPickerDual = $('botPickerDual'), elLblBotP1 = $('lblBotP1'), elLblBotP2 = $('lblBotP2');
+  const elSelBotP1 = $('selBotP1'), elSelBotP2 = $('selBotP2');
+  const elDiffEngineBar = $('diffEngineBar');
 
   function setElVisible(el, visible, displayVal = '') {
     if (!el) return;
@@ -97,13 +163,9 @@
   const markEl = $('brandMark');
   if (CFG.brandMarkClass) markEl.classList.add(CFG.brandMarkClass);
   if (CFG.brandGlyph) markEl.textContent = CFG.brandGlyph;
-  $('brandTitle').innerHTML = `${CFG.modelDisplay} <span>· ${CFG.gameDisplay}</span>`;
+  const brandModelText = HAS_MULTI_ENGINES ? ENGINES.map(e => e.label).join(' + ') : CFG.modelDisplay;
+  $('brandTitle').innerHTML = `${brandModelText} <span>· ${CFG.gameDisplay}</span>`;
   $('brandSub').textContent = CFG.subtitle;
-  $('diffTitle').textContent = `${CFG.modelDisplay} Difficulty`;
-  $('chartTitle').textContent = CAL.chartTitle;
-  $('solverLbl').textContent = CFG.solverLabel || 'Tactical Solver';
-  $('statMarginKey').textContent = CFG.marginStatLabel || 'Est. Margin';
-
   $('discP1').className = 'mini-disc ' + CFG.p1Color;
   $('discP2').className = 'mini-disc ' + CFG.p2Color;
   if (CFG.evalBarClass) $('evalBarTrack').classList.add(CFG.evalBarClass);
@@ -111,26 +173,64 @@
   elRoleP2.textContent = CFG.p2Role;
   $('btnModeP1').textContent = `Play ${CFG.p1Label}`;
   $('btnModeP2').textContent = `Play ${CFG.p2Label}`;
-  $('aboutCopy').innerHTML = (CFG.aboutParagraphs || []).map(p => `<p>${p}</p>`).join('');
+  if (elLblBotP1) elLblBotP1.textContent = `${CFG.p1Label} (P1)`;
+  if (elLblBotP2) elLblBotP2.textContent = `${CFG.p2Label} (P2)`;
 
-  // Build Solver Pills dynamically from calibration
-  elSolverPills.innerHTML = '';
-  for (const sp of CAL.solverPills) {
-    const b = document.createElement('button');
-    b.className = 'solver-pill';
-    b.dataset.solver = String(sp.val);
-    b.textContent = sp.label;
-    elSolverPills.appendChild(b);
+  function rebuildSolverPills(cal) {
+    elSolverPills.innerHTML = '';
+    for (const sp of cal.solverPills) {
+      const b = document.createElement('button');
+      b.className = 'solver-pill';
+      b.dataset.solver = String(sp.val);
+      b.textContent = sp.label;
+      elSolverPills.appendChild(b);
+    }
   }
 
+  function applyEngineHeaderUI(eng) {
+    $('brandSub').textContent = eng.cfg.subtitle || CFG.subtitle;
+    $('diffTitle').textContent = `${eng.label} Difficulty`;
+    $('chartTitle').textContent = eng.cal.chartTitle;
+    $('solverLbl').textContent = eng.cfg.solverLabel || CFG.solverLabel || 'Tactical Solver';
+    $('statMarginKey').textContent = eng.cfg.marginStatLabel || CFG.marginStatLabel || 'Est. Margin';
+    $('aboutCopy').innerHTML = (eng.cfg.aboutParagraphs || CFG.aboutParagraphs || []).map(p => `<p>${p}</p>`).join('');
+    if (elFusionStrip) {
+      if (eng.cfg.fusion && eng.cfg.fusion.summaryBadge) {
+        elFusionStrip.style.display = 'block';
+        elFusionStrip.innerHTML = `<span>Compiler (${eng.label}):</span> ${eng.cfg.fusion.summaryBadge}`;
+      } else {
+        elFusionStrip.style.display = 'none';
+      }
+    }
+    rebuildSolverPills(eng.cal);
+  }
+
+  function syncHwBadge(eng) {
+    const e = eng || getUiEngine();
+    if (!e || !e.ready) {
+      elHwDot.classList.remove('gpu');
+      elHwLabel.textContent = 'Ready (On Demand)';
+      return;
+    }
+    const gpuActive = !!(e.useGpu && e.gpu && e.gpu.ready);
+    elHwDot.classList.toggle('gpu', gpuActive);
+    const fusedTag = e.cfg.fusion ? 'WebGL2 Fused GPU' : 'WebGL2 GPU';
+    elHwLabel.textContent = gpuActive ? fusedTag : 'WASM SIMD CPU';
+    elGpuShort.textContent = gpuActive
+      ? (e.gpu.rendererInfo || 'WebGL2')
+          .replace(/^ANGLE \((?:[^,]+,\s*)?/, '')
+          .replace(/\s*\(0x[0-9a-fA-F]+.*/, '')
+          .replace(/\s*Direct3D.*/i, '')
+          .trim()
+          .slice(0, 26)
+      : 'CPU SIMD128';
+  }
+
+  applyEngineHeaderUI(ENGINES[0]);
+
   // --- Runtime State ---
-  let W = null;
-  let gpu = null;
-  let useGpu = false;
-  let measuredSimsPerSec = CFG.defaultSpeed || 6000;
+  let W = null; // Primary canonical WASM instance (ENGINES[0].W — rules & wasm_game_hash authority)
   let gameMode = 'p1'; // 'p1' | 'p2' | 'aivsai'
-  let targetSims = 1000;
-  let solverMode = 0;
   let showMind = false;
   let soundOn = true;
   let aiPaused = false;
@@ -192,13 +292,13 @@
   function syncSeatsFromOfflineMode(mode) {
     if (mode === 'p1') {
       seats[1] = makeSeat('human', { label: 'You', badge: '' });
-      seats[2] = makeSeat('builtin_ai', { label: CFG.modelDisplay, badge: '' });
+      seats[2] = makeSeat('builtin_ai', { label: getEngineById(singleBotId).label, badge: '' });
     } else if (mode === 'p2') {
-      seats[1] = makeSeat('builtin_ai', { label: CFG.modelDisplay, badge: '' });
+      seats[1] = makeSeat('builtin_ai', { label: getEngineById(singleBotId).label, badge: '' });
       seats[2] = makeSeat('human', { label: 'You', badge: '' });
     } else {
-      seats[1] = makeSeat('builtin_ai', { label: CFG.modelDisplay, badge: '' });
-      seats[2] = makeSeat('builtin_ai', { label: CFG.modelDisplay, badge: '' });
+      seats[1] = makeSeat('builtin_ai', { label: getEngineById(dualBotIds[1]).label, badge: '' });
+      seats[2] = makeSeat('builtin_ai', { label: getEngineById(dualBotIds[2]).label, badge: '' });
     }
   }
 
@@ -1419,64 +1519,74 @@
     const d = Math.max(1, Math.min(9, Math.floor((elo - 2100) / 80) + 1));
     return `${d} dan`;
   }
-  function projectStrength(sims, solv) {
-    const pureElo = interpLogX(sims, CAL.pureEloKnots);
-    const bonus = (CAL.solverBonus && CAL.solverBonus[String(solv)]) || 0;
+  function projectStrength(sims, solv, calObj = null) {
+    const cal = calObj || getUiEngine().cal;
+    const pureElo = interpLogX(sims, cal.pureEloKnots);
+    const bonus = (cal.solverBonus && cal.solverBonus[String(solv)]) || 0;
     const elo = Math.round(pureElo + bonus);
-    const yVal = interpLin(elo, CAL.oppAnchors);
+    const yVal = interpLin(elo, cal.oppAnchors);
     let badgeText, shortText;
-    if (CAL.rankMode === 'go') {
+    if (cal.rankMode === 'go') {
       const rk = goRankFromElo(elo);
-      badgeText = `≈ ${rk} (${elo} ${CAL.oppName || 'CGOS'})`;
+      badgeText = `≈ ${rk} (${elo} ${cal.oppName || 'CGOS'})`;
       shortText = `${elo}`;
-    } else if (CAL.rankMode === 'elo_only') {
-      badgeText = `≈ ${elo.toLocaleString()} ${CAL.oppName}`;
+    } else if (cal.rankMode === 'elo_only') {
+      badgeText = `≈ ${elo.toLocaleString()} ${cal.oppName}`;
       shortText = `${elo}`;
     } else {
-      badgeText = `≈ ${CAL.oppName} ${CAL.oppPrefix}${yVal.toFixed(1)}`;
-      shortText = `${CAL.oppPrefix}${yVal.toFixed(1)}`;
+      badgeText = `≈ ${cal.oppName} ${cal.oppPrefix}${yVal.toFixed(1)}`;
+      shortText = `${cal.oppPrefix}${yVal.toFixed(1)}`;
     }
     return { elo, yVal, badgeText, shortText };
   }
 
-  const MAX_SIMS = CAL.maxSliderSims || 32000;
-  function sliderToSims(v) {
+  function getMaxSims(eng = null) {
+    const e = eng || getUiEngine();
+    return e.cal.maxSliderSims || 32000;
+  }
+  function sliderToSims(v, eng = null) {
+    const maxS = getMaxSims(eng);
     const t = v / 1000;
-    const raw = Math.pow(MAX_SIMS, t);
+    const raw = Math.pow(maxS, t);
     if (raw < 10) return Math.max(1, Math.round(raw));
     if (raw < 100) return Math.round(raw / 2) * 2;
     if (raw < 1000) return Math.round(raw / 10) * 10;
     if (raw < 10000) return Math.round(raw / 100) * 100;
     return Math.round(raw / 500) * 500;
   }
-  function simsToSlider(s) {
-    return Math.round(1000 * Math.log(Math.max(1, Math.min(MAX_SIMS, s))) / Math.log(MAX_SIMS));
+  function simsToSlider(s, eng = null) {
+    const maxS = getMaxSims(eng);
+    return Math.round(1000 * Math.log(Math.max(1, Math.min(maxS, s))) / Math.log(maxS));
   }
   function fmtSims(s) { return s <= 1 ? '1 eval (0-ply)' : `${s.toLocaleString()} sims`; }
-  function fmtEta(sims) {
-    const sec = sims / Math.max(20, measuredSimsPerSec);
+  function fmtEta(sims, eng = null) {
+    const e = eng || getUiEngine();
+    const sec = sims / Math.max(20, e.measuredSimsPerSec);
     if (sec < 0.05) return 'instant';
     if (sec < 1.0) return `~${Math.round(sec * 1000)} ms / move`;
     return `~${sec.toFixed(1)} s / move`;
   }
 
   function renderScalingChart() {
+    const eng = getUiEngine();
+    const cal = eng.cal;
+    const maxS = getMaxSims(eng);
     const Wv = 340, Hv = 106;
     const padL = 32, padR = 10, padT = 10, padB = 20;
     const pw = Wv - padL - padR, ph = Hv - padT - padB;
-    const logMax = Math.log10(MAX_SIMS);
-    const yMin = CAL.yMin, yMax = CAL.yMax;
+    const logMax = Math.log10(maxS);
+    const yMin = cal.yMin, yMax = cal.yMax;
     const xOf = (s) => padL + (Math.log10(Math.max(1, s)) / logMax) * pw;
     const yOf = (y) => padT + (1 - (Math.max(yMin, Math.min(yMax, y)) - yMin) / (yMax - yMin)) * ph;
 
     let parts = [];
-    for (const yt of CAL.yTicks) {
+    for (const yt of cal.yTicks) {
       const yy = yOf(yt).toFixed(1);
-      const lbl = (CAL.rankMode === 'go' || CAL.rankMode === 'elo_only') ? String(yt) : (CAL.oppPrefix + yt);
+      const lbl = (cal.rankMode === 'go' || cal.rankMode === 'elo_only') ? String(yt) : (cal.oppPrefix + yt);
       parts.push(`<line x1="${padL}" y1="${yy}" x2="${Wv - padR}" y2="${yy}" stroke="rgba(214,174,104,0.12)" stroke-width="1"/>`);
       parts.push(`<text x="${padL - 4}" y="${(+yy + 3).toFixed(1)}" text-anchor="end" fill="#8b7d6b" font-size="8" font-family="monospace">${lbl}</text>`);
     }
-    const xTicks = [1, 10, 100, 1000, 10000].filter(v => v <= MAX_SIMS);
+    const xTicks = [1, 10, 100, 1000, 10000].filter(v => v <= maxS);
     for (const xt of xTicks) {
       const xx = xOf(xt).toFixed(1);
       const lbl = xt >= 1000 ? (xt / 1000) + 'K' : String(xt);
@@ -1486,40 +1596,43 @@
 
     const pts = [];
     for (let i = 0; i <= 48; i++) {
-      const s = Math.pow(MAX_SIMS, i / 48);
-      const p = projectStrength(s, solverMode);
+      const s = Math.pow(maxS, i / 48);
+      const p = projectStrength(s, eng.solverMode, cal);
       pts.push(`${xOf(s).toFixed(1)},${yOf(p.yVal).toFixed(1)}`);
     }
-    const areaPts = `${xOf(1).toFixed(1)},${(Hv - padB).toFixed(1)} ${pts.join(' ')} ${xOf(MAX_SIMS).toFixed(1)},${(Hv - padB).toFixed(1)}`;
+    const areaPts = `${xOf(1).toFixed(1)},${(Hv - padB).toFixed(1)} ${pts.join(' ')} ${xOf(maxS).toFixed(1)},${(Hv - padB).toFixed(1)}`;
     parts.push(`<defs><linearGradient id="cg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#dfb66b" stop-opacity="0.34"/><stop offset="100%" stop-color="#dfb66b" stop-opacity="0.02"/></linearGradient></defs>`);
     parts.push(`<polygon points="${areaPts}" fill="url(#cg)"/>`);
     parts.push(`<polyline points="${pts.join(' ')}" fill="none" stroke="#e5bd72" stroke-width="2" stroke-linecap="round"/>`);
 
-    for (const pin of CAL.benchmarkPins) {
-      if (pin.sims > MAX_SIMS) continue;
+    for (const pin of cal.benchmarkPins) {
+      if (pin.sims > maxS) continue;
       const px = xOf(pin.sims), py = yOf(pin.y);
       parts.push(`<polygon points="${px.toFixed(1)},${(py - 3.6).toFixed(1)} ${(px + 3.6).toFixed(1)},${py.toFixed(1)} ${px.toFixed(1)},${(py + 3.6).toFixed(1)} ${(px - 3.6).toFixed(1)},${py.toFixed(1)}" fill="#46c884" stroke="#13100d" stroke-width="0.8"/>`);
     }
 
-    const cur = projectStrength(targetSims, solverMode);
-    const cx = xOf(targetSims), cy = yOf(cur.yVal);
+    const cur = projectStrength(eng.targetSims, eng.solverMode, cal);
+    const cx = xOf(eng.targetSims), cy = yOf(cur.yVal);
     parts.push(`<line x1="${cx.toFixed(1)}" y1="${padT}" x2="${cx.toFixed(1)}" y2="${Hv - padB}" stroke="rgba(242,207,136,0.55)" stroke-dasharray="3 2" stroke-width="1"/>`);
     parts.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="5" fill="#f2cf88" stroke="#1a120a" stroke-width="1.6"/>`);
     elScalingSvg.innerHTML = parts.join('');
   }
 
   function buildPresets() {
+    const eng = getUiEngine();
+    const cal = eng.cal;
     elPresetGrid.innerHTML = '';
-    for (const pr of CAL.presets) {
-      const st = projectStrength(pr.sims, pr.solver);
+    for (const pr of cal.presets) {
+      const st = projectStrength(pr.sims, pr.solver, cal);
       const btn = document.createElement('button');
       btn.className = 'preset-btn';
       btn.dataset.pid = pr.id;
       btn.title = `${pr.desc} (${fmtSims(pr.sims)})`;
       btn.innerHTML = `<div class="preset-name">${pr.name}</div><div class="preset-lv">${st.shortText}</div>`;
       btn.addEventListener('click', () => {
-        targetSims = pr.sims;
-        solverMode = pr.solver;
+        const curEng = getUiEngine();
+        curEng.targetSims = pr.sims;
+        curEng.solverMode = pr.solver;
         syncDifficultyUI();
       });
       elPresetGrid.appendChild(btn);
@@ -1527,22 +1640,125 @@
   }
 
   function syncDifficultyUI() {
-    const proj = projectStrength(targetSims, solverMode);
-    elSimsSlider.value = String(simsToSlider(targetSims));
-    elSimsReadout.textContent = fmtSims(targetSims);
+    const eng = getUiEngine();
+    const cal = eng.cal;
+    const proj = projectStrength(eng.targetSims, eng.solverMode, cal);
+    elSimsSlider.value = String(simsToSlider(eng.targetSims, eng));
+    elSimsReadout.textContent = fmtSims(eng.targetSims);
     elProjEg.textContent = proj.badgeText;
     elProjElo.textContent = `~${proj.elo.toLocaleString()} Elo`;
-    elProjEta.textContent = fmtEta(targetSims);
+    elProjEta.textContent = fmtEta(eng.targetSims, eng);
 
     let matched = null;
-    for (const pr of CAL.presets) {
-      if (pr.sims === targetSims && pr.solver === solverMode) matched = pr;
+    for (const pr of cal.presets) {
+      if (pr.sims === eng.targetSims && pr.solver === eng.solverMode) matched = pr;
     }
     elPresetTag.textContent = matched ? matched.name : 'Custom';
-    elProjDesc.textContent = matched ? matched.desc : `Empirical projection · ${CAL.scaleName}`;
+    elProjDesc.textContent = matched ? matched.desc : `Empirical projection · ${cal.scaleName}`;
     elPresetGrid.querySelectorAll('.preset-btn').forEach(b => b.classList.toggle('active', !!matched && b.dataset.pid === matched.id));
-    elSolverPills.querySelectorAll('.solver-pill').forEach(b => b.classList.toggle('active', Number(b.dataset.solver) === solverMode));
+    elSolverPills.querySelectorAll('.solver-pill').forEach(b => b.classList.toggle('active', Number(b.dataset.solver) === eng.solverMode));
+    if (elDiffEngineBar) {
+      elDiffEngineBar.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.eid === eng.id));
+    }
     renderScalingChart();
+  }
+
+  function selectUiEngine(engId) {
+    const eng = getEngineById(engId);
+    if (uiEngineId !== eng.id) {
+      uiEngineId = eng.id;
+      applyEngineHeaderUI(eng);
+      buildPresets();
+    }
+    syncDifficultyUI();
+    syncHwBadge(eng);
+    if (elParityOut) {
+      elParityOut.className = 'parity-out';
+      elParityOut.textContent = '';
+    }
+  }
+
+  function syncBotPickerUI() {
+    if (!HAS_MULTI_ENGINES) return;
+    const showOffline = !onlineState.active;
+    if (elBotPickerSingle) elBotPickerSingle.style.display = (showOffline && gameMode !== 'aivsai') ? 'flex' : 'none';
+    if (elBotPickerDual) elBotPickerDual.style.display = (showOffline && gameMode === 'aivsai') ? 'grid' : 'none';
+    if (elDiffEngineBar) elDiffEngineBar.style.display = 'grid';
+    if (elBotSingleGroup) {
+      elBotSingleGroup.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.eid === singleBotId));
+    }
+    if (elSelBotP1) elSelBotP1.value = dualBotIds[1];
+    if (elSelBotP2) elSelBotP2.value = dualBotIds[2];
+  }
+
+  if (HAS_MULTI_ENGINES) {
+    if (elBotSingleGroup) {
+      elBotSingleGroup.innerHTML = '';
+      for (const eng of ENGINES) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'seg-btn';
+        b.dataset.eid = eng.id;
+        b.textContent = eng.label;
+        b.addEventListener('click', () => {
+          if (onlineState.active || singleBotId === eng.id) return;
+          singleBotId = eng.id;
+          selectUiEngine(eng.id);
+          syncSeatsFromOfflineMode(gameMode);
+          syncBotPickerUI();
+          playSound('ui_click');
+          cancelSearch();
+          ensureEngineReady(eng).then(() => { if (uiEngineId === eng.id) syncHwBadge(eng); }).catch(() => {});
+          renderAll();
+          if (replayPly === null && !isMatchOver(BOARD.getState())) advanceTurn();
+        });
+        elBotSingleGroup.appendChild(b);
+      }
+    }
+    for (const [sideNum, sel] of [[1, elSelBotP1], [2, elSelBotP2]]) {
+      if (!sel) continue;
+      sel.innerHTML = '';
+      for (const eng of ENGINES) {
+        const o = document.createElement('option');
+        o.value = eng.id;
+        o.textContent = eng.label;
+        sel.appendChild(o);
+      }
+      sel.addEventListener('change', () => {
+        if (onlineState.active) return;
+        const chosen = getEngineById(sel.value);
+        dualBotIds[sideNum] = chosen.id;
+        selectUiEngine(chosen.id);
+        syncSeatsFromOfflineMode('aivsai');
+        syncBotPickerUI();
+        playSound('ui_click');
+        ensureEngineReady(chosen).then(() => { if (uiEngineId === chosen.id) syncHwBadge(chosen); }).catch(() => {});
+        const stNow = BOARD.getState();
+        if (gameMode === 'aivsai' && stNow.turn === sideNum) {
+          cancelSearch();
+        }
+        renderAll();
+        if (gameMode === 'aivsai' && !aiPaused && replayPly === null && !isMatchOver(stNow) && !searchActive) {
+          advanceTurn();
+        }
+      });
+    }
+    if (elDiffEngineBar) {
+      elDiffEngineBar.innerHTML = '';
+      for (const eng of ENGINES) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'seg-btn';
+        b.dataset.eid = eng.id;
+        b.textContent = eng.label;
+        b.addEventListener('click', () => {
+          selectUiEngine(eng.id);
+          playSound('ui_click');
+          ensureEngineReady(eng).then(() => { if (uiEngineId === eng.id) syncHwBadge(eng); }).catch(() => {});
+        });
+        elDiffEngineBar.appendChild(b);
+      }
+    }
   }
 
   // --- Turn Ownership & Perspective Helpers ---
@@ -1776,20 +1992,131 @@
     });
     renderTranscript();
     syncReplayUI(st);
+    syncBotPickerUI();
+  }
+
+  // --- Multi-Engine Lifecycle & Zero-Drift Secondary WASM Sync ---
+  function getCurrentBoardMoveIds() {
+    const slice = replayPly === null ? moveHistory : moveHistory.slice(0, replayPly);
+    return slice.map(h => h.moveId);
+  }
+
+  function markAllTreesDirty() {
+    mctsTreeDirty = true;
+    for (const eng of ENGINES) eng.mctsTreeDirty = true;
+  }
+
+  function clearAllMctsCaches() {
+    mctsTreeDirty = true;
+    for (const eng of ENGINES) {
+      eng.mctsTreeDirty = true;
+      if (eng.ready && eng.W && eng.W.wasm_mcts_clear_cache) {
+        eng.W.wasm_mcts_clear_cache();
+      }
+    }
+  }
+
+  function syncEngineToBoard(eng) {
+    if (!eng || eng.idx === 0 || !eng.ready || !eng.W) return;
+    const target = getCurrentBoardMoveIds();
+    const cur = eng.syncedMoves;
+    if (cur.length === target.length) {
+      let same = true;
+      for (let i = 0; i < target.length; i++) {
+        if (cur[i] !== target[i]) { same = false; break; }
+      }
+      if (same) return;
+    }
+    if (target.length === cur.length + 1) {
+      let pref = true;
+      for (let i = 0; i < cur.length; i++) {
+        if (cur[i] !== target[i]) { pref = false; break; }
+      }
+      if (pref) {
+        const mv = target[target.length - 1];
+        const ok = BOARD.applyMoveToWasm
+          ? BOARD.applyMoveToWasm(eng.W, mv)
+          : !!eng.W.wasm_game_play(mv);
+        if (ok) {
+          cur.push(mv);
+          return;
+        }
+      }
+    }
+    if (BOARD.replayToWasm) {
+      BOARD.replayToWasm(eng.W, target);
+    } else {
+      eng.W.wasm_game_reset();
+      for (const mv of target) eng.W.wasm_game_play(mv);
+    }
+    if (eng.W.wasm_mcts_clear_cache) eng.W.wasm_mcts_clear_cache();
+    eng.mctsTreeDirty = true;
+    eng.syncedMoves = target.slice();
+  }
+
+  function ensureEngineReady(eng) {
+    if (!eng) return Promise.resolve(null);
+    if (eng.ready) return Promise.resolve(eng);
+    if (eng.initPromise) return eng.initPromise;
+    eng.initPromise = (async () => {
+      const blob = eng.idx === 0
+        ? { wasmBytes: BOOT.wasmBytes, weightsBytes: BOOT.weightsBytes }
+        : (BOOT.extraBlobs && BOOT.extraBlobs[eng.idx - 1]);
+      if (!blob) throw new Error(`Missing WASM/weights blob for engine ${eng.id}`);
+      const { instance } = await WebAssembly.instantiate(blob.wasmBytes, {});
+      const ew = instance.exports;
+      const fmt = eng.cfg.format;
+      const w = blob.weightsBytes;
+      let egpu = null;
+      if (fmt === 'mars') {
+        const n = w.length >>> 2;
+        const out = new Uint32Array(ew.memory.buffer, ew.wasm_get_params_ptr(), n);
+        for (let i = 0; i < n; i++) {
+          const rot = (w[i] | (w[n + i] << 8) | (w[2 * n + i] << 16) | (w[3 * n + i] << 24)) >>> 0;
+          out[i] = ((rot >>> 1) | (rot << 31)) >>> 0;
+        }
+        ew.wasm_init();
+        try { egpu = new MarsV4WebGL(ew); } catch (e) { egpu = null; }
+      } else if (fmt === 'hexode') {
+        new Uint8Array(ew.memory.buffer, ew.wasm_get_wire_ptr(), w.length).set(w);
+        const np = ew.wasm_init_hexode(w.length);
+        if (np < 0) throw new Error('wasm_init_hexode failed: ' + np);
+        try { egpu = new HexODEWebGL(ew, w); } catch (e) { egpu = null; }
+      } else {
+        new Uint8Array(ew.memory.buffer, ew.wasm_get_wire_ptr(), w.length).set(w);
+        const np = ew.wasm_init_ctrl1(w.length);
+        if (np < 0) throw new Error('wasm_init_ctrl1 failed: ' + np);
+        try { egpu = new Ctrl1WebGL(ew); } catch (e) { egpu = null; }
+      }
+      eng.W = ew;
+      eng.gpu = egpu;
+      eng.useGpu = !!(preferGpu && egpu && egpu.ready);
+      eng.ready = true;
+      if (eng.idx > 0) {
+        eng.syncedMoves = [];
+        syncEngineToBoard(eng);
+      }
+      return eng;
+    })().catch((err) => {
+      eng.initPromise = null;
+      throw err;
+    });
+    return eng.initPromise;
   }
 
   // --- Neural Evaluation Helpers ---
-  function evalBatchAuto(B) {
-    if (useGpu && gpu && gpu.ready) gpu.evalBatch(B);
-    else W.wasm_eval_batch_cpu(B);
+  function evalBatchAuto(eng, B) {
+    if (eng.useGpu && eng.gpu && eng.gpu.ready) eng.gpu.evalBatch(B);
+    else eng.W.wasm_eval_batch_cpu(B);
   }
 
-  function readMctsResult(useLcb) {
-    const ptr = W.wasm_mcts_get_result(useLcb ? 1 : 0);
-    const M = (typeof W.wasm_mcts_get_max_legal === 'function') ? W.wasm_mcts_get_max_legal() : CFG.mctsMaxLegal;
-    const i32 = new Int32Array(W.memory.buffer, ptr, 18 + 4 * M);
-    const u32 = new Uint32Array(W.memory.buffer, ptr, 18 + 4 * M);
-    const f32 = new Float32Array(W.memory.buffer, ptr, 18 + 4 * M);
+  function readMctsResult(eng, useLcb) {
+    const ew = eng.W;
+    const ptr = ew.wasm_mcts_get_result(useLcb ? 1 : 0);
+    const M = (typeof ew.wasm_mcts_get_max_legal === 'function') ? ew.wasm_mcts_get_max_legal() : (eng.cfg.mctsMaxLegal || CFG.mctsMaxLegal);
+    const i32 = new Int32Array(ew.memory.buffer, ptr, 18 + 4 * M);
+    const u32 = new Uint32Array(ew.memory.buffer, ptr, 18 + 4 * M);
+    const f32 = new Float32Array(ew.memory.buffer, ptr, 18 + 4 * M);
     const nm = Math.max(0, Math.min(M, i32[17]));
     const pvLen = Math.max(0, Math.min(8, i32[6]));
     const pv = [];
@@ -1857,14 +2184,15 @@
 
   let activeWaveQueue = [];
 
-  function selectBatchSlot(slot, B, goal) {
-    const cPuct = CFG.cPuct || 1.5, fpu = CFG.fpuRed || 0.25;
-    if (W.wasm_mcts_select_batch_slot) return W.wasm_mcts_select_batch_slot(slot, B, goal, cPuct, 1.0, fpu, 1.0);
-    return W.wasm_mcts_select_batch(B, goal, cPuct, 1.0, fpu, 1.0);
+  function selectBatchSlot(eng, slot, B, goal) {
+    const cPuct = eng.cfg.cPuct || CFG.cPuct || 1.5;
+    const fpu = eng.cfg.fpuRed || CFG.fpuRed || 0.25;
+    if (eng.W.wasm_mcts_select_batch_slot) return eng.W.wasm_mcts_select_batch_slot(slot, B, goal, cPuct, 1.0, fpu, 1.0);
+    return eng.W.wasm_mcts_select_batch(B, goal, cPuct, 1.0, fpu, 1.0);
   }
-  function backpropSlot(slot, bn) {
-    if (W.wasm_mcts_expand_backprop_slot) W.wasm_mcts_expand_backprop_slot(slot, bn, 1.0);
-    else W.wasm_mcts_expand_backprop(bn, 1.0);
+  function backpropSlot(eng, slot, bn) {
+    if (eng.W.wasm_mcts_expand_backprop_slot) eng.W.wasm_mcts_expand_backprop_slot(slot, bn, 1.0);
+    else eng.W.wasm_mcts_expand_backprop(bn, 1.0);
   }
 
   // --- Quick 1-Eval Root Mind Refresh (when human turns on Spinor Mind!) ---
@@ -1872,14 +2200,20 @@
     if (!W || isFairPlayLocked()) return;
     const st = BOARD.getState();
     if (st.terminal || st.autoPass || searchActive) return;
-    BOARD.prepareMctsReset(!mctsTreeDirty);
-    mctsTreeDirty = false;
-    const bn = selectBatchSlot(0, 1, 1);
-    if (bn > 0) {
-      evalBatchAuto(bn);
-      backpropSlot(0, bn);
+    const eng = getUiEngine();
+    if (!eng.ready) {
+      ensureEngineReady(eng).then(() => { if (!searchActive && getEffectiveShowMind()) refreshMindRoot(); }).catch(() => {});
+      return;
     }
-    const res = readMctsResult(false);
+    syncEngineToBoard(eng);
+    BOARD.prepareMctsReset(!eng.mctsTreeDirty, eng.W);
+    eng.mctsTreeDirty = false;
+    const bn = selectBatchSlot(eng, 0, 1, 1);
+    if (bn > 0) {
+      evalBatchAuto(eng, bn);
+      backpropSlot(eng, 0, bn);
+    }
+    const res = readMctsResult(eng, false);
     populateMindFromResult(res);
     const qP1 = BOARD.evalFromP1(res.rootQ, st);
     updateEvalBar(qP1);
@@ -1910,6 +2244,7 @@
     }
 
     clearPendingTimers();
+    const eng = analyzeOnly ? getUiEngine() : getEngineForSide(st.turn, opts.engineId);
     const tSearchStart = performance.now();
     const hardDeadline = Number.isFinite(maxThinkMs)
       ? (tSearchStart + Math.max(25, maxThinkMs - 45))
@@ -1924,7 +2259,24 @@
     renderAll();
 
     const sideLabel = st.turn === 1 ? CFG.p1Label : CFG.p2Label;
-    setStatus(analyzeOnly ? `Analyzing best move for ${sideLabel}…` : `${CFG.modelDisplay} (${sideLabel}) thinking…`, true);
+    if (!eng.ready) {
+      setStatus(`Initializing ${eng.label}…`, true);
+      try {
+        await ensureEngineReady(eng);
+      } catch (e) {
+        if (mySeq === searchSeq) {
+          elBtnPlayNow.style.display = 'none';
+          searchActive = false;
+          setStatus(`Failed to initialize ${eng.label}: ${e?.message || e}`, false);
+          renderAll();
+        }
+        return null;
+      }
+      if (searchCancel || mySeq !== searchSeq) return null;
+      if (uiEngineId === eng.id) syncHwBadge(eng);
+    }
+    syncEngineToBoard(eng);
+    setStatus(analyzeOnly ? `Analyzing best move (${eng.label}) for ${sideLabel}…` : `${eng.label} (${sideLabel}) thinking…`, true);
 
     const isLegalMove = (stateObj, mv) => {
       if (mv === null || mv === undefined) return false;
@@ -1934,13 +2286,13 @@
 
     // 1. Check tactical/endgame solver first (skip Othello 25M sync endgame solver below 4000ms remaining!)
     const skipSyncOthelloSolver = (GAME_ID === 'othello' && maxThinkMs < 4000);
-    if (solverMode > 0 && !skipSyncOthelloSolver) {
-      const solv = BOARD.trySolver(solverMode, st, () => evalBatchAuto(1));
+    if (eng.solverMode > 0 && !skipSyncOthelloSolver) {
+      const solv = BOARD.trySolver(eng.solverMode, st, () => evalBatchAuto(eng, 1), eng.W);
       if (solv && solv.found && isLegalMove(st, solv.move)) {
         if (!isFairPlayLocked()) {
           elStatSolver.textContent = solv.label;
           if (solv.marginText) elStatMargin.textContent = solv.marginText;
-          elStatTree.textContent = 'Solver';
+          elStatTree.textContent = HAS_MULTI_ENGINES ? `${eng.label} · Solver` : 'Solver';
           elPvStrip.innerHTML = `<span>PV:</span> ${BOARD.formatMove(solv.move)} (Solved)`;
           updateEvalBar(solv.evalP1);
         }
@@ -1952,7 +2304,7 @@
           hintMoveId = solv.move;
           playSound('hint');
           const hintDesc = BOARD.formatHint ? BOARD.formatHint(solv.move, st) : BOARD.formatMove(solv.move);
-          setStatus(`Hint: ${hintDesc} (${solv.label})`, false);
+          setStatus(`Hint (${eng.label}): ${hintDesc} (${solv.label})`, false);
           renderAll();
           return solv.move;
         }
@@ -1979,28 +2331,28 @@
     }
 
     // 2. Chunked 3-Wave Pipelined PUCT MCTS loop (Triple-Buffered Async PBO CPU<->GPU overlap!)
-    BOARD.prepareMctsReset(!mctsTreeDirty);
-    mctsTreeDirty = false;
-    const goal = analyzeOnly ? Math.min(Math.max(400, targetSims), 4000) : Math.max(1, targetSims);
-    const usePipe = !!(useGpu && gpu && gpu.ready && gpu.supportsAsync && W.wasm_mcts_select_batch_slot && goal > 8);
-    const maxWaves = (usePipe && gpu.waveSlots >= 2) ? gpu.waveSlots : 2;
-    const batchSz = (useGpu && gpu && gpu.ready) ? Math.min(CFG.gpuBatch || 256, gpu.maxB || 256) : 8;
+    BOARD.prepareMctsReset(!eng.mctsTreeDirty, eng.W);
+    eng.mctsTreeDirty = false;
+    const goal = analyzeOnly ? Math.min(Math.max(400, eng.targetSims), 4000) : Math.max(1, eng.targetSims);
+    const usePipe = !!(eng.useGpu && eng.gpu && eng.gpu.ready && eng.gpu.supportsAsync && eng.W.wasm_mcts_select_batch_slot && goal > 8);
+    const maxWaves = (usePipe && eng.gpu.waveSlots >= 2) ? eng.gpu.waveSlots : 2;
+    const batchSz = (eng.useGpu && eng.gpu && eng.gpu.ready) ? Math.min(eng.cfg.gpuBatch || CFG.gpuBatch || 256, eng.gpu.maxB || 256) : 8;
     const tStart = performance.now();
-    let res = readMctsResult(goal >= 64);
+    let res = readMctsResult(eng, goal >= 64);
 
     // Ensure root is expanded at least once so even tight time cutoffs have neural priors
     if (res.rootDone === 0 && res.totalSims < goal) {
-      const bn0 = selectBatchSlot(0, 1, goal);
+      const bn0 = selectBatchSlot(eng, 0, 1, goal);
       if (bn0 > 0) {
-        evalBatchAuto(bn0);
-        backpropSlot(0, bn0);
+        evalBatchAuto(eng, bn0);
+        backpropSlot(eng, 0, bn0);
       }
-      res = readMctsResult(goal >= 64);
+      res = readMctsResult(eng, goal >= 64);
     }
 
     activeWaveQueue = [];
     let nextSlot = 0;
-    const getSims = () => (W.wasm_mcts_get_total_sims ? W.wasm_mcts_get_total_sims() : readMctsResult(false).totalSims);
+    const getSims = () => (eng.W.wasm_mcts_get_total_sims ? eng.W.wasm_mcts_get_total_sims() : readMctsResult(eng, false).totalSims);
     let totalSimsNow = res.totalSims;
     let loopIters = 0;
     while (!searchCancel && mySeq === searchSeq && !searchForceCommit && totalSimsNow < goal && performance.now() < hardDeadline) {
@@ -2016,9 +2368,9 @@
           const prevSims = totalSimsNow;
           if (activeWaveQueue.length < maxWaves) {
             const slot = nextSlot;
-            const bn = selectBatchSlot(slot, batchSz, goal);
+            const bn = selectBatchSlot(eng, slot, batchSz, goal);
             if (bn > 0) {
-              gpu.submitAsync(slot, bn);
+              eng.gpu.submitAsync(slot, bn);
               activeWaveQueue.push({ slot, bn });
               nextSlot = (nextSlot + 1) % maxWaves;
               submitted = true;
@@ -2026,8 +2378,8 @@
           }
           if (activeWaveQueue.length >= maxWaves || (!submitted && activeWaveQueue.length > 0)) {
             const done = activeWaveQueue.shift();
-            gpu.finishAsync(done.slot, done.bn);
-            backpropSlot(done.slot, done.bn);
+            eng.gpu.finishAsync(done.slot, done.bn);
+            backpropSlot(eng, done.slot, done.bn);
             totalSimsNow = getSims();
           } else if (!submitted && activeWaveQueue.length === 0) {
             totalSimsNow = getSims();
@@ -2040,8 +2392,8 @@
           if (alive) {
             while (activeWaveQueue.length > 0) {
               const done = activeWaveQueue.shift();
-              gpu.finishAsync(done.slot, done.bn);
-              backpropSlot(done.slot, done.bn);
+              eng.gpu.finishAsync(done.slot, done.bn);
+              backpropSlot(eng, done.slot, done.bn);
             }
             totalSimsNow = getSims();
           } else {
@@ -2054,22 +2406,22 @@
           (performance.now() - chunkStart) < 38 && performance.now() < hardDeadline
         ) {
           const prevSims = totalSimsNow;
-          const bn = selectBatchSlot(0, batchSz, goal);
+          const bn = selectBatchSlot(eng, 0, batchSz, goal);
           if (bn > 0) {
-            evalBatchAuto(bn);
-            backpropSlot(0, bn);
+            evalBatchAuto(eng, bn);
+            backpropSlot(eng, 0, bn);
           }
           totalSimsNow = getSims();
           if (bn === 0 && totalSimsNow === prevSims) { stuck = true; break; }
         }
       }
       if (searchCancel || mySeq !== searchSeq) break;
-      res = readMctsResult(goal >= 64);
+      res = readMctsResult(eng, goal >= 64);
       totalSimsNow = res.totalSims;
       const now = performance.now();
       const elapsed = Math.max(1, now - tStart);
       const sps = (res.totalSims * 1000) / elapsed;
-      if (res.totalSims >= 40) measuredSimsPerSec = measuredSimsPerSec * 0.6 + sps * 0.4;
+      if (res.totalSims >= 40) eng.measuredSimsPerSec = eng.measuredSimsPerSec * 0.6 + sps * 0.4;
 
       elThinkProg.style.width = `${Math.min(100, (res.totalSims / goal) * 100).toFixed(1)}%`;
       if (!isFairPlayLocked()) {
@@ -2077,7 +2429,7 @@
         updateTelemetry(res, st, sps, goal <= 1 ? '0-Ply Policy' : (usePipe ? `PUCT · ${maxWaves}-Wave PBO` : 'PUCT MCTS'));
       }
       setStatus(
-        `${analyzeOnly ? 'Hint' : CFG.modelDisplay} · ${res.totalSims.toLocaleString()} / ${goal.toLocaleString()} sims (${Math.round(sps).toLocaleString()}/s)`,
+        `${analyzeOnly ? `Hint (${eng.label})` : eng.label} · ${res.totalSims.toLocaleString()} / ${goal.toLocaleString()} sims (${Math.round(sps).toLocaleString()}/s)`,
         true
       );
       if (getEffectiveShowMind()) renderAll();
@@ -2104,12 +2456,12 @@
     let drainedExtra = false;
     while (activeWaveQueue.length > 0) {
       const done = activeWaveQueue.shift();
-      gpu.finishAsync(done.slot, done.bn);
-      backpropSlot(done.slot, done.bn);
+      eng.gpu.finishAsync(done.slot, done.bn);
+      backpropSlot(eng, done.slot, done.bn);
       drainedExtra = true;
     }
 
-    res = readMctsResult(goal >= 64);
+    res = readMctsResult(eng, goal >= 64);
     if (!isFairPlayLocked()) {
       populateMindFromResult(res);
       if (drainedExtra || loopIters === 0) {
@@ -2231,7 +2583,7 @@
     lastMoveId = moveId;
     hintMoveId = null;
     mindMap = new Map();
-    mctsTreeDirty = true;
+    markAllTreesDirty();
     if (meta && meta.clocks !== undefined) onlineState.clocks = meta.clocks;
     if (meta && meta.stateEpoch !== undefined) onlineState.stateEpoch = meta.stateEpoch;
 
@@ -2420,11 +2772,12 @@
 
     const sideLabel = st.turn === 1 ? CFG.p1Label : CFG.p2Label;
     if (isSideAi(st.turn)) {
+      const nextEng = getEngineForSide(st.turn);
       if (gameMode === 'aivsai' && aiPaused) {
-        setStatus(`AI vs AI paused — ${sideLabel} to move.`, false);
+        setStatus(`AI vs AI paused — ${nextEng.label} (${sideLabel}) to move.`, false);
         renderAll();
       } else {
-        setStatus(`${CFG.modelDisplay} (${sideLabel}) preparing next move…`, false);
+        setStatus(`${nextEng.label} (${sideLabel}) preparing next move…`, false);
         const ep = turnEpoch;
         turnTimerId = setTimeout(() => {
           turnTimerId = null;
@@ -2444,7 +2797,7 @@
     clearPendingTimers();
     searchCancel = true;
     searchSeq++;
-    if (searchActive || activeWaveQueue.length > 0) mctsTreeDirty = true;
+    if (searchActive || activeWaveQueue.length > 0) markAllTreesDirty();
     activeWaveQueue.length = 0;
     searchActive = false;
     elBtnPlayNow.style.display = 'none';
@@ -2461,8 +2814,7 @@
     matchEndPresented = false;
     BOARD.clearSelection?.();
     BOARD.reset();
-    W.wasm_mcts_clear_cache();
-    mctsTreeDirty = true;
+    clearAllMctsCaches();
     moveHistory = [];
     lastMoveId = null;
     hintMoveId = null;
@@ -2502,8 +2854,7 @@
     lastMoveId = moveHistory.length ? moveHistory[moveHistory.length - 1].moveId : null;
     hintMoveId = null;
     mindMap = new Map();
-    W.wasm_mcts_clear_cache();
-    mctsTreeDirty = true;
+    clearAllMctsCaches();
     resetTelemetry();
     playSound('undo');
     renderAll();
@@ -2552,7 +2903,7 @@
     BOARD.clearSelection?.();
     hintMoveId = null;
     mindMap = new Map();
-    mctsTreeDirty = true;
+    markAllTreesDirty();
     resetTelemetry();
 
     const prev = getViewPly();
@@ -2601,7 +2952,7 @@
     BOARD.clearSelection?.();
     hintMoveId = null;
     mindMap = new Map();
-    mctsTreeDirty = true;
+    markAllTreesDirty();
     resetTelemetry();
     BOARD.replayHistory(moveHistory.map(h => h.moveId));
     lastMoveId = moveHistory[total - 1].moveId;
@@ -2696,8 +3047,7 @@
     mindMap = new Map();
     aiPaused = false;
     lastMoveId = moveHistory.length ? moveHistory[moveHistory.length - 1].moveId : null;
-    W.wasm_mcts_clear_cache();
-    mctsTreeDirty = true;
+    clearAllMctsCaches();
     resetTelemetry();
     renderAll();
     advanceTurn();
@@ -2754,7 +3104,7 @@
         const hit = formatted.find(c => c.nf === 'swap');
         if (hit) return { ok: true, moveId: hit.mv };
       }
-    } else if (GAME_ID === 'go9' || GAME_ID === 'othello') {
+    } else if (GAME_ID === 'go9' || GAME_ID === 'go13' || GAME_ID === 'go19' || GAME_ID === 'othello') {
       if (nt === '--') {
         const hit = formatted.find(c => c.nf === 'pass');
         if (hit) return { ok: true, moveId: hit.mv };
@@ -2817,8 +3167,7 @@
     }
 
     moveHistory = parsed;
-    W.wasm_mcts_clear_cache();
-    mctsTreeDirty = true;
+    clearAllMctsCaches();
     resetTelemetry();
     if (gameMode === 'aivsai') aiPaused = true;
     clearGameOverFlourish();
@@ -3045,11 +3394,18 @@
 
   // --- Wire UI Events ---
   elBtnBackend.addEventListener('click', () => {
-    if (!gpu || !gpu.ready) return;
-    useGpu = !useGpu;
-    elHwDot.classList.toggle('gpu', useGpu);
-    elHwLabel.textContent = useGpu ? (CFG.fusion ? 'WebGL2 Fused GPU' : 'WebGL2 GPU') : 'WASM SIMD CPU';
-    measuredSimsPerSec = useGpu ? (CFG.defaultSpeed || 8000) : Math.max(80, Math.round((CFG.defaultSpeed || 8000) * 0.08));
+    const uiEng = getUiEngine();
+    if (!uiEng.ready || !uiEng.gpu || !uiEng.gpu.ready) return;
+    preferGpu = !uiEng.useGpu;
+    for (const eng of ENGINES) {
+      if (eng.ready) {
+        eng.useGpu = !!(preferGpu && eng.gpu && eng.gpu.ready);
+        eng.measuredSimsPerSec = eng.useGpu
+          ? (eng.cfg.defaultSpeed || 8000)
+          : Math.max(80, Math.round((eng.cfg.defaultSpeed || 8000) * 0.08));
+      }
+    }
+    syncHwBadge(uiEng);
     syncDifficultyUI();
   });
 
@@ -3168,8 +3524,7 @@
       stopReplayPlayback();
       if (replayPly < moveHistory.length) moveHistory = moveHistory.slice(0, replayPly);
       replayPly = null;
-      W.wasm_mcts_clear_cache();
-      mctsTreeDirty = true;
+      clearAllMctsCaches();
     }
     if (!commitMove(st.specialBtn.moveId, 'human') && prevReplayPly !== null) {
       moveHistory = prevHist;
@@ -3233,23 +3588,25 @@
   }
 
   elSimsSlider.addEventListener('input', () => {
-    targetSims = sliderToSims(Number(elSimsSlider.value));
+    const eng = getUiEngine();
+    eng.targetSims = sliderToSims(Number(elSimsSlider.value), eng);
     syncDifficultyUI();
   });
 
   elScalingSvg.addEventListener('click', (e) => {
+    const eng = getUiEngine();
     const rect = elScalingSvg.getBoundingClientRect();
     const xRel = (e.clientX - rect.left) / rect.width;
     const padL = 32 / 340, padR = 10 / 340;
     const t = Math.max(0, Math.min(1, (xRel - padL) / (1 - padL - padR)));
-    targetSims = sliderToSims(t * 1000);
+    eng.targetSims = sliderToSims(t * 1000, eng);
     syncDifficultyUI();
   });
 
   elSolverPills.addEventListener('click', (e) => {
     const btn = e.target.closest('.solver-pill');
     if (!btn) return;
-    solverMode = Number(btn.dataset.solver);
+    getUiEngine().solverMode = Number(btn.dataset.solver);
     syncDifficultyUI();
   });
 
@@ -3289,71 +3646,41 @@
     setStatus(copied ? 'Move transcript copied to clipboard.' : 'Clipboard blocked — copy directly from the Moves list.', searchActive);
   });
 
-  $('btnParity').addEventListener('click', () => {
+  $('btnParity').addEventListener('click', async () => {
     if (!W || searchActive || isFairPlayLocked()) return;
-    if (!gpu || !gpu.ready) {
-      elParityOut.textContent = 'WebGL2 unavailable — running on WASM SIMD CPU.';
+    const eng = getUiEngine();
+    if (!eng.ready) {
+      elParityOut.textContent = `Initializing ${eng.label}…`;
+      elParityOut.className = 'parity-out visible';
+      try {
+        await ensureEngineReady(eng);
+        if (uiEngineId === eng.id) syncHwBadge(eng);
+      } catch (e) {
+        elParityOut.textContent = `Init error (${eng.label}): ${e?.message || e}`;
+        elParityOut.className = 'parity-out visible warn';
+        return;
+      }
+    }
+    if (!eng.gpu || !eng.gpu.ready) {
+      elParityOut.textContent = `${eng.label}: WebGL2 unavailable — running on WASM SIMD CPU.`;
       elParityOut.className = 'parity-out visible warn';
       return;
     }
-    const res = BOARD.runParityTest(gpu);
-    elParityOut.textContent = res.summary;
+    syncEngineToBoard(eng);
+    const res = BOARD.runParityTest(eng.gpu, eng.W);
+    elParityOut.textContent = (HAS_MULTI_ENGINES ? `[${eng.label}] ` : '') + res.summary;
     elParityOut.className = 'parity-out visible' + (res.pass ? '' : ' warn');
   });
 
-  // --- Boot WASM + Unpack Weights + Init WebGL2 ---
-  const { instance } = await WebAssembly.instantiate(BOOT.wasmBytes, {});
-  W = instance.exports;
-
-  if (CFG.format === 'mars') {
-    const w = BOOT.weightsBytes;
-    const n = w.length >>> 2;
-    const out = new Uint32Array(W.memory.buffer, W.wasm_get_params_ptr(), n);
-    for (let i = 0; i < n; i++) {
-      const rot = (w[i] | (w[n + i] << 8) | (w[2 * n + i] << 16) | (w[3 * n + i] << 24)) >>> 0;
-      out[i] = ((rot >>> 1) | (rot << 31)) >>> 0;
-    }
-    W.wasm_init();
-    try { gpu = new MarsV4WebGL(W); } catch (e) { gpu = null; }
-  } else if (CFG.format === 'hexode') {
-    const w = BOOT.weightsBytes;
-    new Uint8Array(W.memory.buffer, W.wasm_get_wire_ptr(), w.length).set(w);
-    const np = W.wasm_init_hexode(w.length);
-    if (np < 0) throw new Error('wasm_init_hexode failed: ' + np);
-    try { gpu = new HexODEWebGL(W, w); } catch (e) { gpu = null; }
-  } else {
-    const w = BOOT.weightsBytes;
-    new Uint8Array(W.memory.buffer, W.wasm_get_wire_ptr(), w.length).set(w);
-    const np = W.wasm_init_ctrl1(w.length);
-    if (np < 0) throw new Error('wasm_init_ctrl1 failed: ' + np);
-    try { gpu = new Ctrl1WebGL(W); } catch (e) { gpu = null; }
-  }
-
-  useGpu = !!(gpu && gpu.ready);
-  elHwDot.classList.toggle('gpu', useGpu);
-  const fusedTag = CFG.fusion ? 'WebGL2 Fused GPU' : 'WebGL2 GPU';
-  elHwLabel.textContent = useGpu ? fusedTag : 'WASM SIMD CPU';
-  if (elFusionStrip && CFG.fusion && CFG.fusion.summaryBadge) {
-    elFusionStrip.style.display = 'block';
-    elFusionStrip.innerHTML = `<span>Compiler:</span> ${CFG.fusion.summaryBadge}`;
-  }
-  elGpuShort.textContent = useGpu
-    ? (gpu.rendererInfo || 'WebGL2')
-        .replace(/^ANGLE \((?:[^,]+,\s*)?/, '')
-        .replace(/\s*\(0x[0-9a-fA-F]+.*/, '')
-        .replace(/\s*Direct3D.*/i, '')
-        .trim()
-        .slice(0, 26)
-    : 'CPU SIMD128';
-
-  // Init default preset
-  const defPr = CAL.presets.find(p => p.id === CAL.defaultPreset) || CAL.presets[4] || CAL.presets[0];
-  targetSims = defPr.sims;
-  solverMode = defPr.solver;
+  // --- Boot Primary WASM + Unpack Weights + Init WebGL2 (Extra engines boot lazily on demand!) ---
+  await ensureEngineReady(ENGINES[0]);
+  W = ENGINES[0].W;
+  syncHwBadge(ENGINES[0]);
   buildPresets();
   syncDifficultyUI();
+  syncBotPickerUI();
 
-  // Init physical board adapter
+  // Init physical board adapter (always bound to primary canonical WASM W for rules & stateHash!)
   BOARD.init(W, CFG, $('boardMount'), {
     isHumanTurn,
     onHumanMove: async (mv) => {
@@ -3367,8 +3694,7 @@
         stopReplayPlayback();
         if (replayPly < moveHistory.length) moveHistory = moveHistory.slice(0, replayPly);
         replayPly = null;
-        W.wasm_mcts_clear_cache();
-        mctsTreeDirty = true;
+        clearAllMctsCaches();
       }
       if (!commitMove(mv, 'human') && prevReplayPly !== null) {
         moveHistory = prevHist;
@@ -3379,8 +3705,7 @@
     onRulesChanged: () => {
       if (!W || isOnlineLive()) return;
       if (searchActive) cancelSearch();
-      W.wasm_mcts_clear_cache();
-      mctsTreeDirty = true;
+      clearAllMctsCaches();
       const stNow = BOARD.getState();
       if (stNow.terminal) {
         elGoTitle.textContent = stNow.goTitle;
@@ -3533,8 +3858,7 @@
     lastMoveId = moveHistory.length > 0 ? moveHistory[moveHistory.length - 1].moveId : null;
     hintMoveId = null;
     mindMap = new Map();
-    W.wasm_mcts_clear_cache();
-    mctsTreeDirty = true;
+    clearAllMctsCaches();
     resetTelemetry();
 
     let stAfter = BOARD.getState();
@@ -3599,8 +3923,7 @@
     lastMoveId = moveHistory.length > 0 ? moveHistory[moveHistory.length - 1].moveId : null;
     hintMoveId = null;
     mindMap = new Map();
-    W.wasm_mcts_clear_cache();
-    mctsTreeDirty = true;
+    clearAllMctsCaches();
     resetTelemetry();
     playSound('undo');
     renderAll();
@@ -3628,8 +3951,7 @@
       moveHistory = moveHistory.slice(0, info.finalPly);
       BOARD.replayHistory(moveHistory.map(h => h.moveId));
       lastMoveId = moveHistory.length > 0 ? moveHistory[moveHistory.length - 1].moveId : null;
-      W.wasm_mcts_clear_cache();
-      mctsTreeDirty = true;
+      clearAllMctsCaches();
     }
 
     const alreadyPresented = matchEndPresented;
@@ -3729,8 +4051,7 @@
       BOARD.setRuleMode(onlineState.goRules, { silent: true, force: true });
     }
     BOARD.reset();
-    W.wasm_mcts_clear_cache();
-    mctsTreeDirty = true;
+    clearAllMctsCaches();
     moveHistory = [];
     lastMoveId = null;
     hintMoveId = null;
@@ -3767,8 +4088,8 @@
     renderAll();
   }
 
-  async function runBuiltInAiMove(maxThinkMs) {
-    return await runSearch(false, { maxThinkMs, returnMove: true });
+  async function runBuiltInAiMove(maxThinkMs, engineId = null) {
+    return await runSearch(false, { maxThinkMs, returnMove: true, engineId: engineId || onlineBotId });
   }
 
   function buildOnlineHostApi() {
@@ -3777,6 +4098,15 @@
       W,
       BOARD,
       GAME_ID,
+      getBuiltinEngines: () => ENGINES.map(e => ({ id: e.id, label: e.label })),
+      getSelectedOnlineEngine: () => onlineBotId,
+      setSelectedOnlineEngine: (id) => {
+        const eng = getEngineById(id);
+        onlineBotId = eng.id;
+        selectUiEngine(eng.id);
+        ensureEngineReady(eng).then(() => { if (uiEngineId === eng.id) syncHwBadge(eng); }).catch(() => {});
+        return eng.id;
+      },
       dom: {
         btnOnline: elBtnOnline,
         btnFlip: elBtnFlip,
