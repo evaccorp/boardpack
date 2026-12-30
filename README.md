@@ -4,7 +4,7 @@
 
 # BoardPack — AOT WebGL2 + WASM Kernel Fusion Compiler & Neural Board-Game Suite
 
-BoardPack compiles compact neural board-game models (`.ctrl1` Poincaré H³ / Möbius S² / Hybrid-ConvViT and `.mars` S² Spinor LLG + Kadanoff V-Cycle) together with freestanding C game rules and physical tabletop renderers into **single-file, zero-dependency, offline `.html` applications** (147–462 KiB each) built end-to-end with **Bazel**.
+BoardPack compiles compact neural board-game models (`.ctrl1` Poincaré H³ / Möbius S² / Hybrid-ConvViT, `.pdec4` HexODE S7 Chiral S²-LLG PDE, and `.mars` S² Spinor LLG + Kadanoff V-Cycle) together with freestanding C game rules and physical tabletop renderers into **single-file, zero-dependency, offline `.html` applications** (147–462 KiB each) built end-to-end with **Bazel**.
 
 Every standalone HTML embeds its compressed neural weights, AOT-fused WebGL2 GLSL ES 3.00 shaders, zero-import WASM SIMD128 rules + 3-wave Async PBO PUCT MCTS engine, interactive 1-turn board replays with transcript import/export, empirical Elo scaling curves, and an illustrated 4-step *How to Play* guide — with **zero external URLs, zero PII, zero WASM imports, and bit-verified GPU ↔ WASM FP32 parity (`glErr=0`)**.
 
@@ -37,8 +37,8 @@ The codebase cleanly separates the **engine + kernel fusion compiler** from **ea
 │   ├── web/                     # Game-agnostic tabletop UI shell, tutorial modal & parity harness
 │   ├── sdk/                     # Checkpoint parsers, quantization packers, PII auditor & calibration
 │   └── tests/                   # Fusion compiler unit tests (//engine/tests:fusion_compiler_test)
-├── games/                       # <<< 11 SELF-CONTAINED BOARD GAME INSTANCES >>>
-│   ├── BUILD.bazel              # //games:suite (11 HTMLs + gallery + companions) and //games:publish
+├── games/                       # <<< 10 SELF-CONTAINED BOARD GAME INSTANCES >>>
+│   ├── BUILD.bazel              # //games:suite (10 HTMLs + gallery + companions) and //games:publish
 │   ├── go_common/               # Shared Go engine (9/13/19 bitboards, Chinese & Japanese scoring, Neural/MC territory)
 │   ├── othello/                 # MarsV4 H4 · Othello 8×8 (+ exact α-β endgame solver)
 │   ├── chess/                   # Poincaré H³ 130K · FIDE Chess 8×8 (+ Mate-in-2 solver)
@@ -46,8 +46,8 @@ The codebase cleanly separates the **engine + kernel fusion compiler** from **ea
 │   ├── go13/                    # Poincaré H³ 128K + 2D Loxo-Rel · Go 13×13 (16-plane + Neural Ownership)
 │   ├── go19/                    # Poincaré H³ 256K + 2D Loxo-Rel · Go 19×19 (16-plane + Neural Ownership)
 │   ├── hex9/                    # Poincaré H³ 32K · Hex 9×9 (+ Pie rule & 1-ply connection solver)
-│   ├── hex11/                   # Poincaré H³ 32K + 2D Loxo-Rel · Hex 11×11
-│   ├── hexode/                  # HexODE S7 128K · Hex 11×11 (Chiral S²-LLG PDE + 184-T H-Search + df-pn)
+│   ├── hex11/                   # Unified Hex 11×11 (HexODE S7 128K + Poincaré H³ 32K dual-bot selector)
+│   ├── hexode/                  # HexODE S7 128K engine & native rules (bundled into games/hex11/hex11.html)
 │   ├── connect4/                # Poincaré H³ 18K · Connect Four 6×7 (+ Win/Block solver)
 │   ├── tak/                     # Poincaré H³ 18K · Tak 5×5 (stacks, walls, capstones & Tak check)
 │   └── santorini/               # Poincaré H³ 18K · Santorini 5×5 (360° rotatable isometric 3D diorama)
@@ -91,7 +91,8 @@ Measured live in Chrome WebGL2 (`NVIDIA GeForce RTX 5090`, 0 console errors acro
 | **Go 13×13 (128K)** | Poincaré H³ · 125,934 | 297.5 KiB | `175 → 77` (`-56.0%`) | `PASS · glErr=0 · ΔV=2.09e-7 · ΔLogit=1.84e-5` | **17,170 sims/s** |
 | **Go 19×19 (256K)** | Poincaré H³ · 254,030 | 462.1 KiB | `175 → 77` (`-56.0%`) | `PASS · glErr=0 · ΔV=1.19e-7 · ΔLogit=1.24e-5` | **4,205 sims/s** |
 
-Combined 10-game offline suite size (plus Gallery): **2,375.2 KiB** (2.32 MiB total).
+Combined 10-game offline suite size (plus Gallery, with unified dual-bot `hex11.html` bundling both **HexODE S7 128K** and **Poincaré H³ 32K** at 453.5 KiB): **2,902.4 KiB** (2.83 MiB total).
+Hex 11×11 (`web/hex11.html`) lets players choose **HexODE S7** (default) or **Poincaré H³** in Human-vs-AI, pair any combination (including `HexODE S7` vs `Poincaré H³`) in AI-vs-AI, and pick either bot as Seat Controller in online multiplayer.
 Go 9×9, 13×13, and 19×19 all support live-switchable **Chinese (Area, 7.5 Komi)** & **Japanese (Territory + Prisoners, 6.5 Komi)** scoring, **Atari (1-liberty) halos**, **group liberty hover inspection**, and **auto/click-to-toggle dead-stone review** at Game Over. Go 13×13 (128 KiB) and Go 19×19 (256 KiB) feature 16-plane tactical/liberty/Komi/ruleset inputs and a trained **per-intersection Neural Ownership head** for instant live territory & dead-stone estimation (Go 9×9 uses the WASM Monte-Carlo territory estimator).
 
 ---
@@ -106,18 +107,18 @@ Go 9×9, 13×13, and 19×19 all support live-switchable **Chinese (Area, 7.5 Kom
 ### Build, Test & Publish
 
 ```bash
-# Build all 11 fused standalone HTML tabletop games + gallery index.html + online companions
+# Build all 10 fused standalone HTML tabletop games + gallery index.html + online companions
 bazel build //games:suite
 
 # Build a single game instance (fuses kernels -> compiles WASM -> bundles HTML)
 bazel build //games/go19:go19
-bazel build //games/hexode:hexode
+bazel build //games/hex11:hex11
 bazel build //games/santorini:santorini
 
-# Run all 24 Bazel tests (fusion compiler + net audit + 11 native rules tests + 11 zero-PII/WASM audits)
+# Run all 23 Bazel tests (fusion compiler + net audit + 11 native rules tests + 10 zero-PII/WASM audits)
 bazel test //engine/... //games/...
 
-# Publish all 12 standalone offline HTML files + online companions into ./web/
+# Publish all 10 standalone offline HTML games + gallery index.html + online companions into ./web/
 bazel run //games:publish
 ```
 
@@ -127,7 +128,7 @@ Open `web/index.html` (or any individual `web/*.html` file directly from disk or
 Every game includes an integrated replay bar directly under the board and clickable move history:
 - **1-turn stepping & playback**: Use `|<`, `‹`, `▶ / ❚❚`, `›`, `>|`, the scrubber slider, clickable moves in the **Moves** tab, or keyboard shortcuts (`←`, `→`, `Home`, `End`) to inspect or animate any turn with full piece motion and sound (plus `0.5× / 1× / 2×` speed).
 - **One-turn branching**: Play a move directly on the board from any paused replay position (or click **Play Here**) to branch and continue immediately from that turn.
-- **Transcript import/export**: Use **Copy Transcript** and **Load / Load Transcript** to share or replay complete games across all 11 board games.
+- **Transcript import/export**: Use **Copy Transcript** and **Load / Load Transcript** to share or replay complete games across all 10 board games.
 
 ### Deploying to GitHub Pages
 This repository is preconfigured to publish `web/` via GitHub Actions ([`.github/workflows/pages.yml`](.github/workflows/pages.yml), [`web/.nojekyll`](web/.nojekyll), and [`web/robots.txt`](web/robots.txt)):
