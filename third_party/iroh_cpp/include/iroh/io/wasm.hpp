@@ -18,6 +18,9 @@ class WasmEventLoop final : public EventLoop {
   WasmEventLoop();
   ~WasmEventLoop() override;
 
+  WasmEventLoop(const WasmEventLoop&) = delete;
+  WasmEventLoop& operator=(const WasmEventLoop&) = delete;
+
   int64_t now_monotonic_us() const override;
   int64_t now_unix_us() const override;
 
@@ -40,11 +43,18 @@ class WasmHttpClient final : public HttpClient {
   WasmHttpClient();
   ~WasmHttpClient() override;
 
+  WasmHttpClient(const WasmHttpClient&) = delete;
+  WasmHttpClient& operator=(const WasmHttpClient&) = delete;
+
+  void set_block_private_ips(bool block) { block_private_ips_ = block; }
+  bool block_private_ips() const { return block_private_ips_; }
+
   RequestHandle send(HttpRequest request,
                      std::function<void(HttpResponse)> callback) override;
 
  private:
   std::shared_ptr<std::unordered_set<uint32_t>> owned_requests_;
+  bool block_private_ips_ = false;
 };
 
 // WebSocketClient backed by JS WebSocket (browser & Node 22+), binaryType="arraybuffer",
@@ -54,11 +64,18 @@ class WasmWebSocketClient final : public WebSocketClient {
   WasmWebSocketClient();
   ~WasmWebSocketClient() override;
 
+  WasmWebSocketClient(const WasmWebSocketClient&) = delete;
+  WasmWebSocketClient& operator=(const WasmWebSocketClient&) = delete;
+
+  void set_block_private_ips(bool block) { block_private_ips_ = block; }
+  bool block_private_ips() const { return block_private_ips_; }
+
   std::shared_ptr<WebSocketConnection> connect(WsConnectOptions options,
                                                WsCallbacks callbacks) override;
 
  private:
   std::shared_ptr<std::unordered_set<uint32_t>> owned_sockets_;
+  bool block_private_ips_ = false;
 };
 
 }  // namespace iroh::io

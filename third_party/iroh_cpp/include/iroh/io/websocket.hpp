@@ -26,6 +26,10 @@ struct WsConnectOptions {
   size_t max_message_size = 1024 * 1024;  // 1 MiB (matches iroh-relay)
   // Test-only escape hatch for self-signed loopback servers. Never set in production.
   bool insecure_skip_verify = false;
+  // If true, reject loopback/private/link-local/reserved IP literals,
+  // localhost/*.localhost hostnames, and DNS resolutions containing disallowed
+  // peer IPs (SSRF protection for untrusted peer relays).
+  bool block_private_ips = false;
 };
 
 struct WsCallbacks {

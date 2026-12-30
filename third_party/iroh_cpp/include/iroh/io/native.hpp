@@ -15,6 +15,11 @@
 
 namespace iroh::io {
 
+namespace native_detail {
+struct LoopControl;
+struct ClientOpTracker;
+}  // namespace native_detail
+
 #ifdef _WIN32
 using SocketFd = uintptr_t;
 inline constexpr SocketFd kInvalidSocketFd = static_cast<SocketFd>(~uintptr_t{0});
@@ -57,6 +62,11 @@ class NativeEventLoop final : public EventLoop {
   size_t active_socket_count() const { return watchers_.size(); }
   size_t pending_timers() const { return timers_.size(); }
 
+  // Internal lifetime & cross-thread wakeup control token for native_detail.
+  std::shared_ptr<native_detail::LoopControl> loop_control() const {
+    return control_;
+  }
+
  private:
   struct TimerKey {
     int64_t due_us = 0;
@@ -83,6 +93,7 @@ class NativeEventLoop final : public EventLoop {
   std::unordered_map<TimerId, int64_t> timer_due_by_id_;
   std::deque<std::function<void()>> posts_;
   std::unordered_map<SocketFd, SocketWatcher> watchers_;
+  std::shared_ptr<native_detail::LoopControl> control_;
 };
 
 // Non-blocking HTTP/1.1 client over TCP/OpenSSL TLS (loads Windows ROOT store
@@ -92,11 +103,20 @@ class NativeHttpClient final : public HttpClient {
   explicit NativeHttpClient(NativeEventLoop* loop);
   ~NativeHttpClient() override;
 
+  NativeHttpClient(const NativeHttpClient&) = delete;
+  NativeHttpClient& operator=(const NativeHttpClient&) = delete;
+
+  void set_block_private_ips(bool block) { block_private_ips_ = block; }
+  bool block_private_ips() const { return block_private_ips_; }
+
   RequestHandle send(HttpRequest request,
                      std::function<void(HttpResponse)> callback) override;
 
  private:
   NativeEventLoop* loop_ = nullptr;
+  std::shared_ptr<native_detail::LoopControl> loop_control_;
+  std::shared_ptr<native_detail::ClientOpTracker> op_tracker_;
+  bool block_private_ips_ = false;
 };
 
 // Non-blocking RFC 6455 WebSocket client over TCP/OpenSSL TLS (ws:// & wss://).
@@ -105,11 +125,20 @@ class NativeWebSocketClient final : public WebSocketClient {
   explicit NativeWebSocketClient(NativeEventLoop* loop);
   ~NativeWebSocketClient() override;
 
+  NativeWebSocketClient(const NativeWebSocketClient&) = delete;
+  NativeWebSocketClient& operator=(const NativeWebSocketClient&) = delete;
+
+  void set_block_private_ips(bool block) { block_private_ips_ = block; }
+  bool block_private_ips() const { return block_private_ips_; }
+
   std::shared_ptr<WebSocketConnection> connect(WsConnectOptions options,
                                                WsCallbacks callbacks) override;
 
  private:
   NativeEventLoop* loop_ = nullptr;
+  std::shared_ptr<native_detail::LoopControl> loop_control_;
+  std::shared_ptr<native_detail::ClientOpTracker> op_tracker_;
+  bool block_private_ips_ = false;
 };
 
 }  // namespace iroh::io

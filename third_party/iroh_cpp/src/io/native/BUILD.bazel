@@ -5,6 +5,7 @@ package(default_visibility = ["//visibility:public"])
 iroh_cc_library(
     name = "io_native",
     srcs = [
+        "loop_control.hpp",
         "native_event_loop.cc",
         "native_http_client.cc",
         "native_websocket_client.cc",

@@ -32,10 +32,13 @@ WasmWsRegistry& GetWsRegistry() {
 }
 
 EM_JS(void, iroh_wasm_ws_fail_async, (uint32_t id, const char* msg_ptr), {
-  const g = (globalThis.__irohIo ||= { timers: new Map(), fetches: new Map(), sockets: new Map() });
+  const root = (typeof Module !== 'undefined' ? Module : globalThis);
+  const g = (root.__irohIo ||= { timers: new Map(), fetches: new Map(), sockets: new Map() });
   const uid = id >>> 0;
   const msg = UTF8ToString(msg_ptr >>> 0);
-  const timer = setTimeout(() => {
+  const failEntry = { ws: null, timer: null, closed: false };
+  failEntry.timer = setTimeout(() => {
+    if (failEntry.closed || g.sockets.get(uid) !== failEntry) return;
     g.sockets.delete(uid);
     const n = lengthBytesUTF8(msg) + 1;
     const p = _malloc(n) >>> 0;
@@ -46,14 +49,15 @@ EM_JS(void, iroh_wasm_ws_fail_async, (uint32_t id, const char* msg_ptr), {
       if (p) _free(p);
     }
   }, 0);
-  g.sockets.set(uid, { ws: null, timer, closed: false });
+  g.sockets.set(uid, failEntry);
 });
 
 EM_JS(void, iroh_wasm_ws_connect,
       (uint32_t id, const char* url_ptr, const char* protos_ptr,
        double timeout_ms, double max_msg_bytes),
       {
-        const g = (globalThis.__irohIo ||= { timers: new Map(), fetches: new Map(), sockets: new Map() });
+        const root = (typeof Module !== 'undefined' ? Module : globalThis);
+        const g = (root.__irohIo ||= { timers: new Map(), fetches: new Map(), sockets: new Map() });
         const uid = id >>> 0;
         const url = UTF8ToString(url_ptr >>> 0);
         const protosRaw = UTF8ToString(protos_ptr >>> 0);
@@ -148,39 +152,43 @@ EM_JS(void, iroh_wasm_ws_connect,
         ws.onmessage = (ev) => {
           if (socketEntry.closed) return;
           if (typeof ev.data === 'string') {
-            const byteLen = lengthBytesUTF8(ev.data);
-            if (byteLen > max_msg_bytes) {
+            const u8 = new TextEncoder().encode(ev.data);
+            if (u8.byteLength > max_msg_bytes) {
               detachAndFail('WebSocket text message exceeds max_message_size', 1009);
               return;
             }
-            const p = _malloc(byteLen + 1) >>> 0;
-            if (!p) {
-              detachAndFail('WASM OOM allocating WebSocket text message', 1011);
-              return;
-            }
+            const len = u8.byteLength >>> 0;
+            let p = 0;
             try {
-              stringToUTF8(ev.data, p, byteLen + 1);
-              _iroh_wasm_on_ws_text(uid, p);
+              if (len > 0) {
+                p = _malloc(len) >>> 0;
+                if (!p) {
+                  detachAndFail('WASM OOM allocating WebSocket text message', 1011);
+                  return;
+                }
+                HEAPU8.set(u8, p);
+              }
+              _iroh_wasm_on_ws_text(uid, p, len);
             } finally {
-              _free(p);
+              if (p) _free(p);
             }
           } else if (ev.data instanceof ArrayBuffer) {
             const u8 = new Uint8Array(ev.data);
-            const len = u8.byteLength >>> 0;
-            if (len > max_msg_bytes) {
+            if (u8.byteLength > max_msg_bytes) {
               detachAndFail('WebSocket frame exceeds max_message_size', 1009);
               return;
             }
+            const len = u8.byteLength >>> 0;
             let p = 0;
-            if (len > 0) {
-              p = _malloc(len) >>> 0;
-              if (!p) {
-                detachAndFail('WASM OOM allocating WebSocket binary frame', 1011);
-                return;
-              }
-              HEAPU8.set(u8, p);
-            }
             try {
+              if (len > 0) {
+                p = _malloc(len) >>> 0;
+                if (!p) {
+                  detachAndFail('WASM OOM allocating WebSocket binary frame', 1011);
+                  return;
+                }
+                HEAPU8.set(u8, p);
+              }
               _iroh_wasm_on_ws_binary(uid, p, len);
             } finally {
               if (p) _free(p);
@@ -193,21 +201,21 @@ EM_JS(void, iroh_wasm_ws_connect,
             ev.data.arrayBuffer().then((ab) => {
               if (socketEntry.closed || g.sockets.get(uid) !== socketEntry) return;
               const u8 = new Uint8Array(ab);
-              const len = u8.byteLength >>> 0;
-              if (len > max_msg_bytes) {
+              if (u8.byteLength > max_msg_bytes) {
                 detachAndFail('WebSocket frame exceeds max_message_size', 1009);
                 return;
               }
+              const len = u8.byteLength >>> 0;
               let p = 0;
-              if (len > 0) {
-                p = _malloc(len) >>> 0;
-                if (!p) {
-                  detachAndFail('WASM OOM allocating WebSocket binary frame', 1011);
-                  return;
-                }
-                HEAPU8.set(u8, p);
-              }
               try {
+                if (len > 0) {
+                  p = _malloc(len) >>> 0;
+                  if (!p) {
+                    detachAndFail('WASM OOM allocating WebSocket binary frame', 1011);
+                    return;
+                  }
+                  HEAPU8.set(u8, p);
+                }
                 _iroh_wasm_on_ws_binary(uid, p, len);
               } finally {
                 if (p) _free(p);
@@ -238,11 +246,17 @@ EM_JS(void, iroh_wasm_ws_connect,
           ws.onerror = null;
           ws.onclose = null;
           g.sockets.delete(uid);
-          const reasonPtr = allocUtf8(ev && ev.reason ? String(ev.reason) : "");
+          const u8 = new TextEncoder().encode(ev && ev.reason ? String(ev.reason) : "");
+          const len = u8.byteLength >>> 0;
+          let p = 0;
           try {
-            _iroh_wasm_on_ws_close(uid, (ev && ev.code) ? ev.code : 1006, reasonPtr);
+            if (len > 0) {
+              p = _malloc(len) >>> 0;
+              if (p) HEAPU8.set(u8, p);
+            }
+            _iroh_wasm_on_ws_close(uid, (ev && ev.code) ? ev.code : 1006, p, p ? len : 0);
           } finally {
-            if (reasonPtr) _free(reasonPtr);
+            if (p) _free(p);
           }
         };
       });
@@ -250,12 +264,15 @@ EM_JS(void, iroh_wasm_ws_connect,
 EM_JS(int, iroh_wasm_ws_send_binary,
       (uint32_t id, const uint8_t* ptr, uint32_t len),
       {
-        const g = globalThis.__irohIo;
+        const g = (typeof Module !== 'undefined' ? Module : globalThis).__irohIo;
         if (!g || !g.sockets) return 0;
         const entry = g.sockets.get(id >>> 0);
         if (!entry || entry.closed || !entry.ws || entry.ws.readyState !== 1) return 0;
         const uPtr = ptr >>> 0;
         const uLen = len >>> 0;
+        const kMaxBuffered = 16 * 1024 * 1024;
+        const buffered = Number(entry.ws.bufferedAmount || 0);
+        if (uLen > kMaxBuffered || buffered > kMaxBuffered - uLen) return 0;
         const copy = uLen > 0 ? HEAPU8.slice(uPtr, uPtr + uLen) : new Uint8Array(0);
         try {
           entry.ws.send(copy);
@@ -265,31 +282,42 @@ EM_JS(int, iroh_wasm_ws_send_binary,
         }
       });
 
-EM_JS(void, iroh_wasm_ws_close, (uint32_t id, int code, const char* reason_ptr), {
-  const g = globalThis.__irohIo;
-  if (!g || !g.sockets) return;
-  const uid = id >>> 0;
-  const entry = g.sockets.get(uid);
-  if (!entry) return;
-  entry.closed = true;
-  if (entry.timer !== null) {
-    clearTimeout(entry.timer);
-    entry.timer = null;
-  }
-  g.sockets.delete(uid);
-  if (entry.ws) {
-    entry.ws.onopen = null;
-    entry.ws.onmessage = null;
-    entry.ws.onerror = null;
-    entry.ws.onclose = null;
-    const reason = reason_ptr ? UTF8ToString(reason_ptr >>> 0) : "";
-    try {
-      entry.ws.close(code, reason);
-    } catch (_) {
-      try { entry.ws.close(); } catch (__) {}
-    }
-  }
-});
+EM_JS(void, iroh_wasm_ws_close,
+      (uint32_t id, int code, const char* reason_ptr, uint32_t reason_len),
+      {
+        const g = (typeof Module !== 'undefined' ? Module : globalThis).__irohIo;
+        if (!g || !g.sockets) return;
+        const uid = id >>> 0;
+        const entry = g.sockets.get(uid);
+        if (!entry) return;
+        entry.closed = true;
+        if (entry.timer !== null) {
+          clearTimeout(entry.timer);
+          entry.timer = null;
+        }
+        g.sockets.delete(uid);
+        if (entry.ws) {
+          entry.ws.onopen = null;
+          entry.ws.onmessage = null;
+          entry.ws.onerror = null;
+          entry.ws.onclose = null;
+          try {
+            if (code === 1005) {
+              entry.ws.close();
+            } else {
+              const uPtr = reason_ptr >>> 0;
+              const uLen = reason_len >>> 0;
+              const reason = (uPtr && uLen > 0)
+                  ? new TextDecoder('utf-8', { ignoreBOM: true }).decode(HEAPU8.slice(uPtr, uPtr + uLen))
+                  : "";
+              const wireCode = (code === 1000 || (code >= 3000 && code <= 4999)) ? code : 1000;
+              entry.ws.close(wireCode, reason);
+            }
+          } catch (_) {
+            try { entry.ws.close(); } catch (__) {}
+          }
+        }
+      });
 
 class WasmWebSocketState final {
  public:
@@ -315,8 +343,16 @@ class WasmWebSocketState final {
     if (closed_) return;
     closed_ = true;
     open_ = false;
-    std::string r(reason);
-    iroh_wasm_ws_close(id_, static_cast<int>(code), r.c_str());
+    if (code == 1005) {
+      iroh_wasm_ws_close(id_, 1005, nullptr, 0);
+    } else {
+      const uint16_t norm_code =
+          (code == 1000 || (code >= 3000 && code <= 4999)) ? code : 1000;
+      std::string r = TruncateUtf8Bytes(reason, 123);
+      iroh_wasm_ws_close(id_, static_cast<int>(norm_code),
+                         r.empty() ? nullptr : r.data(),
+                         static_cast<uint32_t>(r.size()));
+    }
     if (auto owner = owner_set_.lock()) {
       owner->erase(id_);
     }
@@ -440,12 +476,16 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_on_ws_binary(uint32_t id,
 }
 
 EMSCRIPTEN_KEEPALIVE void iroh_wasm_on_ws_text(uint32_t id,
-                                               const char* text_cstr) {
+                                               const char* text_ptr,
+                                               uint32_t text_len) {
   auto& reg = GetWsRegistry();
   auto it = reg.conns.find(id);
   if (it == reg.conns.end()) return;
   auto conn = it->second;
-  conn->handle_text(text_cstr != nullptr ? text_cstr : "");
+  conn->handle_text(
+      text_ptr != nullptr && text_len > 0
+          ? std::string_view(text_ptr, static_cast<size_t>(text_len))
+          : std::string_view{});
 }
 
 EMSCRIPTEN_KEEPALIVE void iroh_wasm_on_ws_error(uint32_t id,
@@ -468,14 +508,18 @@ EMSCRIPTEN_KEEPALIVE void iroh_wasm_on_ws_fatal_error(uint32_t id,
 }
 
 EMSCRIPTEN_KEEPALIVE void iroh_wasm_on_ws_close(uint32_t id, int code,
-                                                const char* reason_cstr) {
+                                                const char* reason_ptr,
+                                                uint32_t reason_len) {
   auto& reg = GetWsRegistry();
   auto it = reg.conns.find(id);
   if (it == reg.conns.end()) return;
   auto conn = std::move(it->second);
   reg.conns.erase(it);
-  conn->handle_close(static_cast<uint16_t>(code),
-                     reason_cstr != nullptr ? reason_cstr : "");
+  conn->handle_close(
+      static_cast<uint16_t>(code),
+      reason_ptr != nullptr && reason_len > 0
+          ? std::string_view(reason_ptr, static_cast<size_t>(reason_len))
+          : std::string_view{});
 }
 
 }  // extern "C"
@@ -496,7 +540,7 @@ WasmWebSocketClient::~WasmWebSocketClient() {
       auto st = it->second;
       st->close(1000, "");
     } else {
-      iroh_wasm_ws_close(id, 1000, "");
+      iroh_wasm_ws_close(id, 1000, nullptr, 0);
       reg.conns.erase(id);
     }
   }
@@ -529,22 +573,35 @@ std::shared_ptr<WebSocketConnection> WasmWebSocketClient::connect(
     return handle;
   }
 
+  const bool effective_block_private =
+      block_private_ips_ || options.block_private_ips;
+  if (effective_block_private &&
+      IsDisallowedPeerHost(parsed->host, parsed->is_ipv6)) {
+    iroh_wasm_ws_fail_async(id, "Blocked private/disallowed peer host");
+    return handle;
+  }
+
   if (!options.auth_token.empty() &&
       !IsValidHttpHeaderValue(options.auth_token)) {
     iroh_wasm_ws_fail_async(id, "Invalid characters in WebSocket auth_token");
     return handle;
   }
 
+  std::unordered_set<std::string> seen_protos;
   for (const auto& proto : options.subprotocols) {
     if (!IsValidHttpToken(proto)) {
       iroh_wasm_ws_fail_async(id, "Invalid WebSocket subprotocol token");
       return handle;
     }
+    if (!seen_protos.insert(proto).second) {
+      iroh_wasm_ws_fail_async(id, "Duplicate WebSocket subprotocol");
+      return handle;
+    }
   }
 
-  std::string hdr_err;
-  if (!ValidateHttpHeaders(options.extra_headers, &hdr_err)) {
-    iroh_wasm_ws_fail_async(id, hdr_err.c_str());
+  if (!options.extra_headers.empty()) {
+    iroh_wasm_ws_fail_async(
+        id, "Custom WebSocket extra_headers are not supported in WASM");
     return handle;
   }
 

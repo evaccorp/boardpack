@@ -18,13 +18,11 @@ char AsciiLower(char c) {
   return c;
 }
 
-std::string_view TrimAscii(std::string_view sv) {
-  while (!sv.empty() &&
-         (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r')) {
+std::string_view TrimOws(std::string_view sv) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
     sv.remove_prefix(1);
   }
-  while (!sv.empty() &&
-         (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r')) {
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
     sv.remove_suffix(1);
   }
   return sv;
@@ -39,11 +37,20 @@ bool IsAsciiHexDigit(char c) {
          (c >= 'A' && c <= 'F');
 }
 
-bool IsValidIpv4DottedQuad(std::string_view s) {
+uint8_t HexValue(char c) {
+  if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+  if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+  return static_cast<uint8_t>(c - 'A' + 10);
+}
+
+bool ParseIpv4DottedQuadBytes(std::string_view s,
+                             std::array<uint8_t, 4>* out) {
   if (s.empty() || s.size() > 15) return false;
+  std::array<uint8_t, 4> bytes{};
   int parts = 0;
   size_t start = 0;
   while (start <= s.size()) {
+    if (parts >= 4) return false;
     const size_t dot = s.find('.', start);
     const std::string_view seg =
         (dot == std::string_view::npos) ? s.substr(start)
@@ -56,16 +63,24 @@ bool IsValidIpv4DottedQuad(std::string_view s) {
       val = val * 10U + static_cast<uint32_t>(c - '0');
     }
     if (val > 255U) return false;
+    bytes[static_cast<size_t>(parts)] = static_cast<uint8_t>(val);
     ++parts;
     if (dot == std::string_view::npos) break;
     start = dot + 1;
   }
-  return parts == 4;
+  if (parts != 4) return false;
+  if (out) *out = bytes;
+  return true;
 }
 
-// Strict RFC 4291 / RFC 3986 IPv6 address literal validator (rejects zone IDs,
-// hostnames, and standalone IPv4 addresses inside brackets).
-bool IsValidIpv6Literal(std::string_view s) {
+bool IsValidIpv4DottedQuad(std::string_view s) {
+  return ParseIpv4DottedQuadBytes(s, nullptr);
+}
+
+// Strict RFC 4291 / RFC 3986 IPv6 address literal parser producing 16
+// network-order bytes (rejects zone IDs, hostnames, and standalone IPv4
+// addresses inside brackets).
+bool ParseIpv6LiteralBytes(std::string_view s, std::array<uint8_t, 16>* out) {
   if (s.size() < 2 || s.size() > 45) return false;
 
   const size_t dbl = s.find("::");
@@ -78,8 +93,14 @@ bool IsValidIpv6Literal(std::string_view s) {
   const std::string_view right =
       has_dbl ? s.substr(dbl + 2) : std::string_view{};
 
-  int groups = 0;
-  auto parse_side = [&](std::string_view part, bool allow_ipv4_last) -> bool {
+  std::array<uint16_t, 8> left_groups{};
+  std::array<uint16_t, 8> right_groups{};
+  size_t left_count = 0;
+  size_t right_count = 0;
+
+  auto parse_side = [&](std::string_view part, bool allow_ipv4_last,
+                        std::array<uint16_t, 8>* dest,
+                        size_t* count_out) -> bool {
     if (part.empty()) return true;
     size_t pos = 0;
     while (pos <= part.size()) {
@@ -90,16 +111,23 @@ bool IsValidIpv6Literal(std::string_view s) {
       if (seg.empty()) return false;
 
       if (seg.find('.') != std::string_view::npos) {
-        if (!allow_ipv4_last || !is_last || !IsValidIpv4DottedQuad(seg)) {
+        std::array<uint8_t, 4> v4{};
+        if (!allow_ipv4_last || !is_last ||
+            !ParseIpv4DottedQuadBytes(seg, &v4) || *count_out + 2 > 8) {
           return false;
         }
-        groups += 2;
+        (*dest)[(*count_out)++] =
+            static_cast<uint16_t>((static_cast<uint16_t>(v4[0]) << 8) | v4[1]);
+        (*dest)[(*count_out)++] =
+            static_cast<uint16_t>((static_cast<uint16_t>(v4[2]) << 8) | v4[3]);
       } else {
-        if (seg.size() > 4) return false;
+        if (seg.size() > 4 || *count_out + 1 > 8) return false;
+        uint16_t val = 0;
         for (char c : seg) {
           if (!IsAsciiHexDigit(c)) return false;
+          val = static_cast<uint16_t>((val << 4) | HexValue(c));
         }
-        ++groups;
+        (*dest)[(*count_out)++] = val;
       }
 
       if (is_last) break;
@@ -108,10 +136,177 @@ bool IsValidIpv6Literal(std::string_view s) {
     return true;
   };
 
-  if (!parse_side(left, /*allow_ipv4_last=*/!has_dbl)) return false;
-  if (!parse_side(right, /*allow_ipv4_last=*/true)) return false;
+  if (!parse_side(left, /*allow_ipv4_last=*/!has_dbl, &left_groups,
+                  &left_count)) {
+    return false;
+  }
+  if (!parse_side(right, /*allow_ipv4_last=*/true, &right_groups,
+                  &right_count)) {
+    return false;
+  }
 
-  return has_dbl ? (groups <= 7) : (groups == 8);
+  const size_t total = left_count + right_count;
+  if (has_dbl ? (total > 7) : (total != 8)) return false;
+
+  if (out) {
+    std::array<uint16_t, 8> words{};
+    for (size_t i = 0; i < left_count; ++i) {
+      words[i] = left_groups[i];
+    }
+    const size_t right_start = 8 - right_count;
+    for (size_t i = 0; i < right_count; ++i) {
+      words[right_start + i] = right_groups[i];
+    }
+    for (size_t i = 0; i < 8; ++i) {
+      (*out)[i * 2] = static_cast<uint8_t>((words[i] >> 8) & 0xFFU);
+      (*out)[i * 2 + 1] = static_cast<uint8_t>(words[i] & 0xFFU);
+    }
+  }
+  return true;
+}
+
+bool IsValidIpv6Literal(std::string_view s) {
+  return ParseIpv6LiteralBytes(s, nullptr);
+}
+
+bool IsRfc3986PcharNoPct(unsigned char c) {
+  if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+      (c >= '0' && c <= '9')) {
+    return true;
+  }
+  switch (c) {
+    case '-':
+    case '.':
+    case '_':
+    case '~':
+    case '!':
+    case '$':
+    case '&':
+    case '\'':
+    case '(':
+    case ')':
+    case '*':
+    case '+':
+    case ',':
+    case ';':
+    case '=':
+    case ':':
+    case '@':
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsValidTargetPart(std::string_view part, bool allow_question_mark) {
+  for (size_t i = 0; i < part.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(part[i]);
+    if (c == '%') {
+      if (i + 2 >= part.size() || !IsAsciiHexDigit(part[i + 1]) ||
+          !IsAsciiHexDigit(part[i + 2])) {
+        return false;
+      }
+      i += 2;
+      continue;
+    }
+    if (c == '/' || (allow_question_mark && c == '?') ||
+        IsRfc3986PcharNoPct(c)) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+bool IsDotSegment(std::string_view seg) {
+  return seg == "." || AsciiEqualsIgnoreCase(seg, "%2e");
+}
+
+bool IsDotDotSegment(std::string_view seg) {
+  if (seg.size() == 2) return seg == "..";
+  if (seg.size() == 4) {
+    return (seg[0] == '.' && AsciiEqualsIgnoreCase(seg.substr(1), "%2e")) ||
+           (AsciiEqualsIgnoreCase(seg.substr(0, 3), "%2e") && seg[3] == '.');
+  }
+  if (seg.size() == 6) {
+    return AsciiEqualsIgnoreCase(seg.substr(0, 3), "%2e") &&
+           AsciiEqualsIgnoreCase(seg.substr(3, 3), "%2e");
+  }
+  return false;
+}
+
+// RFC 3986 §5.2.4 dot-segment removal on an absolute path (must start with '/').
+std::string NormalizeAbsPath(std::string_view path) {
+  std::vector<std::string_view> stack;
+  bool trailing_slash = false;
+  size_t pos = 1;
+  while (pos <= path.size()) {
+    const size_t slash = path.find('/', pos);
+    const bool is_last = (slash == std::string_view::npos);
+    const std::string_view seg =
+        is_last ? path.substr(pos) : path.substr(pos, slash - pos);
+    if (IsDotSegment(seg)) {
+      trailing_slash = true;
+    } else if (IsDotDotSegment(seg)) {
+      if (!stack.empty()) {
+        stack.pop_back();
+      }
+      trailing_slash = true;
+    } else if (is_last && seg.empty()) {
+      trailing_slash = true;
+    } else {
+      stack.push_back(seg);
+      trailing_slash = false;
+    }
+    if (is_last) break;
+    pos = slash + 1;
+  }
+  std::string out;
+  out.reserve(path.size());
+  for (const auto& s : stack) {
+    out.push_back('/');
+    out.append(s);
+  }
+  if (out.empty()) {
+    return "/";
+  }
+  if (trailing_slash) {
+    out.push_back('/');
+  }
+  return out;
+}
+
+bool IsAllAsciiDigits(std::string_view s) {
+  if (s.empty()) return false;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+  }
+  return true;
+}
+
+bool IsNumericHostLabel(std::string_view label) {
+  if (label.empty()) return false;
+  if (IsAllAsciiDigits(label)) return true;
+  if (label.size() >= 2 && label[0] == '0' &&
+      (label[1] == 'x' || label[1] == 'X')) {
+    for (size_t i = 2; i < label.size(); ++i) {
+      if (!IsAsciiHexDigit(label[i])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool AllZero(const std::array<uint8_t, 16>& ip, size_t start, size_t end) {
+  for (size_t i = start; i < end; ++i) {
+    if (ip[i] != 0) return false;
+  }
+  return true;
+}
+
+std::array<uint8_t, 4> EmbeddedV4(const std::array<uint8_t, 16>& ip,
+                                  size_t offset) {
+  return {ip[offset], ip[offset + 1], ip[offset + 2], ip[offset + 3]};
 }
 
 }  // namespace
@@ -142,7 +337,7 @@ bool AsciiContainsTokenIgnoreCase(std::string_view header_value,
         (comma == std::string_view::npos)
             ? header_value.substr(start)
             : header_value.substr(start, comma - start);
-    if (AsciiEqualsIgnoreCase(TrimAscii(part), token)) {
+    if (AsciiEqualsIgnoreCase(TrimOws(part), token)) {
       return true;
     }
     if (comma == std::string_view::npos) break;
@@ -242,6 +437,237 @@ bool ValidateHttpHeaders(std::span<const HttpHeader> headers,
   return true;
 }
 
+bool ValidateHttpRequestHeaders(HttpMethod method,
+                                std::span<const HttpHeader> headers,
+                                size_t body_size,
+                                std::string* err) {
+  auto fail = [&](const char* msg) {
+    if (err) *err = msg;
+    return false;
+  };
+  if (!ValidateHttpHeaders(headers, err)) {
+    return false;
+  }
+  if ((method == HttpMethod::kGet || method == HttpMethod::kHead) &&
+      body_size > 0) {
+    return fail("GET/HEAD requests must not include a body");
+  }
+
+  bool saw_host = false;
+  bool saw_cl = false;
+  bool saw_auth = false;
+  bool saw_ua = false;
+  bool saw_conn = false;
+
+  for (const auto& h : headers) {
+    if (AsciiEqualsIgnoreCase(h.name, "Transfer-Encoding")) {
+      return fail("Transfer-Encoding request header is not allowed");
+    }
+    if (AsciiEqualsIgnoreCase(h.name, "Host")) {
+      if (saw_host) return fail("Duplicate Host header");
+      saw_host = true;
+    } else if (AsciiEqualsIgnoreCase(h.name, "Authorization")) {
+      if (saw_auth) return fail("Duplicate Authorization header");
+      saw_auth = true;
+    } else if (AsciiEqualsIgnoreCase(h.name, "User-Agent")) {
+      if (saw_ua) return fail("Duplicate User-Agent header");
+      saw_ua = true;
+    } else if (AsciiEqualsIgnoreCase(h.name, "Connection")) {
+      if (saw_conn) return fail("Duplicate Connection header");
+      saw_conn = true;
+      if (!AsciiEqualsIgnoreCase(TrimOws(h.value), "close")) {
+        return fail("Only Connection: close is allowed");
+      }
+    } else if (AsciiEqualsIgnoreCase(h.name, "Content-Length")) {
+      if (saw_cl) return fail("Duplicate Content-Length header");
+      saw_cl = true;
+      if (!IsAllAsciiDigits(h.value)) {
+        return fail("Invalid Content-Length header");
+      }
+      size_t explicit_len = 0;
+      auto [ptr, ec] = std::from_chars(
+          h.value.data(), h.value.data() + h.value.size(), explicit_len);
+      if (ec != std::errc{} || ptr != h.value.data() + h.value.size()) {
+        return fail("Invalid Content-Length header");
+      }
+      if (explicit_len != body_size) {
+        return fail("Content-Length does not match request body size");
+      }
+    }
+  }
+  return true;
+}
+
+bool IsDisallowedPeerIpv4(std::array<uint8_t, 4> ip) {
+  const uint8_t a = ip[0];
+  const uint8_t b = ip[1];
+  const uint8_t c = ip[2];
+  if (a == 0) return true;                             // 0.0.0.0/8
+  if (a == 10) return true;                            // 10.0.0.0/8
+  if (a == 100 && (b & 0xC0U) == 64U) return true;     // 100.64.0.0/10
+  if (a == 127) return true;                           // 127.0.0.0/8
+  if (a == 169 && b == 254) return true;               // 169.254.0.0/16
+  if (a == 172 && (b & 0xF0U) == 16U) return true;     // 172.16.0.0/12
+  if (a == 192 && b == 0 && c == 0) return true;       // 192.0.0.0/24
+  if (a == 192 && b == 0 && c == 2) return true;       // 192.0.2.0/24
+  if (a == 192 && b == 168) return true;               // 192.168.0.0/16
+  if (a == 198 && (b & 0xFEU) == 18U) return true;     // 198.18.0.0/15
+  if (a == 198 && b == 51 && c == 100) return true;    // 198.51.100.0/24
+  if (a == 203 && b == 0 && c == 113) return true;     // 203.0.113.0/24
+  if (a >= 224) return true;                           // 224.0.0.0/4 + 240.0.0.0/4
+  return false;
+}
+
+bool IsDisallowedPeerIpv6(std::array<uint8_t, 16> ip) {
+  // ::/96 (unspecified, loopback, IPv4-compatible)
+  if (AllZero(ip, 0, 12)) return true;
+  // ::ffff:0:0/96 (IPv4-mapped)
+  if (AllZero(ip, 0, 10) && ip[10] == 0xFF && ip[11] == 0xFF) {
+    return IsDisallowedPeerIpv4(EmbeddedV4(ip, 12));
+  }
+  // ::ffff:0:0:0/96 (IPv4-translated)
+  if (AllZero(ip, 0, 8) && ip[8] == 0xFF && ip[9] == 0xFF && ip[10] == 0x00 &&
+      ip[11] == 0x00) {
+    return IsDisallowedPeerIpv4(EmbeddedV4(ip, 12));
+  }
+  // 64:ff9b::/96 (NAT64 well-known prefix)
+  if (ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xFF && ip[3] == 0x9B &&
+      AllZero(ip, 4, 12)) {
+    return IsDisallowedPeerIpv4(EmbeddedV4(ip, 12));
+  }
+  // 64:ff9b:1::/48 (NAT64 local-use)
+  if (ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xFF && ip[3] == 0x9B &&
+      ip[4] == 0x00 && ip[5] == 0x01) {
+    return true;
+  }
+  // 100::/64 (discard-only)
+  if (ip[0] == 0x01 && ip[1] == 0x00 && AllZero(ip, 2, 8)) {
+    return true;
+  }
+  // 2001::/32 (Teredo)
+  if (ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x00 && ip[3] == 0x00) {
+    return true;
+  }
+  // 2001:db8::/32 (documentation)
+  if (ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0D && ip[3] == 0xB8) {
+    return true;
+  }
+  // 2002::/16 (6to4)
+  if (ip[0] == 0x20 && ip[1] == 0x02) {
+    return IsDisallowedPeerIpv4(EmbeddedV4(ip, 2));
+  }
+  // fc00::/7 (unique local)
+  if ((ip[0] & 0xFEU) == 0xFCU) return true;
+  // fe80::/10 (link-local)
+  if (ip[0] == 0xFE && (ip[1] & 0xC0U) == 0x80U) return true;
+  // fec0::/10 (deprecated site-local)
+  if (ip[0] == 0xFE && (ip[1] & 0xC0U) == 0xC0U) return true;
+  // ff00::/8 (multicast)
+  if (ip[0] == 0xFF) return true;
+  return false;
+}
+
+bool IsDisallowedPeerHost(std::string_view host, bool is_ipv6) {
+  if (!is_ipv6 && !host.empty() && host.back() == '.') {
+    host.remove_suffix(1);
+  }
+  if (host.empty()) return true;
+  if (is_ipv6) {
+    std::array<uint8_t, 16> bytes{};
+    if (!ParseIpv6LiteralBytes(host, &bytes)) return true;
+    return IsDisallowedPeerIpv6(bytes);
+  }
+  constexpr std::string_view kDotLocalhost = ".localhost";
+  if (AsciiEqualsIgnoreCase(host, "localhost") ||
+      (host.size() > kDotLocalhost.size() &&
+       AsciiEqualsIgnoreCase(host.substr(host.size() - kDotLocalhost.size()),
+                             kDotLocalhost))) {
+    return true;
+  }
+  std::array<uint8_t, 4> v4{};
+  if (ParseIpv4DottedQuadBytes(host, &v4)) {
+    return IsDisallowedPeerIpv4(v4);
+  }
+  return false;
+}
+
+bool IsValidUtf8(std::string_view s) {
+  size_t i = 0;
+  const size_t n = s.size();
+  while (i < n) {
+    const unsigned char b0 = static_cast<unsigned char>(s[i]);
+    if (b0 <= 0x7F) {
+      ++i;
+      continue;
+    }
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+      if (i + 1 >= n) return false;
+      const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      if ((b1 & 0xC0U) != 0x80U) return false;
+      i += 2;
+      continue;
+    }
+    if (b0 >= 0xE0 && b0 <= 0xEF) {
+      if (i + 2 >= n) return false;
+      const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) return false;
+      if (b0 == 0xE0 && b1 < 0xA0) return false;
+      if (b0 == 0xED && b1 > 0x9F) return false;
+      i += 3;
+      continue;
+    }
+    if (b0 >= 0xF0 && b0 <= 0xF4) {
+      if (i + 3 >= n) return false;
+      const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+      if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U ||
+          (b3 & 0xC0U) != 0x80U) {
+        return false;
+      }
+      if (b0 == 0xF0 && b1 < 0x90) return false;
+      if (b0 == 0xF4 && b1 > 0x8F) return false;
+      i += 4;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+std::string TruncateUtf8Bytes(std::string_view s, size_t max_bytes) {
+  std::string out;
+  out.reserve(std::min(s.size(), max_bytes));
+  size_t i = 0;
+  const size_t n = s.size();
+  while (i < n) {
+    const unsigned char b0 = static_cast<unsigned char>(s[i]);
+    size_t seq_len = 0;
+    if (b0 <= 0x7F) {
+      seq_len = 1;
+    } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+      seq_len = 2;
+    } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+      seq_len = 3;
+    } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+      seq_len = 4;
+    } else {
+      break;
+    }
+    if (i + seq_len > n || i + seq_len > max_bytes) break;
+    if (!IsValidUtf8(s.substr(i, seq_len))) break;
+    out.append(s.data() + i, seq_len);
+    i += seq_len;
+  }
+  return out;
+}
+
+bool IsValidWsWireCloseCode(uint16_t code) {
+  return (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) ||
+         (code >= 3000 && code <= 4999);
+}
+
 std::string ParsedUrl::sni_host() const {
   if (!is_ipv6 && !host.empty() && host.back() == '.') {
     return host.substr(0, host.size() - 1);
@@ -327,14 +753,39 @@ std::optional<ParsedUrl> ParseUrl(std::string_view url, std::string* err) {
   size_t path_pos = rest.find_first_of("/?");
   std::string_view authority =
       (path_pos == std::string_view::npos) ? rest : rest.substr(0, path_pos);
-  std::string_view target =
+  std::string_view raw_target =
       (path_pos == std::string_view::npos) ? std::string_view("/")
                                            : rest.substr(path_pos);
 
-  if (target.empty() || target.front() == '?') {
-    out.target = "/" + std::string(target);
+  const size_t qmark = raw_target.find('?');
+  const bool has_query = (qmark != std::string_view::npos);
+  std::string_view raw_path =
+      has_query ? raw_target.substr(0, qmark) : raw_target;
+  std::string_view query =
+      has_query ? raw_target.substr(qmark + 1) : std::string_view{};
+
+  std::string abs_path;
+  if (raw_path.empty()) {
+    abs_path = "/";
+  } else if (raw_path.front() == '/') {
+    abs_path.assign(raw_path.data(), raw_path.size());
   } else {
-    out.target = std::string(target);
+    abs_path.reserve(1 + raw_path.size());
+    abs_path.push_back('/');
+    abs_path.append(raw_path.data(), raw_path.size());
+  }
+
+  if (!IsValidTargetPart(abs_path, /*allow_question_mark=*/false)) {
+    return fail("Invalid character or percent-encoding in URL path");
+  }
+  if (has_query && !IsValidTargetPart(query, /*allow_question_mark=*/true)) {
+    return fail("Invalid character or percent-encoding in URL query");
+  }
+
+  out.target = NormalizeAbsPath(abs_path);
+  if (has_query) {
+    out.target.push_back('?');
+    out.target.append(query.data(), query.size());
   }
 
   // Disallow userinfo ('@') in transport URLs to eliminate authority spoofing.
@@ -392,6 +843,18 @@ std::optional<ParsedUrl> ParseUrl(std::string_view url, std::string* err) {
       if (!ok) {
         return fail("Invalid character in URL host");
       }
+    }
+    // WHATWG "ends in a number" check: reject non-canonical numeric hosts
+    // (127.1, 0177.0.0.1, 2130706433, 0x7f000001, 127.0.0.1., foo.123, foo.0x1).
+    const bool has_trailing_dot = (!out.host.empty() && out.host.back() == '.');
+    const size_t last_dot = sni.rfind('.');
+    const std::string_view final_label =
+        (last_dot == std::string_view::npos)
+            ? std::string_view(sni)
+            : std::string_view(sni).substr(last_dot + 1);
+    if (IsNumericHostLabel(final_label) &&
+        (has_trailing_dot || !IsValidIpv4DottedQuad(sni))) {
+      return fail("Disallowed numeric URL host");
     }
   }
 
@@ -464,12 +927,23 @@ bool HttpResponseParser::feed(std::span<const uint8_t> data) {
   if (complete_) return true;
 
   if (!data.empty()) {
+    if (data.size() > std::numeric_limits<size_t>::max() - buf_.size()) {
+      set_error(IoErrorCode::kFrameTooLarge, "HTTP response buffer overflow");
+      return false;
+    }
     buf_.insert(buf_.end(), data.begin(), data.end());
   }
 
   if (!headers_complete_) {
     if (!parse_headers()) {
-      return !has_error();
+      if (has_error()) return false;
+      if (pos_ > 0 && (pos_ == buf_.size() || pos_ >= 64 * 1024)) {
+        buf_.erase(buf_.begin(),
+                   buf_.begin() + static_cast<std::ptrdiff_t>(pos_));
+        pos_ = 0;
+        header_scan_offset_ = 0;
+      }
+      return true;
     }
   }
 
@@ -483,174 +957,233 @@ bool HttpResponseParser::feed(std::span<const uint8_t> data) {
     buf_.erase(buf_.begin(),
                buf_.begin() + static_cast<std::ptrdiff_t>(pos_));
     pos_ = 0;
+    header_scan_offset_ = 0;
   }
   return ok;
 }
 
 bool HttpResponseParser::parse_headers() {
   static constexpr char kHeaderEnd[] = "\r\n\r\n";
-  const char* begin = reinterpret_cast<const char*>(buf_.data() + pos_);
-  const size_t avail = buf_.size() - pos_;
-  std::string_view view(begin, avail);
 
-  const size_t end_pos = view.find(kHeaderEnd);
-  if (end_pos == std::string_view::npos) {
-    if (avail > max_header_bytes_) {
-      set_error(IoErrorCode::kProtocolError, "HTTP response headers too large");
-    }
-    return false;
-  }
-  if (end_pos > max_header_bytes_) {
-    set_error(IoErrorCode::kProtocolError, "HTTP response headers too large");
-    return false;
-  }
+  for (;;) {
+    const char* begin = reinterpret_cast<const char*>(buf_.data() + pos_);
+    const size_t avail = buf_.size() - pos_;
+    std::string_view view(begin, avail);
 
-  std::string_view header_block = view.substr(0, end_pos);
-  pos_ += end_pos + 4;
-
-  // Status line: HTTP/1.x NNN Reason
-  const size_t first_crlf = header_block.find("\r\n");
-  std::string_view status_line =
-      (first_crlf == std::string_view::npos)
-          ? header_block
-          : header_block.substr(0, first_crlf);
-
-  if (status_line.size() < 12 || status_line.substr(0, 7) != "HTTP/1.") {
-    set_error(IoErrorCode::kProtocolError, "Malformed HTTP status line");
-    return false;
-  }
-  const size_t sp1 = status_line.find(' ');
-  if (sp1 == std::string_view::npos || sp1 + 4 > status_line.size()) {
-    set_error(IoErrorCode::kProtocolError, "Malformed HTTP status code");
-    return false;
-  }
-  std::string_view code_sv = status_line.substr(sp1 + 1, 3);
-  int code = 0;
-  auto [ptr, ec] =
-      std::from_chars(code_sv.data(), code_sv.data() + code_sv.size(), code);
-  if (ec != std::errc{} || ptr != code_sv.data() + 3 || code < 100 ||
-      code > 599) {
-    set_error(IoErrorCode::kProtocolError, "Invalid HTTP status code");
-    return false;
-  }
-  status_code_ = code;
-
-  // Header lines.
-  if (first_crlf != std::string_view::npos) {
-    size_t cursor = first_crlf + 2;
-    while (cursor < header_block.size()) {
-      size_t line_end = header_block.find("\r\n", cursor);
-      std::string_view line =
-          (line_end == std::string_view::npos)
-              ? header_block.substr(cursor)
-              : header_block.substr(cursor, line_end - cursor);
-      const size_t colon = line.find(':');
-      if (colon == std::string_view::npos || colon == 0) {
-        set_error(IoErrorCode::kProtocolError, "Malformed HTTP header line");
-        return false;
+    const size_t scan_start =
+        header_scan_offset_ > 3 ? header_scan_offset_ - 3 : 0;
+    const size_t end_pos =
+        (scan_start < avail) ? view.find(kHeaderEnd, scan_start)
+                             : std::string_view::npos;
+    if (end_pos == std::string_view::npos) {
+      if (avail > max_header_bytes_ ||
+          total_header_bytes_ > max_header_bytes_ - avail) {
+        set_error(IoErrorCode::kProtocolError,
+                  "HTTP response headers too large");
+      } else {
+        header_scan_offset_ = avail;
       }
-      headers_.push_back(HttpHeader{
-          std::string(TrimAscii(line.substr(0, colon))),
-          std::string(TrimAscii(line.substr(colon + 1))),
-      });
-      if (line_end == std::string_view::npos) break;
-      cursor = line_end + 2;
+      return false;
     }
-  }
+    if (end_pos > max_header_bytes_ || max_header_bytes_ - end_pos < 4 ||
+        total_header_bytes_ > max_header_bytes_ - (end_pos + 4)) {
+      set_error(IoErrorCode::kProtocolError, "HTTP response headers too large");
+      return false;
+    }
 
-  headers_complete_ = true;
+    total_header_bytes_ += end_pos + 4;
+    std::string_view header_block = view.substr(0, end_pos);
+    pos_ += end_pos + 4;
+    header_scan_offset_ = 0;
 
-  // Determine body framing per RFC 9112 §6.3.
-  bool has_te = false;
-  std::string last_te_token;
-  bool has_cl = false;
-  size_t parsed_cl = 0;
+    // Status line: HTTP/1.[01] NNN[ reason-phrase]
+    const size_t first_crlf = header_block.find("\r\n");
+    std::string_view status_line =
+        (first_crlf == std::string_view::npos)
+            ? header_block
+            : header_block.substr(0, first_crlf);
 
-  for (const auto& h : headers_) {
-    if (AsciiEqualsIgnoreCase(h.name, "Transfer-Encoding")) {
-      has_te = true;
-      size_t start = 0;
-      bool saw_token_in_header = false;
-      while (start <= h.value.size()) {
-        const size_t comma = h.value.find(',', start);
-        const std::string_view part =
-            TrimAscii((comma == std::string::npos)
-                          ? std::string_view(h.value).substr(start)
-                          : std::string_view(h.value).substr(start, comma - start));
-        if (part.empty()) {
-          set_error(IoErrorCode::kProtocolError,
-                    "Malformed Transfer-Encoding header");
+    if (status_line.size() < 12 || status_line.substr(0, 7) != "HTTP/1." ||
+        (status_line[7] != '0' && status_line[7] != '1') ||
+        status_line[8] != ' ' ||
+        (status_line.size() > 12 && status_line[12] != ' ')) {
+      set_error(IoErrorCode::kProtocolError, "Malformed HTTP status line");
+      return false;
+    }
+    std::string_view code_sv = status_line.substr(9, 3);
+    if (code_sv[0] < '0' || code_sv[0] > '9' || code_sv[1] < '0' ||
+        code_sv[1] > '9' || code_sv[2] < '0' || code_sv[2] > '9') {
+      set_error(IoErrorCode::kProtocolError, "Invalid HTTP status code");
+      return false;
+    }
+    const int code = (code_sv[0] - '0') * 100 + (code_sv[1] - '0') * 10 +
+                     (code_sv[2] - '0');
+    if (code < 100 || code > 599) {
+      set_error(IoErrorCode::kProtocolError, "Invalid HTTP status code");
+      return false;
+    }
+    if (status_line.size() > 13 &&
+        !IsValidHttpHeaderValue(status_line.substr(13))) {
+      set_error(IoErrorCode::kProtocolError,
+                "Invalid HTTP status reason phrase");
+      return false;
+    }
+
+    // Header lines: raw name must be a valid HTTP token (no trimming); value
+    // trims only OWS (' ' / '\t') and must pass IsValidHttpHeaderValue.
+    std::vector<HttpHeader> block_headers;
+    if (first_crlf != std::string_view::npos) {
+      size_t cursor = first_crlf + 2;
+      while (cursor < header_block.size()) {
+        size_t line_end = header_block.find("\r\n", cursor);
+        std::string_view line =
+            (line_end == std::string_view::npos)
+                ? header_block.substr(cursor)
+                : header_block.substr(cursor, line_end - cursor);
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos || colon == 0) {
+          set_error(IoErrorCode::kProtocolError, "Malformed HTTP header line");
           return false;
         }
-        saw_token_in_header = true;
-        last_te_token.assign(part.data(), part.size());
-        if (comma == std::string::npos) break;
-        start = comma + 1;
+        const std::string_view raw_name = line.substr(0, colon);
+        if (!IsValidHttpToken(raw_name)) {
+          set_error(IoErrorCode::kProtocolError, "Invalid HTTP header name");
+          return false;
+        }
+        const std::string_view val = TrimOws(line.substr(colon + 1));
+        if (!IsValidHttpHeaderValue(val)) {
+          set_error(IoErrorCode::kProtocolError, "Invalid HTTP header value");
+          return false;
+        }
+        block_headers.push_back(
+            HttpHeader{std::string(raw_name), std::string(val)});
+        if (line_end == std::string_view::npos) break;
+        cursor = line_end + 2;
       }
-      if (!saw_token_in_header) {
-        set_error(IoErrorCode::kProtocolError,
-                  "Empty Transfer-Encoding header");
-        return false;
-      }
-    } else if (AsciiEqualsIgnoreCase(h.name, "Content-Length")) {
-      size_t len = 0;
-      auto [cptr, cec] =
-          std::from_chars(h.value.data(), h.value.data() + h.value.size(), len);
-      if (cec != std::errc{} || cptr != h.value.data() + h.value.size()) {
-        set_error(IoErrorCode::kProtocolError,
-                  "Invalid Content-Length header");
-        return false;
-      }
-      if (has_cl && len != parsed_cl) {
-        set_error(IoErrorCode::kProtocolError,
-                  "Conflicting duplicate Content-Length headers");
-        return false;
-      }
-      has_cl = true;
-      parsed_cl = len;
     }
-  }
 
-  if (has_te && has_cl) {
-    set_error(IoErrorCode::kProtocolError,
-              "Ambiguous Transfer-Encoding and Content-Length headers");
-    return false;
-  }
+    // Consume non-101 1xx interim responses (max 8 blocks).
+    if (code >= 100 && code < 200 && code != 101) {
+      if (interim_responses_ >= 8) {
+        set_error(IoErrorCode::kProtocolError,
+                  "Too many 1xx interim HTTP responses");
+        return false;
+      }
+      ++interim_responses_;
+      continue;
+    }
 
-  if (is_head_request_ || (status_code_ >= 100 && status_code_ < 200) ||
-      status_code_ == 204 || status_code_ == 304) {
-    body_mode_ = BodyMode::kNone;
-    complete_ = true;
-    return true;
-  }
+    status_code_ = code;
+    headers_ = std::move(block_headers);
+    headers_complete_ = true;
 
-  if (has_te) {
-    if (!AsciiEqualsIgnoreCase(last_te_token, "chunked")) {
+    // Determine body framing per RFC 9112 §6.3.
+    bool has_te = false;
+    size_t te_token_count = 0;
+    std::string single_te_token;
+    bool has_cl = false;
+    size_t parsed_cl = 0;
+
+    for (const auto& h : headers_) {
+      if (AsciiEqualsIgnoreCase(h.name, "Transfer-Encoding")) {
+        has_te = true;
+        size_t start = 0;
+        bool saw_token_in_header = false;
+        while (start <= h.value.size()) {
+          const size_t comma = h.value.find(',', start);
+          const std::string_view part =
+              TrimOws((comma == std::string::npos)
+                          ? std::string_view(h.value).substr(start)
+                          : std::string_view(h.value).substr(start,
+                                                             comma - start));
+          if (part.empty()) {
+            set_error(IoErrorCode::kProtocolError,
+                      "Malformed Transfer-Encoding header");
+            return false;
+          }
+          saw_token_in_header = true;
+          ++te_token_count;
+          if (te_token_count == 1) {
+            single_te_token.assign(part.data(), part.size());
+          } else {
+            set_error(IoErrorCode::kProtocolError,
+                      "Multiple Transfer-Encoding tokens are not supported");
+            return false;
+          }
+          if (comma == std::string::npos) break;
+          start = comma + 1;
+        }
+        if (!saw_token_in_header) {
+          set_error(IoErrorCode::kProtocolError,
+                    "Empty Transfer-Encoding header");
+          return false;
+        }
+      } else if (AsciiEqualsIgnoreCase(h.name, "Content-Length")) {
+        if (!IsAllAsciiDigits(h.value)) {
+          set_error(IoErrorCode::kProtocolError,
+                    "Invalid Content-Length header");
+          return false;
+        }
+        size_t len = 0;
+        auto [cptr, cec] =
+            std::from_chars(h.value.data(), h.value.data() + h.value.size(), len);
+        if (cec != std::errc{} || cptr != h.value.data() + h.value.size()) {
+          set_error(IoErrorCode::kProtocolError,
+                    "Invalid Content-Length header");
+          return false;
+        }
+        if (has_cl && len != parsed_cl) {
+          set_error(IoErrorCode::kProtocolError,
+                    "Conflicting duplicate Content-Length headers");
+          return false;
+        }
+        has_cl = true;
+        parsed_cl = len;
+      }
+    }
+
+    if (has_te && has_cl) {
       set_error(IoErrorCode::kProtocolError,
-                "Unsupported final Transfer-Encoding (expected chunked)");
+                "Ambiguous Transfer-Encoding and Content-Length headers");
       return false;
     }
-    body_mode_ = BodyMode::kChunked;
-    chunk_state_ = ChunkState::kSizeLine;
-    return true;
-  }
 
-  if (has_cl) {
-    if (parsed_cl > max_body_bytes_) {
-      set_error(IoErrorCode::kFrameTooLarge, "HTTP body exceeds max size");
-      return false;
-    }
-    expected_content_length_ = parsed_cl;
-    body_mode_ = BodyMode::kContentLength;
-    body_.reserve(std::min<size_t>(parsed_cl, 64 * 1024));
-    if (parsed_cl == 0) {
+    if (is_head_request_ || status_code_ == 101 || status_code_ == 204 ||
+        status_code_ == 304) {
+      body_mode_ = BodyMode::kNone;
       complete_ = true;
+      return true;
     }
+
+    if (has_te) {
+      if (te_token_count != 1 ||
+          !AsciiEqualsIgnoreCase(single_te_token, "chunked")) {
+        set_error(IoErrorCode::kProtocolError,
+                  "Unsupported Transfer-Encoding (expected single chunked)");
+        return false;
+      }
+      body_mode_ = BodyMode::kChunked;
+      chunk_state_ = ChunkState::kSizeLine;
+      return true;
+    }
+
+    if (has_cl) {
+      if (parsed_cl > max_body_bytes_) {
+        set_error(IoErrorCode::kFrameTooLarge, "HTTP body exceeds max size");
+        return false;
+      }
+      expected_content_length_ = parsed_cl;
+      body_mode_ = BodyMode::kContentLength;
+      body_.reserve(std::min<size_t>(parsed_cl, 64 * 1024));
+      if (parsed_cl == 0) {
+        complete_ = true;
+      }
+      return true;
+    }
+
+    body_mode_ = BodyMode::kUntilEof;
     return true;
   }
-
-  body_mode_ = BodyMode::kUntilEof;
-  return true;
 }
 
 bool HttpResponseParser::parse_body() {
@@ -688,8 +1221,11 @@ bool HttpResponseParser::parse_body() {
 }
 
 bool HttpResponseParser::parse_chunked() {
+  const size_t base_overhead = std::max<size_t>(max_header_bytes_, 64 * 1024);
   const size_t max_framing_overhead =
-      std::max<size_t>(max_header_bytes_, 64 * 1024) * 4;
+      (base_overhead > std::numeric_limits<size_t>::max() / 4)
+          ? std::numeric_limits<size_t>::max()
+          : base_overhead * 4;
   auto add_framing_bytes = [&](size_t n) -> bool {
     if (n > max_framing_overhead ||
         chunk_framing_bytes_ > max_framing_overhead - n) {
@@ -714,15 +1250,36 @@ bool HttpResponseParser::parse_chunked() {
         }
         return true;
       }
-      std::string_view size_sv = view.substr(0, crlf);
-      const size_t semi = size_sv.find(';');
-      if (semi != std::string_view::npos) {
-        size_sv = size_sv.substr(0, semi);
+      if (crlf > 4096) {
+        set_error(IoErrorCode::kProtocolError, "Chunk size line too long");
+        return false;
       }
-      size_sv = TrimAscii(size_sv);
+      std::string_view line = view.substr(0, crlf);
+      const size_t semi = line.find(';');
+      std::string_view size_sv =
+          (semi == std::string_view::npos) ? line : line.substr(0, semi);
+      if (semi != std::string_view::npos) {
+        std::string_view ext = line.substr(semi + 1);
+        if (!IsValidHttpHeaderValue(ext)) {
+          set_error(IoErrorCode::kProtocolError, "Invalid chunk extension");
+          return false;
+        }
+      }
+      // Reject leading whitespace/bare CR; allow only trailing BWS (' '/'\\t')
+      // before ';' or CRLF.
+      while (!size_sv.empty() &&
+             (size_sv.back() == ' ' || size_sv.back() == '\t')) {
+        size_sv.remove_suffix(1);
+      }
       if (size_sv.empty()) {
         set_error(IoErrorCode::kProtocolError, "Empty chunk size");
         return false;
+      }
+      for (char c : size_sv) {
+        if (!IsAsciiHexDigit(c)) {
+          set_error(IoErrorCode::kProtocolError, "Invalid hex chunk size");
+          return false;
+        }
       }
       size_t chunk_len = 0;
       auto [ptr, ec] = std::from_chars(size_sv.data(),
@@ -782,9 +1339,37 @@ bool HttpResponseParser::parse_chunked() {
         }
         return true;
       }
-      if (end_trailers > max_header_bytes_) {
+      if (end_trailers > max_header_bytes_ ||
+          max_header_bytes_ - end_trailers < 4) {
         set_error(IoErrorCode::kProtocolError, "Chunked trailers too large");
         return false;
+      }
+      // Validate every trailer line.
+      std::string_view trailer_block = view.substr(0, end_trailers);
+      size_t cursor = 0;
+      while (cursor <= trailer_block.size()) {
+        const size_t line_end = trailer_block.find("\r\n", cursor);
+        const std::string_view line =
+            (line_end == std::string_view::npos)
+                ? trailer_block.substr(cursor)
+                : trailer_block.substr(cursor, line_end - cursor);
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos || colon == 0) {
+          set_error(IoErrorCode::kProtocolError, "Malformed HTTP trailer line");
+          return false;
+        }
+        const std::string_view raw_name = line.substr(0, colon);
+        if (!IsValidHttpToken(raw_name)) {
+          set_error(IoErrorCode::kProtocolError, "Invalid HTTP trailer name");
+          return false;
+        }
+        const std::string_view val = TrimOws(line.substr(colon + 1));
+        if (!IsValidHttpHeaderValue(val)) {
+          set_error(IoErrorCode::kProtocolError, "Invalid HTTP trailer value");
+          return false;
+        }
+        if (line_end == std::string_view::npos) break;
+        cursor = line_end + 2;
       }
       if (!add_framing_bytes(end_trailers + 4)) return false;
       pos_ += end_trailers + 4;
@@ -970,13 +1555,15 @@ std::vector<uint8_t> EncodeWsClientFrame(WsOpcode opcode,
 
 std::vector<uint8_t> EncodeWsClosePayload(uint16_t code,
                                           std::string_view reason) {
-  const size_t max_reason = 123;
-  const size_t rlen = std::min(reason.size(), max_reason);
+  if (!IsValidWsWireCloseCode(code)) {
+    code = 1000;
+  }
+  const std::string truncated = TruncateUtf8Bytes(reason, 123);
   std::vector<uint8_t> out;
-  out.reserve(2 + rlen);
+  out.reserve(2 + truncated.size());
   out.push_back(static_cast<uint8_t>((code >> 8) & 0xFFU));
   out.push_back(static_cast<uint8_t>(code & 0xFFU));
-  out.insert(out.end(), reason.begin(), reason.begin() + rlen);
+  out.insert(out.end(), truncated.begin(), truncated.end());
   return out;
 }
 
@@ -984,8 +1571,8 @@ std::vector<uint8_t> EncodeWsClosePayload(uint16_t code,
 // WsFrameDecoder
 // ============================================================================
 
-WsFrameDecoder::WsFrameDecoder(size_t max_message_size)
-    : max_message_size_(max_message_size) {}
+WsFrameDecoder::WsFrameDecoder(size_t max_message_size, bool allow_masked)
+    : max_message_size_(max_message_size), allow_masked_(allow_masked) {}
 
 void WsFrameDecoder::set_error(IoErrorCode code, std::string msg) {
   if (error_.ok()) {
@@ -1016,12 +1603,22 @@ bool WsFrameDecoder::feed(std::span<const uint8_t> data,
       set_error(IoErrorCode::kProtocolError, "Non-zero WebSocket RSV bits");
       return false;
     }
+    if (masked && !allow_masked_) {
+      set_error(IoErrorCode::kProtocolError,
+                "Unexpected masked WebSocket frame");
+      return false;
+    }
 
     size_t header_len = 2;
     if (payload_len == 126) {
       if (avail < 4) break;
       payload_len = (static_cast<uint64_t>(buf_[pos_ + 2]) << 8) |
                     static_cast<uint64_t>(buf_[pos_ + 3]);
+      if (payload_len < 126) {
+        set_error(IoErrorCode::kProtocolError,
+                  "Non-minimal 16-bit WebSocket payload length");
+        return false;
+      }
       header_len = 4;
     } else if (payload_len == 127) {
       if (avail < 10) break;
@@ -1032,6 +1629,11 @@ bool WsFrameDecoder::feed(std::span<const uint8_t> data,
       if ((payload_len & (1ULL << 63)) != 0) {
         set_error(IoErrorCode::kProtocolError,
                   "WebSocket 64-bit length MSB must be 0");
+        return false;
+      }
+      if (payload_len <= 0xFFFFULL) {
+        set_error(IoErrorCode::kProtocolError,
+                  "Non-minimal 64-bit WebSocket payload length");
         return false;
       }
       header_len = 10;
@@ -1097,9 +1699,19 @@ bool WsFrameDecoder::feed(std::span<const uint8_t> data,
         if (payload.size() >= 2) {
           msg.close_code =
               static_cast<uint16_t>((payload[0] << 8) | payload[1]);
+          if (!IsValidWsWireCloseCode(msg.close_code)) {
+            set_error(IoErrorCode::kProtocolError,
+                      "Invalid WebSocket close code");
+            return false;
+          }
           msg.close_reason.assign(
               reinterpret_cast<const char*>(payload.data() + 2),
               payload.size() - 2);
+          if (!IsValidUtf8(msg.close_reason)) {
+            set_error(IoErrorCode::kProtocolError,
+                      "Invalid UTF-8 in WebSocket close reason");
+            return false;
+          }
         } else {
           msg.close_code = 1005;
         }
@@ -1115,6 +1727,14 @@ bool WsFrameDecoder::feed(std::span<const uint8_t> data,
           return false;
         }
         if (fin) {
+          if (op_raw == static_cast<uint8_t>(WsOpcode::kText) &&
+              !IsValidUtf8(std::string_view(
+                  reinterpret_cast<const char*>(payload.data()),
+                  payload.size()))) {
+            set_error(IoErrorCode::kProtocolError,
+                      "Invalid UTF-8 in WebSocket text frame");
+            return false;
+          }
           WsDecodedMessage msg;
           msg.opcode = static_cast<WsOpcode>(op_raw);
           msg.payload = std::move(payload);
@@ -1141,6 +1761,14 @@ bool WsFrameDecoder::feed(std::span<const uint8_t> data,
         fragment_buf_.insert(fragment_buf_.end(), payload.begin(),
                              payload.end());
         if (fin) {
+          if (fragment_opcode_ == WsOpcode::kText &&
+              !IsValidUtf8(std::string_view(
+                  reinterpret_cast<const char*>(fragment_buf_.data()),
+                  fragment_buf_.size()))) {
+            set_error(IoErrorCode::kProtocolError,
+                      "Invalid UTF-8 in fragmented WebSocket text message");
+            return false;
+          }
           WsDecodedMessage msg;
           msg.opcode = fragment_opcode_;
           msg.payload = std::move(fragment_buf_);

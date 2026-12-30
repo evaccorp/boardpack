@@ -34,7 +34,8 @@ EM_JS(double, iroh_wasm_now_unix_ms, (), {
 });
 
 EM_JS(void, iroh_wasm_schedule_timer, (uint32_t id, double delay_ms), {
-  const g = (globalThis.__irohIo ||= { timers: new Map(), fetches: new Map(), sockets: new Map() });
+  const root = (typeof Module !== 'undefined' ? Module : globalThis);
+  const g = (root.__irohIo ||= { timers: new Map(), fetches: new Map(), sockets: new Map() });
   const uid = id >>> 0;
   const handle = setTimeout(() => {
     g.timers.delete(uid);
@@ -44,7 +45,7 @@ EM_JS(void, iroh_wasm_schedule_timer, (uint32_t id, double delay_ms), {
 });
 
 EM_JS(void, iroh_wasm_cancel_timer, (uint32_t id), {
-  const g = globalThis.__irohIo;
+  const g = (typeof Module !== 'undefined' ? Module : globalThis).__irohIo;
   if (!g || !g.timers) return;
   const uid = id >>> 0;
   const handle = g.timers.get(uid);
@@ -121,10 +122,14 @@ TimerId WasmEventLoop::schedule_after(int64_t delay_ms,
 void WasmEventLoop::cancel_timer(TimerId id) {
   if (id == kInvalidTimerId || id > 0xFFFF'FFFFULL) return;
   const uint32_t u32_id = static_cast<uint32_t>(id);
-  if (owned_timers_) {
-    owned_timers_->erase(u32_id);
+  if (!owned_timers_ || owned_timers_->erase(u32_id) == 0) return;
+  WasmTimerEntry entry;
+  auto& reg = GetTimerRegistry();
+  auto it = reg.callbacks.find(u32_id);
+  if (it != reg.callbacks.end()) {
+    entry = std::move(it->second);
+    reg.callbacks.erase(it);
   }
-  GetTimerRegistry().callbacks.erase(u32_id);
   iroh_wasm_cancel_timer(u32_id);
 }
 

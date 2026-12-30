@@ -28,6 +28,29 @@ bool IsValidHttpToken(std::string_view token);
 bool IsValidHttpHeaderValue(std::string_view value);
 bool ValidateHttpHeaders(std::span<const HttpHeader> headers,
                          std::string* err = nullptr);
+// Validates HTTP request headers and method/body consistency across Native & WASM:
+// rejects invalid names/values, Transfer-Encoding, duplicate Host/Content-Length/
+// Authorization/User-Agent, conflicting Connection, mismatched Content-Length,
+// and non-empty body (or non-zero Content-Length) on GET/HEAD.
+bool ValidateHttpRequestHeaders(HttpMethod method,
+                                std::span<const HttpHeader> headers,
+                                size_t body_size,
+                                std::string* err = nullptr);
+
+// Dependency-free RFC 6890 + special-use SSRF IP classification predicates
+// (keeps src/io zero-dep on base/).
+bool IsDisallowedPeerIpv4(std::array<uint8_t, 4> ip);
+bool IsDisallowedPeerIpv6(std::array<uint8_t, 16> ip);
+// Returns true if `host` (raw domain or bracketless IPv6) is `localhost`,
+// `*.localhost`, or a disallowed IPv4/IPv6 literal.
+bool IsDisallowedPeerHost(std::string_view host, bool is_ipv6 = false);
+
+// Strict RFC 3629 UTF-8 validation and code-point-safe byte truncation.
+bool IsValidUtf8(std::string_view s);
+std::string TruncateUtf8Bytes(std::string_view s, size_t max_bytes);
+
+// Returns true iff `code` is permitted on the wire in a RFC 6455 Close frame.
+bool IsValidWsWireCloseCode(uint16_t code);
 
 // Minimal RFC 3986 URL parser for http/https/ws/wss transport URLs.
 struct ParsedUrl {
@@ -105,6 +128,9 @@ class HttpResponseParser {
 
   std::vector<uint8_t> buf_;
   size_t pos_ = 0;
+  size_t header_scan_offset_ = 0;
+  size_t interim_responses_ = 0;
+  size_t total_header_bytes_ = 0;
 
   bool headers_complete_ = false;
   bool complete_ = false;
@@ -163,7 +189,8 @@ struct WsDecodedMessage {
 // control-frame interleaving support.
 class WsFrameDecoder {
  public:
-  explicit WsFrameDecoder(size_t max_message_size = 1024 * 1024);
+  explicit WsFrameDecoder(size_t max_message_size = 1024 * 1024,
+                          bool allow_masked = false);
 
   // Feeds bytes and appends completed messages to `out_messages`.
   // Returns false on RFC 6455 protocol violation or size limit exceeded.
@@ -177,6 +204,7 @@ class WsFrameDecoder {
   void set_error(IoErrorCode code, std::string msg);
 
   size_t max_message_size_ = 1024 * 1024;
+  bool allow_masked_ = false;
   std::vector<uint8_t> buf_;
   size_t pos_ = 0;
 

@@ -43,8 +43,11 @@ void MockEventLoop::cancel_timer(TimerId id) {
   if (id == kInvalidTimerId) return;
   auto it = timer_due_by_id_.find(id);
   if (it == timer_due_by_id_.end()) return;
-  timers_.erase(TimerKey{it->second, id});
+  // Extract node and erase tracking entry before destroying the closure so
+  // re-entrant destructor calls observe consistent map state.
+  auto node = timers_.extract(TimerKey{it->second, id});
   timer_due_by_id_.erase(it);
+  (void)node;
 }
 
 void MockEventLoop::post(std::function<void()> cb) {

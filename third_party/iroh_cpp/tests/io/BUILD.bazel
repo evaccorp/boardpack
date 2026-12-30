@@ -8,6 +8,8 @@ iroh_cc_test(
     deps = [
         "//src/io:io_interface",
         "//src/io/native:io_native",
+        "//third_party/openssl:crypto",
+        "//third_party/openssl:ssl",
         "@googletest//:gtest_main",
     ],
 )

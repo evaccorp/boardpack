@@ -53,9 +53,36 @@ def iroh_cc_test(name, cxxopts = [], local_defines = [], **kwargs):
         **kwargs
     )
 
+_PATH_TAKING_FLAGS = (
+    "-I",
+    "-isystem",
+    "-iquote",
+    "-imacros",
+    "-idirafter",
+    "-include",
+    "-isysroot",
+    "--sysroot",
+)
+
+def _strip_msvc_flags(flags):
+    out = []
+    keep_next = False
+    for f in flags:
+        if keep_next:
+            out.append(f)
+            keep_next = False
+            continue
+        if f in _PATH_TAKING_FLAGS:
+            out.append(f)
+            keep_next = True
+            continue
+        if not f.startswith("/"):
+            out.append(f)
+    return out
+
 def _wasm_sanitize_flags_transition_impl(settings, _attr):
-    copts = [f for f in settings["//command_line_option:copt"] if not f.startswith("/")]
-    cxxopts = [f for f in settings["//command_line_option:cxxopt"] if not f.startswith("/")]
+    copts = _strip_msvc_flags(settings["//command_line_option:copt"])
+    cxxopts = _strip_msvc_flags(settings["//command_line_option:cxxopt"])
     if "-std=c++20" not in cxxopts:
         cxxopts.append("-std=c++20")
     return {

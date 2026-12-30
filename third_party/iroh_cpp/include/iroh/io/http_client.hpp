@@ -40,6 +40,10 @@ struct HttpRequest {
   std::size_t max_response_bytes = 0;
   // Test-only escape hatch for self-signed loopback servers. Never set in production.
   bool insecure_skip_verify = false;
+  // If true, reject loopback/private/link-local/reserved IP literals,
+  // localhost/*.localhost hostnames, and DNS resolutions containing disallowed
+  // peer IPs (SSRF protection for untrusted peer URLs).
+  bool block_private_ips = false;
 };
 
 struct HttpResponse {
@@ -59,6 +63,8 @@ struct HttpResponse {
 // Cancellable handle returned by HttpClient::send().
 // Dropping a RequestHandle does NOT cancel the in-flight request; call cancel()
 // explicitly when cancellation is desired.
+// Single-thread affinity: RequestHandle::cancel() must be invoked on the same
+// EventLoop thread that created the request.
 class RequestHandle {
  public:
   struct State {
@@ -76,6 +82,7 @@ class RequestHandle {
     if (state_->cancelled.compare_exchange_strong(expected, true)) {
       if (state_->on_cancel) {
         auto fn = std::move(state_->on_cancel);
+        state_->on_cancel = nullptr;
         fn();
       }
     }

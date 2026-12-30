@@ -1,6 +1,5 @@
 #include "iroh/io/wasm.hpp"
 
-#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <emscripten.h>
@@ -73,10 +72,13 @@ std::vector<HttpHeader> DeserializeHeaders(std::string_view encoded) {
 EM_JS(void, iroh_wasm_http_fail_async,
       (uint32_t id, int err_code, const char* msg_ptr),
       {
-        const g = (globalThis.__irohIo ||= { timers: new Map(), fetches: new Map(), sockets: new Map() });
+        const root = (typeof Module !== 'undefined' ? Module : globalThis);
+        const g = (root.__irohIo ||= { timers: new Map(), fetches: new Map(), sockets: new Map() });
         const uid = id >>> 0;
         const msg = UTF8ToString(msg_ptr >>> 0);
-        const timer = setTimeout(() => {
+        const failEntry = { controller: null, timer: null, cancelled: false };
+        failEntry.timer = setTimeout(() => {
+          if (failEntry.cancelled || g.fetches.get(uid) !== failEntry) return;
           g.fetches.delete(uid);
           const n = lengthBytesUTF8(msg) + 1;
           const p = _malloc(n) >>> 0;
@@ -87,7 +89,7 @@ EM_JS(void, iroh_wasm_http_fail_async,
             if (p) _free(p);
           }
         }, 0);
-        g.fetches.set(uid, { controller: null, timer });
+        g.fetches.set(uid, failEntry);
       });
 
 EM_JS(void, iroh_wasm_http_send,
@@ -95,7 +97,8 @@ EM_JS(void, iroh_wasm_http_send,
        const char* headers_ptr, const uint8_t* body_ptr, uint32_t body_len,
        double timeout_ms, double max_header_bytes, double max_body_bytes),
       {
-        const g = (globalThis.__irohIo ||= { timers: new Map(), fetches: new Map(), sockets: new Map() });
+        const root = (typeof Module !== 'undefined' ? Module : globalThis);
+        const g = (root.__irohIo ||= { timers: new Map(), fetches: new Map(), sockets: new Map() });
         const uid = id >>> 0;
         const method = UTF8ToString(method_ptr >>> 0);
         const url = UTF8ToString(url_ptr >>> 0);
@@ -121,7 +124,9 @@ EM_JS(void, iroh_wasm_http_send,
           }
         } catch (hdrErr) {
           const errStr = String(hdrErr && hdrErr.message ? hdrErr.message : hdrErr);
-          const timer = setTimeout(() => {
+          const failEntry = { controller: null, timer: null, cancelled: false };
+          failEntry.timer = setTimeout(() => {
+            if (failEntry.cancelled || g.fetches.get(uid) !== failEntry) return;
             g.fetches.delete(uid);
             const msgPtr = allocUtf8(errStr);
             try {
@@ -130,7 +135,7 @@ EM_JS(void, iroh_wasm_http_send,
               if (msgPtr) _free(msgPtr);
             }
           }, 0);
-          g.fetches.set(uid, { controller: null, timer });
+          g.fetches.set(uid, failEntry);
           return;
         }
 
@@ -143,7 +148,8 @@ EM_JS(void, iroh_wasm_http_send,
             controller.abort();
           }, timeout_ms);
         }
-        g.fetches.set(uid, { controller, timer });
+        const fetchEntry = { controller, timer, cancelled: false };
+        g.fetches.set(uid, fetchEntry);
 
         const init = {
           method,
@@ -160,9 +166,23 @@ EM_JS(void, iroh_wasm_http_send,
 
         fetch(url, init)
             .then(async (resp) => {
+              if (fetchEntry.cancelled || g.fetches.get(uid) !== fetchEntry) {
+                if (resp && resp.body && typeof resp.body.cancel === 'function') {
+                  try { await resp.body.cancel(); } catch (_) {}
+                }
+                return;
+              }
               let hdrPtr = 0;
               let bodyPtr = 0;
               try {
+                if (resp.type === 'opaqueredirect' || resp.type === 'opaque' ||
+                    resp.status < 100 || resp.status > 599) {
+                  if (resp.body && typeof resp.body.cancel === 'function') {
+                    try { await resp.body.cancel(); } catch (_) {}
+                  }
+                  throw { irohCode: 9, message: 'Unexpected opaque or invalid HTTP response' };
+                }
+
                 const sanitizeHdr = (val) => {
                   const str = String(val);
                   let out = "";
@@ -176,21 +196,25 @@ EM_JS(void, iroh_wasm_http_send,
                 };
                 const hdrParts = [];
                 let hdrBytes = 0;
-                resp.headers.forEach((v, k) => {
+                for (const [k, v] of resp.headers.entries()) {
                   const cleanK = sanitizeHdr(k);
                   const cleanV = sanitizeHdr(v);
                   if (cleanK.length > 0) {
                     const entryStr = cleanK + '\x1f' + cleanV;
                     hdrBytes += lengthBytesUTF8(entryStr) + 1;
+                    if (hdrBytes > max_header_bytes) {
+                      if (resp.body && typeof resp.body.cancel === 'function') {
+                        try { await resp.body.cancel(); } catch (_) {}
+                      }
+                      throw { irohCode: 9, message: 'HTTP response headers too large' };
+                    }
                     hdrParts.push(entryStr);
                   }
-                });
-                if (hdrBytes > max_header_bytes) {
-                  throw { irohCode: 9, message: 'HTTP response headers too large' };
                 }
 
+                const isBodyless = (method === 'HEAD' || resp.status === 204 || resp.status === 304);
                 const clHeader = resp.headers.get('content-length');
-                if (clHeader !== null && method !== 'HEAD') {
+                if (clHeader !== null && !isBodyless) {
                   const parsedCl = Number(clHeader);
                   if (Number.isFinite(parsedCl) && parsedCl > max_body_bytes) {
                     if (resp.body && typeof resp.body.cancel === 'function') {
@@ -202,11 +226,15 @@ EM_JS(void, iroh_wasm_http_send,
 
                 const chunks = [];
                 let respBodyLen = 0;
-                if (method !== 'HEAD') {
+                if (!isBodyless) {
                   if (resp.body && typeof resp.body.getReader === 'function') {
                     const reader = resp.body.getReader();
                     for (;;) {
                       const { done, value } = await reader.read();
+                      if (fetchEntry.cancelled || g.fetches.get(uid) !== fetchEntry) {
+                        try { await reader.cancel(); } catch (_) {}
+                        return;
+                      }
                       if (done) break;
                       if (value && value.byteLength > 0) {
                         respBodyLen += value.byteLength;
@@ -219,6 +247,7 @@ EM_JS(void, iroh_wasm_http_send,
                     }
                   } else {
                     const ab = await resp.arrayBuffer();
+                    if (fetchEntry.cancelled || g.fetches.get(uid) !== fetchEntry) return;
                     const u8 = new Uint8Array(ab);
                     if (u8.byteLength > max_body_bytes) {
                       throw { irohCode: 10, message: 'HTTP body exceeds max size' };
@@ -232,15 +261,20 @@ EM_JS(void, iroh_wasm_http_send,
                   if (respBodyLen > 0) {
                     bodyPtr = _malloc(respBodyLen) >>> 0;
                     if (!bodyPtr) {
-                      throw { irohCode: 10, message: 'WASM OOM allocating HTTP response body' };
+                      throw { irohCode: 11, message: 'WASM OOM allocating HTTP response body' };
                     }
                     let offset = bodyPtr;
                     for (const c of chunks) {
                       HEAPU8.set(c, offset);
                       offset = (offset + c.byteLength) >>> 0;
                     }
+                    chunks.length = 0;
                   }
+                } else if (resp.body && typeof resp.body.cancel === 'function') {
+                  try { await resp.body.cancel(); } catch (_) {}
                 }
+
+                if (fetchEntry.cancelled || g.fetches.get(uid) !== fetchEntry) return;
 
                 const hdrStr = hdrParts.join('\x1e');
                 hdrPtr = allocUtf8(hdrStr);
@@ -248,8 +282,11 @@ EM_JS(void, iroh_wasm_http_send,
                   throw { irohCode: 11, message: 'WASM OOM allocating HTTP response headers' };
                 }
 
-                const entry = g.fetches.get(uid);
-                if (entry && entry.timer !== null) clearTimeout(entry.timer);
+                if (fetchEntry.cancelled || g.fetches.get(uid) !== fetchEntry) return;
+                if (fetchEntry.timer !== null) {
+                  clearTimeout(fetchEntry.timer);
+                  fetchEntry.timer = null;
+                }
                 g.fetches.delete(uid);
 
                 _iroh_wasm_on_http_complete(uid, resp.status, hdrPtr, bodyPtr, respBodyLen >>> 0);
@@ -259,8 +296,11 @@ EM_JS(void, iroh_wasm_http_send,
               }
             })
             .catch((err) => {
-              const entry = g.fetches.get(uid);
-              if (entry && entry.timer !== null) clearTimeout(entry.timer);
+              if (fetchEntry.cancelled || g.fetches.get(uid) !== fetchEntry) return;
+              if (fetchEntry.timer !== null) {
+                clearTimeout(fetchEntry.timer);
+                fetchEntry.timer = null;
+              }
               g.fetches.delete(uid);
 
               let errCode = 11;  // kIoFailure=11
@@ -283,12 +323,16 @@ EM_JS(void, iroh_wasm_http_send,
       });
 
 EM_JS(void, iroh_wasm_http_cancel, (uint32_t id), {
-  const g = globalThis.__irohIo;
+  const g = (typeof Module !== 'undefined' ? Module : globalThis).__irohIo;
   if (!g || !g.fetches) return;
   const uid = id >>> 0;
   const entry = g.fetches.get(uid);
   if (!entry) return;
-  if (entry.timer !== null) clearTimeout(entry.timer);
+  entry.cancelled = true;
+  if (entry.timer !== null) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
   g.fetches.delete(uid);
   if (entry.controller) {
     try {
@@ -391,22 +435,13 @@ RequestHandle WasmHttpClient::send(
   reg.entries.emplace(
       id, WasmHttpEntry{owned_requests_, state, std::move(callback)});
 
-  std::weak_ptr<std::unordered_set<uint32_t>> weak_owner = owned_requests_;
-  state->on_cancel = [id, weak_owner]() {
+  state->on_cancel = [id]() {
     iroh_wasm_http_cancel(id);
-    if (auto owner = weak_owner.lock()) {
-      owner->erase(id);
-    }
     auto& r = GetHttpRegistry();
-    auto it = r.entries.find(id);
-    if (it != r.entries.end()) {
-      auto entry = std::move(it->second);
-      r.entries.erase(it);
-      if (entry.callback) {
-        HttpResponse resp;
-        resp.error = IoError::Make(IoErrorCode::kCancelled, "Request cancelled");
-        entry.callback(std::move(resp));
-      }
+    if (r.entries.count(id) > 0) {
+      iroh_wasm_http_fail_async(
+          id, static_cast<int>(IoErrorCode::kCancelled),
+          "Request cancelled");
     }
   };
 
@@ -421,25 +456,22 @@ RequestHandle WasmHttpClient::send(
     return RequestHandle(std::move(state));
   }
 
+  const bool effective_block_private =
+      block_private_ips_ || request.block_private_ips;
+  if (effective_block_private &&
+      IsDisallowedPeerHost(parsed->host, parsed->is_ipv6)) {
+    iroh_wasm_http_fail_async(
+        id, static_cast<int>(IoErrorCode::kConnectFailed),
+        "Blocked private/disallowed peer host");
+    return RequestHandle(std::move(state));
+  }
+
   std::string hdr_err;
-  if (!ValidateHttpHeaders(request.headers, &hdr_err)) {
+  if (!ValidateHttpRequestHeaders(request.method, request.headers,
+                                  request.body.size(), &hdr_err)) {
     iroh_wasm_http_fail_async(id, static_cast<int>(IoErrorCode::kProtocolError),
                               hdr_err.c_str());
     return RequestHandle(std::move(state));
-  }
-  for (const auto& h : request.headers) {
-    if (AsciiEqualsIgnoreCase(h.name, "Content-Length")) {
-      size_t explicit_len = 0;
-      auto [ptr, ec] = std::from_chars(
-          h.value.data(), h.value.data() + h.value.size(), explicit_len);
-      if (ec != std::errc{} || ptr != h.value.data() + h.value.size() ||
-          explicit_len != request.body.size()) {
-        iroh_wasm_http_fail_async(
-            id, static_cast<int>(IoErrorCode::kProtocolError),
-            "Explicit Content-Length header does not match body size");
-        return RequestHandle(std::move(state));
-      }
-    }
   }
 
   if (request.body.size() >
