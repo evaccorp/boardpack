@@ -3563,6 +3563,9 @@
 
       this._hasInitialSnapshot = true;
       this._snapshotReqInFlight = false;
+      if (!isInitialOrReconnect) {
+        this.pendingUnackedMove = null;
+      }
       this.roomId = snap.roomId || this.roomId;
       this.matchId = snap.matchId || 1;
       this.stateEpoch = snap.stateEpoch || 0;
@@ -3642,7 +3645,6 @@
               return;
             }
           }
-          this.pendingUnackedMove = null;
           this._applySnapshot(snap, false);
           break;
         }

@@ -1482,8 +1482,11 @@ await runTest('19. Go ruleset sync, non-string/bait-and-switch hardening, 520-pl
   assert.equal(badInitClient._hasInitialSnapshot, false, 'Rejected initial snapshot must not mark client initialized');
 
   // Security: Mid-match DESYNC_RESYNC & REMATCH_START with invalid/bait-and-switch goRules MUST be ignored
+  // without mutating goRules, stateEpoch, matchId, or wiping an in-flight pendingUnackedMove
   const preEpoch = guest.stateEpoch;
   const preMatchId = guest.matchId;
+  const sentinelPending = { matchId: preMatchId, stateEpoch: preEpoch, prePly: 0, moveId: 40 };
+  guest.pendingUnackedMove = sentinelPending;
   for (const badRules of ['chinese', 'aga', null, {}, { toString: null }]) {
     guest._handleHostFrame({
       type: 'DESYNC_RESYNC', matchId: preMatchId, stateEpoch: preEpoch + 5, assignedSeat: 2,
@@ -1491,6 +1494,7 @@ await runTest('19. Go ruleset sync, non-string/bait-and-switch hardening, 520-pl
     });
     assert.equal(guest.goRules, 'japanese', 'DESYNC_RESYNC must not mutate goRules');
     assert.equal(guest.stateEpoch, preEpoch, 'Rejected DESYNC_RESYNC must not advance stateEpoch');
+    assert.equal(guest.pendingUnackedMove, sentinelPending, 'Rejected DESYNC_RESYNC must leave pendingUnackedMove intact');
     assert.equal(gBoard.getGoRules(), 'japanese');
 
     guest._handleHostFrame({
@@ -1499,8 +1503,15 @@ await runTest('19. Go ruleset sync, non-string/bait-and-switch hardening, 520-pl
     });
     assert.equal(guest.matchId, preMatchId, 'Rejected REMATCH_START must not advance matchId');
     assert.equal(guest.goRules, 'japanese');
+    assert.equal(guest.pendingUnackedMove, sentinelPending, 'Rejected REMATCH_START must leave pendingUnackedMove intact');
     assert.equal(gBoard.getGoRules(), 'japanese');
   }
+  // A valid DESYNC_RESYNC with matching goRules clears pendingUnackedMove cleanly
+  guest._handleHostFrame({
+    type: 'DESYNC_RESYNC', matchId: preMatchId, stateEpoch: preEpoch, assignedSeat: 2,
+    goRules: 'japanese', moveHistory: [], stateHash: hBoard.getStateHash(), clocks: null,
+  });
+  assert.equal(guest.pendingUnackedMove, null, 'Valid DESYNC_RESYNC must clear pendingUnackedMove');
 
   // Security: Stale REMATCH_START (matchId <= current) must return BEFORE any applyGoRules call
   let applyGoCalls = 0;
