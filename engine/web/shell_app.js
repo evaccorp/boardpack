@@ -218,6 +218,7 @@
       canAct: true,
       roomId: '',
       matchId: 0,
+      goRules: null,
       stateEpoch: 0,
       timed: false,
       clocks: null,
@@ -318,12 +319,14 @@
   }
 
   // --- Preloaded Zero-Latency Procedural Acoustic Sound Engine ---
-  // Pre-renders game-specific physical-modeling PCM AudioBuffers at page boot and
-  // primes the audio pipeline on the earliest pointerdown/keydown gesture so the
-  // very first move sound plays instantaneously with zero cold-start lag.
+  // Pre-renders all game-specific physical-modeling PCM Float32Arrays at page boot
+  // (no blocked pre-gesture AudioContext!), then materializes AudioBuffers on the
+  // very first user gesture so every click & move plays crisply with zero drops.
   const GAME_ID = CFG.game || 'othello';
+  const PCM_SR = 44100;
   let audioCtx = null;
   let audioPrimed = false;
+  const pcmBank = new Map();
   const soundBank = new Map();
 
   function makeNoisePrng(seed) {
@@ -334,15 +337,13 @@
     };
   }
 
-  function synthPcmBuffer(ctx, durSec, seed, sampleFn) {
-    const sr = ctx.sampleRate || 44100;
-    const len = Math.max(64, Math.ceil(sr * durSec));
-    const buf = ctx.createBuffer(1, len, sr);
-    const ch = buf.getChannelData(0);
+  function synthPcmSamples(durSec, seed, sampleFn) {
+    const len = Math.max(64, Math.ceil(PCM_SR * durSec));
+    const ch = new Float32Array(len);
     const rng = makeNoisePrng(seed);
     let lp = 0, hp = 0, prevN = 0;
     for (let i = 0; i < len; i++) {
-      const t = i / sr;
+      const t = i / PCM_SR;
       const n = rng();
       lp += 0.22 * (n - lp);
       hp = 0.84 * (hp + n - prevN);
@@ -350,14 +351,14 @@
       const raw = sampleFn(t, n, lp, hp, durSec);
       // Soft acoustic limiter + 2ms fade-out tail to guarantee zero clicks
       const tail = (len - i < 88) ? ((len - i) / 88) : 1.0;
-      ch[i] = Math.tanh(raw * 1.1) * 0.92 * tail;
+      ch[i] = Math.tanh(raw * 1.25) * 0.96 * tail;
     }
-    return buf;
+    return ch;
   }
 
-  function preloadSoundBank(ctx) {
-    if (!ctx || soundBank.size > 0) return;
-    const S = (name, dur, seed, fn) => soundBank.set(name, synthPcmBuffer(ctx, dur, seed, fn));
+  function buildPcmBank() {
+    if (pcmBank.size > 0) return;
+    const S = (name, dur, seed, fn) => pcmBank.set(name, synthPcmSamples(dur, seed, fn));
     const PI2 = Math.PI * 2;
 
     // 1. Othello Bakelite-on-Felt Disc Snap + Flip Clack
@@ -422,21 +423,21 @@
       return v;
     });
 
-    // 3. Go 9x9 Authentic Slate & Clamshell "Pachi!" on Kaya Goban + Pebble Capture Clink
-    S('go_stone', 0.115, 301, (t, n, lp, hp) => {
-      const crack = hp * Math.exp(-t * 540) * 0.85
-                  + Math.sin(PI2 * 3550 * t) * Math.exp(-t * 340) * 0.30
-                  + Math.sin(PI2 * 2240 * t) * Math.exp(-t * 240) * 0.28;
-      const kaya = Math.sin(PI2 * 345 * t) * Math.exp(-t * 48) * 0.50
-                 + Math.sin(PI2 * 695 * t) * Math.exp(-t * 78) * 0.28
-                 + Math.sin(PI2 * 1160 * t) * Math.exp(-t * 130) * 0.16;
+    // 3. Go 9x9/13x13/19x19 Authentic Slate & Clamshell "Pachi!" on Kaya Goban + Pebble Capture Clink
+    S('go_stone', 0.155, 301, (t, n, lp, hp) => {
+      const crack = hp * Math.exp(-t * 280) * 1.05
+                  + Math.sin(PI2 * 3480 * t) * Math.exp(-t * 210) * 0.42
+                  + Math.sin(PI2 * 2180 * t) * Math.exp(-t * 150) * 0.40;
+      const kaya = Math.sin(PI2 * 315 * t) * Math.exp(-t * 32) * 0.78
+                 + Math.sin(PI2 * 640 * t) * Math.exp(-t * 54) * 0.46
+                 + Math.sin(PI2 * 1120 * t) * Math.exp(-t * 95) * 0.24;
       return crack + kaya;
     });
-    S('go_clink', 0.085, 302, (t, n, lp, hp) => {
-      return hp * Math.exp(-t * 480) * 0.35
-           + Math.sin(PI2 * 2680 * t) * Math.exp(-t * 110) * 0.28
-           + Math.sin(PI2 * 3890 * t) * Math.exp(-t * 145) * 0.22
-           + Math.sin(PI2 * 5120 * t) * Math.exp(-t * 210) * 0.10;
+    S('go_clink', 0.105, 302, (t, n, lp, hp) => {
+      return hp * Math.exp(-t * 360) * 0.45
+           + Math.sin(PI2 * 2680 * t) * Math.exp(-t * 95) * 0.40
+           + Math.sin(PI2 * 3890 * t) * Math.exp(-t * 125) * 0.32
+           + Math.sin(PI2 * 5120 * t) * Math.exp(-t * 185) * 0.16;
     });
 
     // 4. Hex Glossy Ceramic Tile Click + Pie Swap Chime
@@ -559,14 +560,25 @@
     });
   }
 
+  function uploadSoundBank(ctx) {
+    if (!ctx || soundBank.size > 0) return;
+    buildPcmBank();
+    for (const [name, pcm] of pcmBank.entries()) {
+      const buf = ctx.createBuffer(1, pcm.length, PCM_SR);
+      buf.getChannelData(0).set(pcm);
+      soundBank.set(name, buf);
+    }
+  }
+
   function ensureAudioReady() {
     try {
-      if (!audioCtx) {
+      if (!audioCtx || audioCtx.state === 'closed') {
         const AC = window.AudioContext || window.webkitAudioContext;
         if (!AC) return null;
         audioCtx = new AC();
+        soundBank.clear();
       }
-      if (soundBank.size === 0) preloadSoundBank(audioCtx);
+      if (soundBank.size === 0) uploadSoundBank(audioCtx);
       return audioCtx;
     } catch (_) {
       return null;
@@ -580,8 +592,7 @@
       if (audioPrimed || ctx.state !== 'running') return;
       audioPrimed = true;
       try {
-        // Fire a silent 1-sample buffer to warm up the OS audio output thread immediately
-        const b = ctx.createBuffer(1, 1, ctx.sampleRate || 44100);
+        const b = ctx.createBuffer(1, 1, PCM_SR);
         const s = ctx.createBufferSource();
         s.buffer = b;
         s.connect(ctx.destination);
@@ -595,34 +606,43 @@
     }
   }
 
-  // Eagerly construct + synthesize all AudioBuffers at boot, then unlock on earliest gesture
-  ensureAudioReady();
-  for (const ev of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) {
+  // Pre-synthesize raw PCM waveforms eagerly at boot (no blocked AudioContext!),
+  // then create & unlock the AudioContext on the very first user gesture.
+  buildPcmBank();
+  for (const ev of ['pointerdown', 'pointerup', 'mousedown', 'click', 'touchstart', 'keydown']) {
     window.addEventListener(ev, primeAudioOnGesture, { capture: true, passive: true });
   }
 
-  function fireBuf(key, delaySec = 0, gainVal = 0.52, rate = 1.0) {
+  function fireBuf(key, delaySec = 0, gainVal = 0.68, rate = 1.0) {
     if (!soundOn) return;
     const ctx = ensureAudioReady();
     if (!ctx) return;
     const buf = soundBank.get(key);
     if (!buf) return;
+    const reqAt = performance.now();
+    const playNow = () => {
+      if (!soundOn || ctx.state !== 'running') return;
+      try {
+        const src = ctx.createBufferSource();
+        const g = ctx.createGain();
+        src.buffer = buf;
+        src.playbackRate.value = Math.max(0.5, Math.min(2.0, rate));
+        const t0 = ctx.currentTime + Math.max(0, delaySec);
+        g.gain.setValueAtTime(Math.min(1.0, gainVal), t0);
+        src.connect(g);
+        g.connect(ctx.destination);
+        src.start(t0);
+      } catch (_) {}
+    };
     if (ctx.state !== 'running') {
-      // Never pile AudioBufferSourceNodes onto a frozen suspended/interrupted clock
-      try { ctx.resume().catch(() => {}); } catch (_) {}
+      try {
+        ctx.resume().then(() => {
+          if (performance.now() - reqAt < 450) playNow();
+        }).catch(() => {});
+      } catch (_) {}
       return;
     }
-    try {
-      const src = ctx.createBufferSource();
-      const g = ctx.createGain();
-      src.buffer = buf;
-      src.playbackRate.value = Math.max(0.5, Math.min(2.0, rate));
-      const t0 = ctx.currentTime + Math.max(0, delaySec);
-      g.gain.setValueAtTime(gainVal, t0);
-      src.connect(g);
-      g.connect(ctx.destination);
-      src.start(t0);
-    } catch (_) {}
+    playNow();
   }
 
   const jitter = (amt = 0.035) => 1.0 + (Math.random() * 2 - 1) * amt;
@@ -631,52 +651,52 @@
     if (!soundOn) return;
     const m = meta || {};
     if (kind === 'win' || kind === 'loss' || kind === 'draw' || kind === 'pass' || kind === 'undo' || kind === 'hint' || kind === 'ui_click') {
-      fireBuf(kind, m.delay || 0, kind === 'ui_click' ? 0.25 : 0.48, 1.0);
+      fireBuf(kind, m.delay || 0, kind === 'ui_click' ? 0.44 : 0.65, 1.0);
       return;
     }
     if (kind === 'gameover') {
-      fireBuf('win', 0.18, 0.45, 1.0);
+      fireBuf('win', 0.18, 0.62, 1.0);
       return;
     }
 
     if (GAME_ID === 'othello') {
-      fireBuf('othello_place', 0, 0.56, jitter(0.03));
+      fireBuf('othello_place', 0, 0.72, jitter(0.03));
       const delays = Array.isArray(m.flipDelays) ? m.flipDelays : [];
       const maxClacks = Math.min(delays.length, 7);
       for (let i = 0; i < maxClacks; i++) {
-        fireBuf('othello_flip', delays[i] / 1000, 0.34 + 0.03 * Math.min(i, 4), 0.94 + i * 0.042 + (Math.random() - 0.5) * 0.02);
+        fireBuf('othello_flip', delays[i] / 1000, 0.44 + 0.04 * Math.min(i, 4), 0.94 + i * 0.042 + (Math.random() - 0.5) * 0.02);
       }
       return;
     }
 
     if (GAME_ID === 'chess') {
       if (kind === 'castle') {
-        fireBuf('chess_place', 0, 0.56, 0.96);
-        fireBuf('chess_place', 0.115, 0.50, 1.08);
+        fireBuf('chess_place', 0, 0.72, 0.96);
+        fireBuf('chess_place', 0.115, 0.64, 1.08);
       } else if (kind === 'promote') {
-        fireBuf('chess_place', 0, 0.54, 1.02);
-        fireBuf('chess_promote', 0.045, 0.44, 1.0);
+        fireBuf('chess_place', 0, 0.68, 1.02);
+        fireBuf('chess_promote', 0.045, 0.58, 1.0);
       } else if (kind === 'capture') {
-        fireBuf('chess_capture', 0, 0.62, jitter(0.03));
+        fireBuf('chess_capture', 0, 0.78, jitter(0.03));
       } else {
-        fireBuf('chess_place', 0, 0.56, jitter(0.035));
+        fireBuf('chess_place', 0, 0.72, jitter(0.035));
       }
-      if (m.check) fireBuf('chess_check', 0.055, 0.42, 1.0);
+      if (m.check) fireBuf('chess_check', 0.055, 0.56, 1.0);
       return;
     }
 
-    if (GAME_ID === 'go9') {
-      fireBuf('go_stone', 0, 0.58, jitter(0.04));
+    if (GAME_ID === 'go9' || GAME_ID === 'go13' || GAME_ID === 'go19') {
+      fireBuf('go_stone', 0, 0.88, jitter(0.04));
       if (kind === 'capture' && (m.count || 0) > 0) {
         const n = Math.min(m.count, 6);
         for (let i = 0; i < n; i++) {
-          fireBuf('go_clink', 0.085 + i * 0.045, 0.34, 0.92 + i * 0.055 + (Math.random() - 0.5) * 0.04);
+          fireBuf('go_clink', 0.085 + i * 0.045, 0.56, 0.92 + i * 0.055 + (Math.random() - 0.5) * 0.04);
         }
       }
       return;
     }
 
-    if (GAME_ID === 'hex9' || GAME_ID === 'hex11') {
+    if (GAME_ID === 'hex9' || GAME_ID === 'hex11' || GAME_ID === 'hexode') {
       if (kind === 'swap') {
         fireBuf('hex_swap', 0, 0.46, 1.0);
       } else {
@@ -788,7 +808,10 @@
     tak: 'tavern_snow',
     connect4: 'hearth_snow',
     hex11: 'aurora_snow',
+    hexode: 'aurora_snow',
     go9: 'sakura',
+    go13: 'sakura',
+    go19: 'sakura',
     santorini: 'aegean',
     hex9: 'fireflies',
   };
@@ -1404,7 +1427,7 @@
     let badgeText, shortText;
     if (CAL.rankMode === 'go') {
       const rk = goRankFromElo(elo);
-      badgeText = `≈ ${rk} (${elo} CGOS)`;
+      badgeText = `≈ ${rk} (${elo} ${CAL.oppName || 'CGOS'})`;
       shortText = `${elo}`;
     } else if (CAL.rankMode === 'elo_only') {
       badgeText = `≈ ${elo.toLocaleString()} ${CAL.oppName}`;
@@ -1747,6 +1770,9 @@
       boardFlipped: isBoardFlipped(),
       lastMove: lastMoveId,
       hintMove: fairLocked ? null : hintMoveId,
+      fairLocked,
+      onlineLive: isOnlineLive(),
+      onlineGoRules: onlineState.goRules,
     });
     renderTranscript();
     syncReplayUI(st);
@@ -2316,10 +2342,14 @@
 
   function advanceTurn() {
     clearPendingTimers();
-    const st = BOARD.getState();
+    let st = BOARD.getState();
 
     if (onlineState.active) {
       if (st.terminal) {
+        if (!onlineState.matchEnded && BOARD.onTerminal) {
+          BOARD.onTerminal();
+          st = BOARD.getState();
+        }
         onlineState.matchEnded = true;
         setStatus(`${st.goTitle} · ${st.goScore}`, false);
         elGoTitle.textContent = st.goTitle;
@@ -2349,6 +2379,10 @@
     }
 
     if (st.terminal) {
+      if (BOARD.onTerminal) {
+        BOARD.onTerminal();
+        st = BOARD.getState();
+      }
       setStatus(`${st.goTitle} · ${st.goScore}`, false);
       elGoTitle.textContent = st.goTitle;
       elGoScore.textContent = st.goScore;
@@ -3281,6 +3315,12 @@
     }
     W.wasm_init();
     try { gpu = new MarsV4WebGL(W); } catch (e) { gpu = null; }
+  } else if (CFG.format === 'hexode') {
+    const w = BOOT.weightsBytes;
+    new Uint8Array(W.memory.buffer, W.wasm_get_wire_ptr(), w.length).set(w);
+    const np = W.wasm_init_hexode(w.length);
+    if (np < 0) throw new Error('wasm_init_hexode failed: ' + np);
+    try { gpu = new HexODEWebGL(W, w); } catch (e) { gpu = null; }
   } else {
     const w = BOOT.weightsBytes;
     new Uint8Array(W.memory.buffer, W.wasm_get_wire_ptr(), w.length).set(w);
@@ -3336,6 +3376,29 @@
       }
     },
     requestRender: renderAll,
+    onRulesChanged: () => {
+      if (!W || isOnlineLive()) return;
+      if (searchActive) cancelSearch();
+      W.wasm_mcts_clear_cache();
+      mctsTreeDirty = true;
+      const stNow = BOARD.getState();
+      if (stNow.terminal) {
+        elGoTitle.textContent = stNow.goTitle;
+        elGoScore.textContent = stNow.goScore;
+        elGoSub.textContent = stNow.goSub;
+        setStatus(`${stNow.goTitle} · ${stNow.goScore}`, false);
+      }
+      renderAll();
+    },
+    showGameOver: () => {
+      const stNow = BOARD.getState();
+      if (!stNow.terminal) return;
+      elGoTitle.textContent = stNow.goTitle;
+      elGoScore.textContent = stNow.goScore;
+      elGoSub.textContent = stNow.goSub;
+      setStatus(`${stNow.goTitle} · ${stNow.goScore}`, false);
+      elGoOverlay.classList.add('visible');
+    },
     openHowToPlay,
     playSound,
     fx: BP_FX,
@@ -3366,6 +3429,12 @@
     if (patch.stateEpoch !== undefined) onlineState.stateEpoch = patch.stateEpoch;
     if (patch.timed !== undefined) onlineState.timed = !!patch.timed;
     if (patch.clocks !== undefined) onlineState.clocks = patch.clocks;
+    if (patch.goRules !== undefined) {
+      onlineState.goRules = patch.goRules || null;
+      if (onlineState.goRules && typeof BOARD.setRuleMode === 'function') {
+        BOARD.setRuleMode(onlineState.goRules, { silent: true, force: true });
+      }
+    }
 
     if (onlineState.active) {
       if (patch.seats !== undefined) {
@@ -3433,8 +3502,13 @@
       timed: snap.timed !== undefined ? !!snap.timed : !!(snap.clockCfg && snap.clockCfg.baseMs > 0),
       matchEnded: !!(snap.matchEnded || snap.matchEnd || snap.endInfo),
       endInfo: snap.endInfo || snap.matchEnd || null,
+      goRules: snap.goRules !== undefined ? snap.goRules : onlineState.goRules,
       seats: snap.seats,
     });
+
+    if (onlineState.goRules && typeof BOARD.setRuleMode === 'function') {
+      BOARD.setRuleMode(onlineState.goRules, { silent: true, force: true });
+    }
 
     const rawHist = Array.isArray(snap.moveHistory)
       ? snap.moveHistory
@@ -3463,8 +3537,12 @@
     mctsTreeDirty = true;
     resetTelemetry();
 
-    const stAfter = BOARD.getState();
+    let stAfter = BOARD.getState();
     if (stAfter.terminal) {
+      if (BOARD.onTerminal) {
+        BOARD.onTerminal();
+        stAfter = BOARD.getState();
+      }
       onlineState.matchEnded = true;
     }
     renderAll();
@@ -3647,6 +3725,9 @@
       return;
     }
 
+    if (onlineState.goRules && typeof BOARD.setRuleMode === 'function') {
+      BOARD.setRuleMode(onlineState.goRules, { silent: true, force: true });
+    }
     BOARD.reset();
     W.wasm_mcts_clear_cache();
     mctsTreeDirty = true;
@@ -3724,6 +3805,8 @@
         modalMount: elModalMount,
       },
       getGameState: () => BOARD.getState(),
+      getGoRules: () => (typeof BOARD.getRuleMode === 'function' ? BOARD.getRuleMode() : null),
+      setGoRules: (r) => { if (typeof BOARD.setRuleMode === 'function') BOARD.setRuleMode(r, { silent: true, force: true }); },
       getStateHash: () => getCanonicalStateHash(),
       getMoveHistory: () => moveHistory.map(h => ({ moveId: h.moveId, side: h.side, notation: h.notation })),
       getReplayState: () => ({
