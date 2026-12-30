@@ -578,8 +578,8 @@ def _go9_tutorial() -> Dict[str, Any]:
                 "lead": "Go is a contest of peaceful encirclement. Alternate placing Black and White stones on empty <strong>grid intersections</strong> to wall off more territory than your opponent.",
                 "bullets": [
                     "<strong>Stones never move:</strong> Once placed, a stone stays put unless completely surrounded and captured.",
-                    "<strong>Chinese Area Scoring:</strong> Every stone you have on the board plus every empty intersection fully enclosed by your color counts as <strong>1 point</strong>.",
-                    "<strong>7.5 Komi:</strong> Because Black goes first, White starts with <strong>+7.5 bonus points</strong> (the half-point prevents ties).",
+                    "<strong>Chinese (7.5 Komi) vs. Japanese (6.5 Komi):</strong> Switch rules live above the board! <em>Chinese</em> counts live stones + enclosed empty territory; <em>Japanese</em> counts empty territory + captured/dead prisoners.",
+                    "<strong>Komi balances first move:</strong> White starts with <strong>+7.5</strong> (Chinese) or <strong>+6.5</strong> (Japanese) bonus points so games never tie.",
                 ],
                 "tipLabel": "✦ Key Insight:",
                 "tip": "9×9 is the ideal board size for learning Go — full games finish in 3–5 minutes and every move counts!",

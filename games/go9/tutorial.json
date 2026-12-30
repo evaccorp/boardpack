@@ -9,8 +9,8 @@
       "lead": "Go is a contest of peaceful encirclement. Alternate placing Black and White stones on empty <strong>grid intersections</strong> to wall off more territory than your opponent.",
       "bullets": [
         "<strong>Stones never move:</strong> Once placed, a stone stays put unless completely surrounded and captured.",
-        "<strong>Chinese Area Scoring:</strong> Every stone you have on the board plus every empty intersection fully enclosed by your color counts as <strong>1 point</strong>.",
-        "<strong>7.5 Komi:</strong> Because Black goes first, White starts with <strong>+7.5 bonus points</strong> (the half-point prevents ties)."
+        "<strong>Chinese (7.5 Komi) vs. Japanese (6.5 Komi):</strong> Switch rules live above the board! <em>Chinese</em> counts live stones + enclosed empty territory; <em>Japanese</em> counts empty territory + captured/dead prisoners.",
+        "<strong>Komi balances first move:</strong> White starts with <strong>+7.5</strong> (Chinese) or <strong>+6.5</strong> (Japanese) bonus points so games never tie."
       ],
       "tipLabel": "✦ Key Insight:",
       "tip": "9×9 is the ideal board size for learning Go — full games finish in 3–5 minutes and every move counts!"
@@ -54,9 +54,9 @@
       "caption": "Start near the center or 3rd/4th lines, capture dead stones, then pass to score.",
       "lead": "On 9×9, the <strong>center star point (E5)</strong> and the <strong>3rd/4th lines</strong> (counting inward from the edge) balance territory with center power.",
       "bullets": [
-        "<strong>Ending &amp; Dead Stones:</strong> Capture any trapped enemy stones inside your territory <em>before</em> passing — this engine scores the live board immediately once both players click <strong>Pass Turn</strong> / <strong>Pass (End Game)</strong>.",
-        "<strong>Score vs. Captures:</strong> The top scoreboard counts <strong>Captures</strong> (no extra bonus under Chinese rules — removing enemy stones already frees area); check the <strong>Table Setup header</strong> (e.g., <em>7.5 Komi · B +3.5</em>) for the live score.",
-        "<strong>Beginner Difficulty &amp; Mind:</strong> Try <em>10 kyu</em> or <em>5 kyu</em> first (the default is <em>3 dan</em>!), and toggle <em>✦ Spinor Mind</em> to spot vital splits and enclosures."
+        "<strong>Live Territory Estimator (▦ Territory):</strong> Toggle it above the board anytime to see Monte-Carlo ownership squares and an estimated Chinese or Japanese score lead.",
+        "<strong>Atari Halos &amp; Liberty Inspector:</strong> Groups down to 1 liberty glow amber; hover any stone to see its group size and liberty count in the footer.",
+        "<strong>Scoring &amp; Dead Stones:</strong> When both players pass, dead groups are auto-marked; dismiss the overlay to click any group Dead/Alive or switch Chinese ↔ Japanese rules live!"
       ],
       "tipLabel": "✦ Opening Move Idea:",
       "tip": "E5 (the exact center dot) or C3 / G7 (the 3-3 corner points) are classic, beginner-friendly first moves on 9×9!"

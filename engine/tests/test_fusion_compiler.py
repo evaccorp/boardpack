@@ -34,6 +34,7 @@ def _make_dummy_ctrl1(
     n_promo: int = 0,
     promo_mode: int = 0,
     use_loxo_rel: bool = False,
+    has_own_head: bool = False,
     zero_bilinear: bool = False,
 ):
     sym_mode = 0 if R == C else 2
@@ -67,11 +68,12 @@ def _make_dummy_ctrl1(
         val_head_mode=val_head_mode,
         val_hid=val_hid,
         promo_mode=promo_mode,
-        flags=(8 << 8) | (8 if use_loxo_rel else 0),
+        flags=(8 << 8) | (8 if use_loxo_rel else 0) | (16 if has_own_head else 0),
         total_params=0,
         stem_3x3=False,
         prequantized=False,
         use_loxo_rel=use_loxo_rel,
+        has_own_head=has_own_head,
     )
     sp.build_layout_and_spans()
     rng = np.random.default_rng(42)
@@ -91,7 +93,7 @@ class FusionCompilerTests(unittest.TestCase):
         )
         art = compile_ctrl1_fused(sp, params, game_name="santorini", max_batch=256)
         rep = art.report
-        self.assertEqual(rep.compiler_version, "BoardPack-Fusion-3.0")
+        self.assertEqual(rep.compiler_version, "BoardPack-Fusion-3.1")
         self.assertTrue(rep.dual_spinor)
         self.assertTrue(rep.dual_query_attn)
         self.assertTrue(rep.zero_bilinear_dce)
@@ -116,7 +118,7 @@ class FusionCompilerTests(unittest.TestCase):
         )
         art = compile_ctrl1_fused(sp, params, game_name="chess", max_batch=256)
         rep = art.report
-        self.assertEqual(rep.compiler_version, "BoardPack-Fusion-3.0")
+        self.assertEqual(rep.compiler_version, "BoardPack-Fusion-3.1")
         self.assertTrue(rep.dual_spinor)
         self.assertTrue(rep.dual_query_attn)
         self.assertFalse(rep.fused_val_into_out)
@@ -136,10 +138,48 @@ class FusionCompilerTests(unittest.TestCase):
         art = compile_ctrl1_fused(sp, params, game_name="go9", max_batch=256)
         self.assertIn("const loxoPre = new Float32Array", art.webgl_js)
         self.assertNotIn("uniform sampler2D u_loxo", art.webgl_js)
+        self.assertNotIn("log(denA)", art.webgl_js)
         # Even for d_ff=104 (not divisible by 16), transposed zero-padded SwiGLU is 100% branch-free!
         self.assertNotIn("if (ja < DFF_DIM)", art.webgl_js)
         self.assertIn("#define BP_FUSED_USE_LOXO 1", art.wasm_header)
         self.assertEqual(audit_pii(art.webgl_js + "\n" + art.wasm_header), [])
+
+    def test_ctrl1_go13_and_go19_dual_query_l1_loxo_and_split_pool(self):
+        for name, sz, mb in (("go13", 13, 256), ("go19", 19, 128)):
+            sp, params = _make_dummy_ctrl1(
+                R=sz, C=sz, C_in=4, D=48, H=4, d_ff=104, K=8, se_r=16,
+                policy_mode=1, pol_rank=8, val_head_mode=1, use_loxo_rel=True,
+            )
+            art = compile_ctrl1_fused(sp, params, game_name=name, max_batch=mb)
+            rep = art.report
+            self.assertEqual(rep.compiler_version, "BoardPack-Fusion-3.1")
+            self.assertLess(rep.fused_draw_calls, rep.baseline_draw_calls)
+            self.assertIn(f"const lutW = {sz}, lutH1 = {sz};", art.webgl_js)
+            self.assertIn("this._draw(this.fPool, 1, B * 8, this.pPoolStats);", art.webgl_js)
+            self.assertNotIn("log(den", art.webgl_js)
+            self.assertEqual(audit_pii(art.webgl_js + "\n" + art.wasm_header), [])
+
+    def test_ctrl1_go13_128k_and_go19_256k_16planes_wdl3b_ownhead(self):
+        configs = (
+            ("go13", 13, 96, 8, 256, 24, 128),
+            ("go19", 19, 144, 12, 316, 32, 96),
+        )
+        for name, sz, D, H, d_ff, se_r, mb in configs:
+            sp, params = _make_dummy_ctrl1(
+                R=sz, C=sz, C_in=16, D=D, H=H, d_ff=d_ff, K=8, se_r=se_r,
+                policy_mode=1, pol_rank=8, val_head_mode=2, val_hid=16,
+                use_loxo_rel=True, has_own_head=True,
+            )
+            wire, deq = pack_ctrl1_native_int8(sp, params)
+            self.assertGreater(len(wire), 80)
+            self.assertEqual(deq.shape, params.shape)
+            art = compile_ctrl1_fused(sp, params, game_name=name, max_batch=mb)
+            self.assertIn("#define BP_FUSED_CIN 16", art.wasm_header)
+            self.assertIn("#define BP_FUSED_HAS_OWN 1", art.wasm_header)
+            self.assertIn("#define BP_FUSED_VAL_MODE 2", art.wasm_header)
+            self.assertIn("uniform sampler2D u_vwdl2;", art.webgl_js)
+            self.assertIn(f"const lutW = {sz}, lutH1 = {sz};", art.webgl_js)
+            self.assertEqual(audit_pii(art.webgl_js + "\n" + art.wasm_header), [])
 
     def test_marsv4_othello_quad_query_and_3wave_pbo(self):
         sp = MarsSpec()

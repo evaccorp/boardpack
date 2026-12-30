@@ -40,7 +40,7 @@ import numpy as np
 from .ir import FusionArtifacts, FusionGraph, FusionPassRecord, FusionReport, KernelOp, TensorDesc
 from engine.sdk.formats import _float_to_fp16_u16, _fp16_u16_to_float
 
-COMPILER_VERSION = "BoardPack-Fusion-3.0"
+COMPILER_VERSION = "BoardPack-Fusion-3.1"
 
 
 def _f32_lit(v: float) -> str:
@@ -112,6 +112,7 @@ def _build_ctrl1_ir_and_passes(
     dual_query_attn: bool,
     zero_bilinear: bool,
     fused_val_into_out: bool,
+    split_pool_se: bool,
     max_batch: int,
     game_name: str,
 ) -> Tuple[FusionGraph, FusionReport]:
@@ -254,40 +255,42 @@ def _build_ctrl1_ir_and_passes(
         applied=dual_spinor,
     )
 
-    # Pass 3b: Vertical Fusion PoolStats + SE1 -> FusedPoolSE1 (-K draws, eliminates tick PoolStats!)
+    # Pass 3b: Vertical Fusion PoolStats + SE1 -> FusedPoolSE1 on compact boards (N < 160);
+    # on large boards (13x13, 19x19), keep parallel PoolStats -> SE1 to avoid 4x redundant DRAM scans!
     def _pass_pool_se1():
-        g.replace_ops(
-            ("pool", "se1"),
-            KernelOp(
-                "se1",
-                "FusedPoolSE1",
-                ["Ysp", "se1"],
-                ["seh"],
-                ser4,
-                1,
-                1,
-                K,
-                fused_from=["pool", "se1"],
-            ),
-        )
+        if not split_pool_se:
+            g.replace_ops(
+                ("pool", "se1"),
+                KernelOp(
+                    "se1",
+                    "FusedPoolSE1",
+                    ["Ysp", "se1"],
+                    ["seh"],
+                    ser4,
+                    1,
+                    1,
+                    K,
+                    fused_from=["pool", "se1"],
+                ),
+            )
         if fused_val_into_out:
             g.replace_ops(("fin_pool",), None)
 
     run_pass(
         "fuse_pool_se1",
-        "Fuse channel mean/std reduction directly into warp-uniform SE1 (eliminates K PoolStats FBO switches)",
+        "Fuse PoolStats into SE1 on compact boards (N<160) or keep parallel PoolStats->SE1 on large boards (N>=160) to cut 4x DRAM traffic",
         _pass_pool_se1,
-        tex_elim=4 if fused_val_into_out else 0,
-        applied=dual_spinor,
+        tex_elim=4 if (fused_val_into_out and not split_pool_se) else 0,
+        applied=dual_spinor and ((not split_pool_se) or fused_val_into_out),
     )
 
-    # Pass 4: Dual-Query Shared-KV 4-MRT Attention + j4-vectorized rel / precomputed Loxo2D trig LUT
+    # Pass 4: Dual-Query Shared-KV 4-MRT Attention + L1 (dr,dc) Loxo2D LUT + Branchless Zero-log() Flash-Softmax
     def _pass_dual_query():
         g.replace_ops(
             ("attn",),
             KernelOp(
                 "attn",
-                "DualQuerySharedKV_4MRT",
+                "DualQuerySharedKV_4MRT_L1Loxo",
                 ["Q", "K", "V", "rel"],
                 ["A0", "A1", "B0", "B1"],
                 N2,
@@ -299,8 +302,8 @@ def _build_ctrl1_ir_and_passes(
         )
 
     run_pass(
-        "dual_query_shared_kv_attn",
-        "Tile 2 adjacent query sites per fragment in 4-MRT Attention (2x lower K/V bandwidth, branch-free Loxo2D trig LUT)",
+        "dual_query_l1_loxo_attn",
+        "Dual-Query Shared-KV 4-MRT Attention with L1-resident (dr,dc) Loxo2D LUT, nested (rj,cj) indexing, & branchless zero-log() Flash-Softmax",
         _pass_dual_query,
         applied=dual_query_attn,
     )
@@ -362,7 +365,7 @@ def _build_ctrl1_ir_and_passes(
     if not dual_spinor:
         shader_count = 16 if sp.ctrl_type in (12, 13) else 18
     else:
-        shader_count = 11 if not fused_val_into_out else 9
+        shader_count = 11 if (split_pool_se or not fused_val_into_out) else 9
         if sp.ctrl_type == 13:
             shader_count += 1  # specialized pMlpUpdFinal eliminates tick-end branch!
 
@@ -394,6 +397,7 @@ def _build_ctrl1_ir_and_passes(
         "BP_FUSED_VAL_HID": sp.val_hid,
         "BP_FUSED_N_PROMO": sp.n_promo,
         "BP_FUSED_PROMO_MODE": sp.promo_mode,
+        "BP_FUSED_HAS_OWN": 1 if getattr(sp, "has_own_head", False) else 0,
         "BP_FUSED_ZERO_BILINEAR": 1 if zero_bilinear else 0,
         "BP_FUSED_TOTAL_PARAMS": sp.total_params,
     }
@@ -445,15 +449,20 @@ def _emit_ctrl1_dual_spinor_js(
     *,
     zero_bilinear: bool,
     fused_val_into_out: bool,
+    split_pool_se: bool,
     max_batch: int,
     report: FusionReport,
 ) -> str:
-    """Emit specialized Dual-Spinor + Dual-Query + Fused-PW/Wo + Fused-SE2 WebGL2 runtime for Poincare H3."""
+    """Emit specialized Dual-Spinor + Quad-Query 8-MRT + L1 (dr,dc) Loxo2D LUT + Zero-log() WebGL2 runtime for Poincare H3."""
     R, C, N = sp.R, sp.C, sp.N
     N4 = (N + 3) // 4
     N2 = (N + 1) // 2
     N_FULL4 = N // 4
     N_REM4 = N % 4
+    is_hex = (sp.sym_mode == 1)
+    loxo_w = (2 * C - 1) if is_hex else C
+    loxo_h1 = (2 * R - 1) if is_hex else R
+    need_pool_fbo = bool(split_pool_se or (not fused_val_into_out))
     Cin4 = (sp.C_in + 3) // 4
     D = sp.D
     Hs = D // 3
@@ -503,71 +512,103 @@ def _emit_ctrl1_dual_spinor_js(
     bpol_lit = _f32_lit(_int8_vec_round_scalar(float(params[sp.offsets["bpol"]]))) if pol_mode != 2 else "0.0"
     bpass_lit = _f32_lit(_int8_vec_round_scalar(float(params[sp.offsets["bpass"]]))) if pol_mode == 1 else "0.0"
 
-    # Build Dual-Query Shared-KV Attention loop body:
-    #   - USE_LOXO==1: uses startup-precomputed branch-free (tt, ss, c_bias) LUT in u_rel -> ZERO exp(-phi)!
-    #   - USE_LOXO==0: uses j4-vectorized u_rel fetch -> 4x fewer rel fetches!
-    if use_loxo:
-        attn_loop_glsl = f"""  int relRowA = h * N_DIM + sqA;
-  int relRowB = h * N_DIM + sqB;
-  float mA = -1e30, lA = 0.0, mB = -1e30, lB = 0.0;
-  vec4 accA0 = vec4(0.0), accA1 = vec4(0.0), accB0 = vec4(0.0), accB1 = vec4(0.0);
-  for (int j = 0; j < N_DIM; ++j) {{
-    vec4 kj0 = texelFetch(u_k, ivec2(j, row0 + 0), 0);
-    vec4 kj1 = texelFetch(u_k, ivec2(j, row0 + 1), 0);
-    float Nj = sqrt(dot(kj0, kj0) + dot(kj1, kj1) + 1e-12);
-    float uj = clamp(kj0.x / Nj, -0.999999, 0.999999);
-    float sdA = dot(qiA0, kj0) + dot(qiA1, kj1);
-    float sdB = dot(qiB0, kj0) + dot(qiB1, kj1);
-    vec3 lpA = texelFetch(u_rel, ivec2(j, relRowA), 0).xyz;
-    vec3 lpB = texelFetch(u_rel, ivec2(j, relRowB), 0).xyz;
-    float denA = 1.0 + uj * lpA.x;
-    float denB = 1.0 + uj * lpB.x;
-    float scA = (((uj + lpA.x) * (Nj * qiA0.x) + lpA.y * (sdA - qiA0.x * kj0.x)) / denA) * INV_SDH + lpA.z + log(denA);
-    float scB = (((uj + lpB.x) * (Nj * qiB0.x) + lpB.y * (sdB - qiB0.x * kj0.x)) / denB) * INV_SDH + lpB.z + log(denB);
-    vec4 vj0 = texelFetch(u_v, ivec2(j, row0 + 0), 0);
-    vec4 vj1 = texelFetch(u_v, ivec2(j, row0 + 1), 0);
-    float mAn = max(mA, scA), aA = exp(mA - mAn), bA = exp(scA - mAn);
-    accA0 = accA0 * aA + vj0 * bA; accA1 = accA1 * aA + vj1 * bA; lA = lA * aA + bA; mA = mAn;
-    float mBn = max(mB, scB), aB = exp(mB - mBn), bB = exp(scB - mBn);
-    accB0 = accB0 * aB + vj0 * bB; accB1 = accB1 * aB + vj1 * bB; lB = lB * aB + bB; mB = mBn;
-  }}"""
-    else:
-        attn_key_body = """
-  vec4 kj0 = texelFetch(u_k, ivec2(j, row0 + 0), 0);
-  vec4 kj1 = texelFetch(u_k, ivec2(j, row0 + 1), 0);
-  float scA = (dot(qiA0, kj0) + dot(qiA1, kj1)) * INV_SDH + dA;
-  float scB = (dot(qiB0, kj0) + dot(qiB1, kj1)) * INV_SDH + dB;
-  vec4 vj0 = texelFetch(u_v, ivec2(j, row0 + 0), 0);
-  vec4 vj1 = texelFetch(u_v, ivec2(j, row0 + 1), 0);
-  float mAn = max(mA, scA), aA = exp(mA - mAn), bA = exp(scA - mAn);
-  accA0 = accA0 * aA + vj0 * bA; accA1 = accA1 * aA + vj1 * bA; lA = lA * aA + bA; mA = mAn;
-  float mBn = max(mB, scB), aB = exp(mB - mBn), bB = exp(scB - mBn);
-  accB0 = accB0 * aB + vj0 * bB; accB1 = accB1 * aB + vj1 * bB; lB = lB * aB + bB; mB = mBn;
-"""
-        attn_tail_glsl = ""
-        if N_REM4 > 0:
-            lanes = ["x", "y", "z", "w"][:N_REM4]
-            parts = [
-                f"  vec4 trA = texelFetch(u_rel, ivec2({N_FULL4}, relRowA), 0);",
-                f"  vec4 trB = texelFetch(u_rel, ivec2({N_FULL4}, relRowB), 0);",
+    # Build Dual-Query Shared-KV 4-MRT Attention loop (optimal register footprint & full SM warp occupancy!):
+    #   - USE_LOXO==1: L1-resident 2D (dr,dc) LUT (361x smaller on 19x19!) + Branchless Zero-log() Flash-Softmax
+    #                  + nested (rj, cj) loop eliminating ALL integer div/mod & warp divergence inside O(N^2)!
+    #   - USE_LOXO==0: j4-vectorized u_rel fetch + Branchless online softmax (zero warp divergence)!
+    def _build_attn_loop(q_names: List[str]) -> str:
+        if use_loxo:
+            init_lines = [
+                f"  int r{q} = sq{q} / C_DIM, c{q} = sq{q} - r{q} * C_DIM; float q{q}0s = qi{q}0.x * INV_SDH;"
+                for q in q_names
             ]
-            for idx, sw in enumerate(lanes):
-                parts.append(f"  {{ int j = {N_FULL4 * 4 + idx}; float dA = trA.{sw}; float dB = trB.{sw}; {attn_key_body} }}")
-            attn_tail_glsl = "\n".join(parts)
-        attn_loop_glsl = f"""  int relRowA = h * N_DIM + sqA;
-  int relRowB = h * N_DIM + sqB;
-  float mA = -1e30, lA = 0.0, mB = -1e30, lB = 0.0;
-  vec4 accA0 = vec4(0.0), accA1 = vec4(0.0), accB0 = vec4(0.0), accB1 = vec4(0.0);
-  for (int j4 = 0; j4 < {N_FULL4}; ++j4) {{
-    vec4 rA = texelFetch(u_rel, ivec2(j4, relRowA), 0);
-    vec4 rB = texelFetch(u_rel, ivec2(j4, relRowB), 0);
-    int jb = j4 << 2;
-    {{ int j = jb + 0; float dA = rA.x; float dB = rB.x; {attn_key_body} }}
-    {{ int j = jb + 1; float dA = rA.y; float dB = rB.y; {attn_key_body} }}
-    {{ int j = jb + 2; float dA = rA.z; float dB = rB.z; {attn_key_body} }}
-    {{ int j = jb + 3; float dA = rA.w; float dB = rB.w; {attn_key_body} }}
-  }}
-{attn_tail_glsl}"""
+            state_lines = [
+                f"  float m{q} = -1e30, l{q} = 0.0; vec4 acc{q}0 = vec4(0.0), acc{q}1 = vec4(0.0);"
+                for q in q_names
+            ]
+            row_lines = [
+                (
+                    f"    int row{q} = hBase + (r{q} - rj + {R - 1});"
+                    if is_hex
+                    else f"    int row{q} = hBase + abs(r{q} - rj);"
+                )
+                for q in q_names
+            ]
+            q_bodies = []
+            for q in q_names:
+                dc_expr = f"(c{q} - cj + {C - 1})" if is_hex else f"abs(c{q} - cj)"
+                q_bodies.append(
+                    f"      {{\n"
+                    f"        float sd = dot(qi{q}0, kj0) + dot(qi{q}1, kj1);\n"
+                    f"        vec4 lp = texelFetch(u_rel, ivec2({dc_expr}, row{q}), 0);\n"
+                    f"        float den = 1.0 + uj * lp.x;\n"
+                    f"        float z = (((uj + lp.x) * (Nj * q{q}0s) + lp.y * (sd - qi{q}0.x * kj0.x)) / den) + lp.z;\n"
+                    f"        float mn = max(m{q}, z);\n"
+                    f"        float a = exp(m{q} - mn), b = (lp.w * den) * exp(z - mn);\n"
+                    f"        acc{q}0 = acc{q}0 * a + vj0 * b; acc{q}1 = acc{q}1 * a + vj1 * b; l{q} = l{q} * a + b; m{q} = mn;\n"
+                    f"      }}"
+                )
+            return (
+                "\n".join(init_lines) + "\n"
+                + "\n".join(state_lines) + "\n"
+                + f"  int hBase = h * {loxo_h1};\n"
+                + "  int j = 0;\n"
+                + "  for (int rj = 0; rj < R_DIM; ++rj) {\n"
+                + "\n".join(row_lines) + "\n"
+                + "    for (int cj = 0; cj < C_DIM; ++cj, ++j) {\n"
+                + "      vec4 kj0 = texelFetch(u_k, ivec2(j, row0 + 0), 0);\n"
+                + "      vec4 kj1 = texelFetch(u_k, ivec2(j, row0 + 1), 0);\n"
+                + "      vec4 vj0 = texelFetch(u_v, ivec2(j, row0 + 0), 0);\n"
+                + "      vec4 vj1 = texelFetch(u_v, ivec2(j, row0 + 1), 0);\n"
+                + "      float Nj = sqrt(dot(kj0, kj0) + dot(kj1, kj1) + 1e-12);\n"
+                + "      float uj = clamp(kj0.x / Nj, -0.999999, 0.999999);\n"
+                + "\n".join(q_bodies) + "\n"
+                + "    }\n"
+                + "  }"
+            )
+        else:
+            rel_rows = [f"  int relRow{q} = h * N_DIM + sq{q};" for q in q_names]
+            state_lines = [
+                f"  float m{q} = -1e30, l{q} = 0.0; vec4 acc{q}0 = vec4(0.0), acc{q}1 = vec4(0.0);"
+                for q in q_names
+            ]
+            def _key_step(j_expr: str, sw: str, r_pref: str) -> str:
+                lines = [
+                    f"    {{ int j = {j_expr};",
+                    "      vec4 kj0 = texelFetch(u_k, ivec2(j, row0 + 0), 0);",
+                    "      vec4 kj1 = texelFetch(u_k, ivec2(j, row0 + 1), 0);",
+                    "      vec4 vj0 = texelFetch(u_v, ivec2(j, row0 + 0), 0);",
+                    "      vec4 vj1 = texelFetch(u_v, ivec2(j, row0 + 1), 0);",
+                ]
+                for q in q_names:
+                    lines.append(
+                        f"      {{ float sc = (dot(qi{q}0, kj0) + dot(qi{q}1, kj1)) * INV_SDH + {r_pref}{q}.{sw}; "
+                        f"float mn = max(m{q}, sc), a = exp(m{q} - mn), b = exp(sc - mn); "
+                        f"acc{q}0 = acc{q}0 * a + vj0 * b; acc{q}1 = acc{q}1 * a + vj1 * b; l{q} = l{q} * a + b; m{q} = mn; }}"
+                    )
+                lines.append("    }")
+                return "\n".join(lines)
+
+            fetch_r = [f"    vec4 r{q} = texelFetch(u_rel, ivec2(j4, relRow{q}), 0);" for q in q_names]
+            main_steps = [_key_step(f"jb + {k}", sw, "r") for k, sw in enumerate(("x", "y", "z", "w"))]
+            tail_parts = []
+            if N_REM4 > 0:
+                for q in q_names:
+                    tail_parts.append(f"  vec4 tr{q} = texelFetch(u_rel, ivec2({N_FULL4}, relRow{q}), 0);")
+                for idx, sw in enumerate(("x", "y", "z", "w")[:N_REM4]):
+                    tail_parts.append(_key_step(f"{N_FULL4 * 4 + idx}", sw, "tr"))
+            return (
+                "\n".join(rel_rows) + "\n"
+                + "\n".join(state_lines) + "\n"
+                + f"  for (int j4 = 0; j4 < {N_FULL4}; ++j4) {{\n"
+                + "\n".join(fetch_r) + "\n"
+                + "    int jb = j4 << 2;\n"
+                + "\n".join(main_steps) + "\n"
+                + "  }\n"
+                + "\n".join(tail_parts)
+            )
+
+    attn_loop_q2_glsl = _build_attn_loop(["A", "B"])
 
     # 100% branch-free Transposed 4-Row Dense RGBA32F SwiGLU body (zero wasted .w, pure vec4 FMA!)
     # tWgu layout: W = D_DIM, H = 2 * DFF4_PAD (rows 0..DFF4_PAD-1 = Gate, DFF4_PAD..2*DFF4_PAD-1 = Up; padded rows = 0)
@@ -1349,7 +1390,7 @@ void main() {{
   out_q = q; out_k = k; out_v = v;
 }}`, [['u_u0', 0], ['u_u1', 1], ['u_wqkv', 8]]);
 
-    // 5. Dual-Query Shared-KV 4-MRT Attention (W=ceil(N/2), H=B*H)
+    // 5. Dual-Query Shared-KV 4-MRT Attention + L1 (dr,dc) Loxo2D LUT + Branchless Zero-log() Flash-Softmax
     this.pAttn = this._makeProg(`${{HDR}}
 uniform sampler2D u_q;
 uniform sampler2D u_k;
@@ -1371,7 +1412,7 @@ void main() {{
   vec4 qiB0 = texelFetch(u_q, ivec2(sqB, row0 + 0), 0);
   vec4 qiB1 = texelFetch(u_q, ivec2(sqB, row0 + 1), 0);
   const float INV_SDH = 1.0 / sqrt(float(DH_DIM));
-{attn_loop_glsl}
+{attn_loop_q2_glsl}
   float invA = 1.0 / lA, invB = 1.0 / lB;
   out_a0 = accA0 * invA; out_a1 = accA1 * invA;
   out_b0 = accB0 * invB; out_b1 = accB1 * invB;
@@ -1448,8 +1489,8 @@ void main() {{
   out_y1 = vec4(acc1, 0.0);
 }}`, [['u_dw0', 0], ['u_dw1', 1], ['u_a0', 2], ['u_a1', 3], ['u_b0', 4], ['u_b1', 5], ['u_wpw', 7], ['u_wo', 10]]);
 
-    // 7. Epilogue PoolStats (only emitted when ValAux is not fused into pOut)
-    {"" if fused_val_into_out else '''this.pPoolStats = this._makeProg(`${HDR}
+    // 7. PoolStats (emitted when split_pool_se or when ValAux is not fused into pOut)
+    {"" if not need_pool_fbo else '''this.pPoolStats = this._makeProg(`${HDR}
 uniform sampler2D u_s0;
 uniform sampler2D u_s1;
 layout(location=0) out vec4 out_mu0;
@@ -1476,8 +1517,30 @@ void main() {
   out_std1 = vec4(sqrt(v1 / float(N_DIM) + vec3(1e-6)), 0.0);
 }`, [['u_s0', 0], ['u_s1', 1]]);'''}
 
-    // 8. Vertically Fused PoolStats + SE Layer 1 (W=ser4, H=B; warp-uniform L1 broadcasts!)
-    this.pSe1 = this._makeProg(`${{HDR}}
+    // 8. SE Layer 1 (parallel PoolStats->SE1 on large boards N>=160; fused PoolSE1 on compact boards)
+    {f'''this.pSe1 = this._makeProg(`${{HDR}}
+uniform sampler2D u_mu0;
+uniform sampler2D u_mu1;
+uniform sampler2D u_std0;
+uniform sampler2D u_std1;
+uniform sampler2D u_se1;
+layout(location=0) out vec4 out_h;
+void main() {{
+  ivec2 fc = ivec2(gl_FragCoord.xy);
+  int r0 = fc.x << 2, b = fc.y;
+  int bh2 = b * HS2_DIM;
+{se1_bias_glsl}
+  for (int h2 = 0; h2 < HS2_DIM; ++h2) {{
+    int y = bh2 + h2;
+    vec3 m0  = texelFetch(u_mu0,  ivec2(0, y), 0).xyz;
+    vec3 m1  = texelFetch(u_mu1,  ivec2(0, y), 0).xyz;
+    vec3 ps0 = texelFetch(u_std0, ivec2(0, y), 0).xyz;
+    vec3 ps1 = texelFetch(u_std1, ivec2(0, y), 0).xyz;
+    int h0 = h2 << 1, h1 = h0 + 1;
+{se1_acc_glsl}
+  }}
+  out_h = vec4(my_silu(acc.x), my_silu(acc.y), my_silu(acc.z), my_silu(acc.w));
+}}`, [['u_mu0', 0], ['u_mu1', 1], ['u_std0', 2], ['u_std1', 3], ['u_se1', 11]]);''' if split_pool_se else f'''this.pSe1 = this._makeProg(`${{HDR}}
 uniform sampler2D u_y0;
 uniform sampler2D u_y1;
 uniform sampler2D u_se1;
@@ -1507,7 +1570,7 @@ void main() {{
 {se1_acc_glsl}
   }}
   out_h = vec4(my_silu(acc.x), my_silu(acc.y), my_silu(acc.z), my_silu(acc.w));
-}}`, [['u_y0', 0], ['u_y1', 1], ['u_se1', 11]]);
+}}`, [['u_y0', 0], ['u_y1', 1], ['u_se1', 11]]);'''}
 
     // 9. Vertically Fused Dual-Spinor 4-MRT SE2 + SpatialUpd + MLP Scale (eliminates tSeGb!)
     this.pSpatialUpd = this._makeProg(`${{HDR}}
@@ -1681,26 +1744,32 @@ void main() {{
     this.tWpw   = this._makeTexF32(s.Hs * 3,   s.Hs,       f32(2,  s.Hs * 3 * s.Hs * 4));
     this.tWqkv  = this._makeTexF32(s.D,        3 * s.Da4,  f32(3,  s.D * 3 * s.Da4 * 4));
     this.tWo    = this._makeTexF32(s.Da4 * 3,  s.Hs,       f32(4,  s.Da4 * 3 * s.Hs * 4));
-    {f'''const rawRel = f32(5, s.N4 * s.N * 4);
-    const loxoPre = new Float32Array(s.H * s.N * s.N * 4);
+    {f'''const isHex = (s.sym_mode === 1);
+    const lutW = {loxo_w}, lutH1 = {loxo_h1};
+    const loxoPre = new Float32Array(s.H * lutH1 * lutW * 4);
     const etaA = {loxo_eta_js}, delA = {loxo_del_js};
+    const invSdh = 1.0 / Math.sqrt(s.d_h);
     for (let h = 0; h < s.H; ++h) {{
       const eta = etaA[h], del = delA[h];
-      for (let i = 0; i < s.N; ++i) {{
-        const rb = (h * s.N + i) * s.N * 4, db = i * s.N4 * 4;
-        for (let j = 0; j < s.N; ++j) {{
-          const d = rawRel[db + j], o = rb + j * 4;
-          if (d === 0) {{ loxoPre[o] = 0; loxoPre[o + 1] = 1; loxoPre[o + 2] = 0; }}
-          else {{
+      for (let drIdx = 0; drIdx < lutH1; ++drIdx) {{
+        const dr = isHex ? (drIdx - (s.R - 1)) : drIdx;
+        for (let dcIdx = 0; dcIdx < lutW; ++dcIdx) {{
+          const dc = isHex ? (dcIdx - (s.C - 1)) : dcIdx;
+          const o = ((h * lutH1 + drIdx) * lutW + dcIdx) * 4;
+          if (dr === 0 && dc === 0) {{
+            loxoPre[o] = 0.0; loxoPre[o + 1] = invSdh; loxoPre[o + 2] = 0.0; loxoPre[o + 3] = 1.0;
+          }} else {{
+            const d = isHex ? Math.sqrt(dr * dr + dc * dc + dr * dc) : Math.sqrt(dr * dr + dc * dc);
             const phi = Math.min(eta * d, 8.0), e1 = Math.exp(-phi), e2 = e1 * e1, inv = 1.0 / (1.0 + e2);
-            loxoPre[o] = (1.0 - e2) * inv;
-            loxoPre[o + 1] = (2.0 * e1) * inv;
-            loxoPre[o + 2] = Math.log(0.5 * (1.0 + e2)) - del * d;
+            loxoPre[o]     = (1.0 - e2) * inv;
+            loxoPre[o + 1] = (2.0 * e1) * inv * invSdh;
+            loxoPre[o + 2] = -del * d;
+            loxoPre[o + 3] = 0.5 * (1.0 + e2);
           }}
         }}
       }}
     }}
-    this.tRel   = this._makeTexF32(s.N, s.H * s.N, loxoPre);''' if use_loxo else 'this.tRel   = this._makeTexF32(s.N4, hRel, f32(5, s.N4 * hRel * 4));'}
+    this.tRel   = this._makeTexF32(lutW, s.H * lutH1, loxoPre);''' if use_loxo else 'this.tRel   = this._makeTexF32(s.N4, hRel, f32(5, s.N4 * hRel * 4));'}
     this.tSe1   = this._makeTexF32(wSe1,       s.se_r,     f32(7,  wSe1 * s.se_r * 4));
     this.tSe2   = this._makeTexF32(wSe2,       2 * s.D,    f32(8,  wSe2 * 2 * s.D * 4));
     this.tWgu   = this._makeTexF32(s.D,        2 * {dff4_pad}, f32(9,  s.D * 2 * {dff4_pad} * 4));
@@ -1746,7 +1815,7 @@ void main() {{
     this.tAttnB1   = this._makeTexF32({N2},    B * {H},     null);
     this.tY0       = this._makeTexF32({N},     B * {Hs2},   null);
     this.tY1       = this._makeTexF32({N},     B * {Hs2},   null);
-    {"" if fused_val_into_out else f'''this.tPoolMu0  = this._makeTexF32(1,       B * {Hs2},   null);
+    {"" if not need_pool_fbo else f'''this.tPoolMu0  = this._makeTexF32(1,       B * {Hs2},   null);
     this.tPoolMu1  = this._makeTexF32(1,       B * {Hs2},   null);
     this.tPoolStd0 = this._makeTexF32(1,       B * {Hs2},   null);
     this.tPoolStd1 = this._makeTexF32(1,       B * {Hs2},   null);'''}
@@ -1769,7 +1838,7 @@ void main() {{
     this.fQkv    = this._makeFbo([this.tQ, this.tK, this.tV]);
     this.fAttn   = this._makeFbo([this.tAttnA0, this.tAttnA1, this.tAttnB0, this.tAttnB1]);
     this.fYsp    = this._makeFbo([this.tY0, this.tY1]);
-    {"" if fused_val_into_out else "this.fPool   = this._makeFbo([this.tPoolMu0, this.tPoolMu1, this.tPoolStd0, this.tPoolStd1]);"}
+    {"" if not need_pool_fbo else "this.fPool   = this._makeFbo([this.tPoolMu0, this.tPoolMu1, this.tPoolStd0, this.tPoolStd1]);"}
     this.fSeH    = this._makeFbo([this.tSeH]);
     this.fHact   = this._makeFbo([this.tH0, this.tH1, this.tH2, this.tH3]);
     this.fOut    = this._makeFbo([this.tOut]);
@@ -1830,7 +1899,7 @@ void main() {{
       this._draw(this.fQkv, {N}, B * {Da4}, this.pQkv);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-      // Dual-Query Shared-KV 4-MRT Attention
+      // Dual-Query Shared-KV 4-MRT Attention (L1 (dr,dc) Loxo LUT + Branchless Zero-log() Softmax)
       this._draw(this.fAttn, {N2}, B * {H}, this.pAttn);
       this._bind(0, this.tQ);
       this._bind(1, this.tK);
@@ -1847,11 +1916,21 @@ void main() {{
       this._bind(5, this.tAttnB1);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-      // Vertically Fused PoolStats + SE1 (eliminates tick PoolStats FBO!)
-      this._draw(this.fSeH, {ser4}, B, this.pSe1);
+      // SE1 (parallel PoolStats->SE1 on large boards N>=160; fused PoolSE1 on compact boards)
+      {f'''this._draw(this.fPool, 1, B * {Hs2}, this.pPoolStats);
       this._bind(0, this.tY0);
       this._bind(1, this.tY1);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      this._draw(this.fSeH, {ser4}, B, this.pSe1);
+      this._bind(0, this.tPoolMu0);
+      this._bind(1, this.tPoolMu1);
+      this._bind(2, this.tPoolStd0);
+      this._bind(3, this.tPoolStd1);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);''' if split_pool_se else f'''this._draw(this.fSeH, {ser4}, B, this.pSe1);
+      this._bind(0, this.tY0);
+      this._bind(1, this.tY1);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);'''}
 
       // Fused SE2 + SpatialUpd + MLP Scale (4-MRT)
       this._draw(aFbo, {N}, B * {Hs2}, this.pSpatialUpd);
@@ -1954,7 +2033,8 @@ def compile_ctrl1_fused(
     zero_bilinear = _detect_zero_bilinear(sp, params)
     dual_spinor = (sp.ctrl_type == 13 and Hs % 2 == 0 and sp.head_dim == 8)
     dual_query_attn = bool(dual_spinor and sp.head_dim == 8)
-    fused_val_into_out = bool(dual_spinor and sp.policy_mode == 0 and sp.val_head_mode == 0 and zero_bilinear)
+    split_pool_se = bool(dual_spinor and sp.N >= 160)
+    fused_val_into_out = bool(dual_spinor and (not split_pool_se) and sp.policy_mode == 0 and sp.val_head_mode == 0 and zero_bilinear)
 
     _, report = _build_ctrl1_ir_and_passes(
         sp,
@@ -1962,6 +2042,7 @@ def compile_ctrl1_fused(
         dual_query_attn=dual_query_attn,
         zero_bilinear=zero_bilinear,
         fused_val_into_out=fused_val_into_out,
+        split_pool_se=split_pool_se,
         max_batch=max_batch,
         game_name=gname,
     )
@@ -1973,6 +2054,7 @@ def compile_ctrl1_fused(
             params,
             zero_bilinear=zero_bilinear,
             fused_val_into_out=fused_val_into_out,
+            split_pool_se=split_pool_se,
             max_batch=max_batch,
             report=report,
         )

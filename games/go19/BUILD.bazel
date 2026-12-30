@@ -1,0 +1,13 @@
+load("//bzl:boardpack.bzl", "boardpack_game")
+
+boardpack_game(
+    name = "go19",
+    board_js = "//games/go_common:go_board.js",
+    checkpoint = "model.ctrl1",
+    hdrs = ["//games/go_common:headers"],
+    initial_memory_mb = 64,
+    max_batch = 96,
+    max_memory_mb = 128,
+    model_name = "Poincaré H3",
+    output_html = "go19_poincare256k.html",
+)

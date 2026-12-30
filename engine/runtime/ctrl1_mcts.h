@@ -13,12 +13,22 @@
 
 #include "ctrl1_common.h"
 
+#ifndef MCTS_MAX_NODES
 #define MCTS_MAX_NODES   65536
+#endif
+#ifndef MCTS_MAX_EDGES
 #define MCTS_MAX_EDGES   1048576
+#endif
+#ifndef MCTS_TT_SIZE
 #define MCTS_TT_SIZE     16384
+#endif
 #define MCTS_TT_MASK     (MCTS_TT_SIZE - 1)
+#ifndef MCTS_TT_MAX_MV
 #define MCTS_TT_MAX_MV   128
+#endif
+#ifndef MCTS_MAX_DEPTH
 #define MCTS_MAX_DEPTH   96
+#endif
 
 typedef struct {
     uint32_t move;
