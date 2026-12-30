@@ -62,8 +62,8 @@ def build_ctrl1_spec(
         raise ValueError(f"Architecture '{arch}' (type {ctrl_type}) is not supported by the WebGL2 runtime.")
     if D % 3 != 0 or D < 6 or D > 144:
         raise ValueError(f"D must be divisible by 3 and in [6, 144], got D={D}")
-    if rows * cols > 121:
-        raise ValueError(f"Board area rows*cols={rows*cols} exceeds BP_MAX_N=121")
+    if rows * cols > 361:
+        raise ValueError(f"Board area rows*cols={rows*cols} exceeds max supported 19x19=361")
     if d_h != 8:
         raise ValueError(f"WebGL2 2-MRT attention requires d_h=8 (got {d_h})")
 
@@ -184,6 +184,10 @@ def ctrl1_param_slices(sp: CtrlSpec) -> Dict[str, Tuple[int, Tuple[int, ...]]]:
         if sp.promo_mode == 1:
             reg("wpromo_from", (sp.n_promo, D))
             reg("wpromo_to", (sp.n_promo, D))
+
+    if getattr(sp, "has_own_head", False):
+        reg("wown", (D,))
+        reg("bown", (1,))
 
     assert cur == sp.total_params, f"Slice layout mismatch: {cur} vs {sp.total_params}"
     return out

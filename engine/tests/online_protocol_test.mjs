@@ -30,11 +30,13 @@ function makeFakeBoardDriver(kind = 'connect4') {
   let terminal = false;
   let winner = 0;
   let forceAutoPassOnPly = new Set();
+  let goRules = (kind === 'go9' || kind === 'go13' || kind === 'go19') ? 'chinese' : null;
 
   function computeHash() {
-    // Deterministic 64-bit SplitMix-style 16-hex hash over (kind, turn, ply, moveIds)
-    let h1 = 0x9e3779b9 >>> 0;
-    let h2 = (0x85ebca6b ^ turn ^ (history.length << 8)) >>> 0;
+    // Deterministic 64-bit SplitMix-style 16-hex hash over (kind, turn, ply, goRules, moveIds)
+    const ruleSalt = goRules === 'japanese' ? 0x65 : (goRules === 'chinese' ? 0x75 : 0);
+    let h1 = (0x9e3779b9 ^ ruleSalt) >>> 0;
+    let h2 = (0x85ebca6b ^ turn ^ (history.length << 8) ^ (ruleSalt << 16)) >>> 0;
     for (let i = 0; i < history.length; i++) {
       const m = history[i].moveId | 0;
       h1 = Math.imul(h1 ^ (m + i * 31), 0xc2b2ae35) >>> 0;
@@ -79,9 +81,10 @@ function makeFakeBoardDriver(kind = 'connect4') {
           legalMoves.push(-2);
           specialBtn = { label: 'Swap (Pie Rule)', moveId: -2 };
         }
-      } else if (kind === 'go9') {
-        legalMoves = [0, 1, 2, 40, 81, 99];
-        specialBtn = { label: 'Pass', moveId: 81 };
+      } else if (kind === 'go9' || kind === 'go13' || kind === 'go19') {
+        const passId = kind === 'go9' ? 81 : (kind === 'go13' ? 169 : 361);
+        legalMoves = [0, 1, 2, 40, passId, 99];
+        specialBtn = { label: 'Pass', moveId: passId };
       } else {
         legalMoves = [0, 1, 2, 3, 4, 5, 6, 98, 99];
       }
@@ -130,7 +133,16 @@ function makeFakeBoardDriver(kind = 'connect4') {
       history = history.slice(0, Math.max(0, targetPly));
       recomputeFromHistory();
     },
+    getGoRules: () => goRules,
+    applyGoRules(r) {
+      if (kind === 'go9' || kind === 'go13' || kind === 'go19') {
+        goRules = (r === 'japanese' || r === 'jp' || r === 1) ? 'japanese' : 'chinese';
+      }
+    },
     applySnapshot(snap) {
+      if (snap && snap.goRules && (kind === 'go9' || kind === 'go13' || kind === 'go19')) {
+        goRules = (snap.goRules === 'japanese' || snap.goRules === 'jp') ? 'japanese' : 'chinese';
+      }
       history = (snap.moveHistory || []).map((h) => ({ moveId: h.moveId, side: h.side, notation: h.notation }));
       recomputeFromHistory();
     },
@@ -715,9 +727,9 @@ await runTest('9. Host reload re-binds same EndpointId + Guest resends un-ACKed 
 });
 
 // -----------------------------------------------------------------------------
-// 10. Sandboxed Worker Bot Guardrails & 8-Game Reference Demo Bot
+// 10. Sandboxed Worker Bot Guardrails & 11-Game Reference Demo Bot
 // -----------------------------------------------------------------------------
-await runTest('10. Opaque-iframe CSP3 srcdoc, Worker Bot timeout/illegal fallback & 8-game greedy_demo_bot.js', async () => {
+await runTest('10. Opaque-iframe CSP3 srcdoc, Worker Bot timeout/illegal fallback & 11-game greedy_demo_bot.js', async () => {
   const srcdoc = Online.buildOpaqueIframeBotSrcdoc('test_secret_123');
   assert.match(srcdoc, /connect-src 'none'/);
   assert.match(srcdoc, /worker-src blob:/);
@@ -752,7 +764,10 @@ await runTest('10. Opaque-iframe CSP3 srcdoc, Worker Bot timeout/illegal fallbac
     { gameId: 'connect4', legalMoves: [0, 1, 2, 3, 4, 5, 6], expect: 3, state: { board: new Array(42).fill(0), heights: [0,0,0,0,0,0,0] } },
     { gameId: 'hex9', legalMoves: [0, 12, 40, -2], expect: -2, state: { lastMove: 40 } },
     { gameId: 'hex11', legalMoves: [0, 60, 120], expect: 60, state: { lastMove: 0 } },
+    { gameId: 'hexode', legalMoves: [0, 60, 120], expect: 60, state: { lastMove: 0 } },
     { gameId: 'go9', legalMoves: [0, 40, 81], expect: 40, state: { passes: 0, scoreB: -7.5 } },
+    { gameId: 'go13', legalMoves: [0, 84, 169], expect: 84, state: { passes: 0, scoreB: -7.5 } },
+    { gameId: 'go19', legalMoves: [0, 180, 361], expect: 180, state: { passes: 0, scoreB: -7.5 } },
     { gameId: 'tak', legalMoves: [0, 12], expect: 0, ply: 0, state: {} }, // ply 0 opening swap -> corner (0) over center (12)!
     { gameId: 'santorini', legalMoves: [0x8000 | 6 | (7 << 5) | (8 << 10), 0x8000 | 6 | (12 << 5) | (31 << 10)], expect: 0x8000 | 6 | (12 << 5) | (31 << 10), state: { levels: new Array(25).fill(0) } },
   ];
@@ -1376,6 +1391,200 @@ await runTest('18. IrohWasmTransport uses per-module promise registry, copies HE
   // wrapConn.close() schedules destroyHandle in finally
   conn.close(0, 'bye');
   await waitUntil(() => connDestroyCount === 1, 500, 'wrapConn.close() destroyed handle');
+});
+
+// -----------------------------------------------------------------------------
+// 19. Go Chinese/Japanese Ruleset Sync, Security Hardening & New Games (go13, go19, hexode)
+// -----------------------------------------------------------------------------
+await runTest('19. Go ruleset sync, non-string/bait-and-switch hardening, 520-ply Go19 frame budget & new games', async () => {
+  // CROSS-2: isGoGame & validateGoRulesSpec must never throw on null-prototype / non-string objects
+  assert.equal(Online.isGoGame({ toString: null }), false, 'isGoGame({toString:null}) must return false');
+  assert.equal(Online.isGoGame(Object.create(null)), false);
+  assert.equal(Online.isGoGame(null), false);
+  assert.equal(Online.isGoGame(123), false);
+  assert.equal(Online.validateGoRulesSpec(undefined, { toString: null }).ok, true);
+  assert.equal(Online.validateGoRulesSpec('japanese', { toString: null }).ok, false);
+
+  // Verify new games are registered in GAME_HTML_MAP and encode/decode cleanly in tickets
+  const dummyId = 'a'.repeat(64);
+  for (const g of ['go13', 'go19', 'hexode']) {
+    assert.ok(Online.GAME_HTML_MAP[g], `${g} must be in GAME_HTML_MAP`);
+    const tok = Online.encodeTicket({
+      g,
+      id: dummyId,
+      r: 'https://use1-1.relay.n0.iroh.link/',
+      host: 'Tester',
+      gr: Online.isGoGame(g) ? 'japanese' : undefined,
+    });
+    const dec = Online.decodeTicket(tok);
+    assert.equal(dec.ok, true, `ticket for ${g} must decode`);
+    assert.equal(dec.ticket.gameId, g);
+    assert.equal(dec.ticket.goRules, Online.isGoGame(g) ? 'japanese' : null);
+  }
+
+  // Default Chinese omits gr in ticket and decodes to 'chinese'; invalid gr or gr on non-Go rejected
+  const cnTok = Online.encodeTicket({ g: 'go9', id: dummyId, r: 'https://use1-1.relay.n0.iroh.link/' });
+  const cnDec = Online.decodeTicket(cnTok);
+  assert.equal(cnDec.ok, true);
+  assert.equal(cnDec.ticket.goRules, 'chinese');
+  assert.throws(() => Online.encodeTicket({ g: 'chess', id: dummyId, r: 'https://use1-1.relay.n0.iroh.link/', gr: 'jp' }));
+  assert.throws(() => Online.encodeTicket({ g: 'go9', id: dummyId, r: 'https://use1-1.relay.n0.iroh.link/', gr: 'aga' }));
+
+  // Full Host -> Guest -> Spectator Go 13x13 match synced on Japanese 6.5 rules
+  const transport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+  const hBoard = makeFakeBoardDriver('go13');
+  const gBoard = makeFakeBoardDriver('go13');
+  const sBoard = makeFakeBoardDriver('go13');
+  assert.equal(gBoard.getGoRules(), 'chinese', 'Guest starts locally on Chinese before connecting');
+
+  let guestDesynced = false;
+  const host = new Online.MatchRoomHost({
+    transport, gameId: 'go13', R: 13, C: 13, boardDriver: hBoard,
+    hostName: 'GoHost', hostSeat: 1, policy: 'fair', allowSpectators: true, goRules: 'japanese',
+  });
+  const hInfo = await host.start();
+  assert.equal(hBoard.getGoRules(), 'japanese', 'Host board synced to Japanese on room creation');
+  const dec = Online.decodeTicket(hInfo.ticket);
+  assert.equal(dec.ok, true);
+  assert.equal(dec.ticket.goRules, 'japanese', 'Invite ticket advertises Japanese scoring');
+
+  const guest = new Online.MatchPeerClient({
+    transport, ticket: dec.ticket, role: 'player', displayName: 'GoGuest', boardDriver: gBoard,
+    onEvent: (ev) => { if (ev.type === 'HASH_DESYNC_ERROR') guestDesynced = true; },
+  });
+  const spec = new Online.MatchPeerClient({
+    transport, ticket: dec.ticket, role: 'spectator', displayName: 'GoSpec', boardDriver: sBoard,
+  });
+  await guest.connect();
+  await spec.connect();
+
+  assert.equal(guest.goRules, 'japanese');
+  assert.equal(gBoard.getGoRules(), 'japanese', 'Guest board auto-switched to Japanese before hash check');
+  assert.equal(sBoard.getGoRules(), 'japanese', 'Spectator board auto-switched to Japanese');
+  assert.equal(guestDesynced, false, 'Zero hash desync after syncing Japanese rules');
+  assert.equal(hBoard.getStateHash(), gBoard.getStateHash());
+
+  // Security: Bait-and-switch / invalid goRules on initial ROOM_SNAPSHOT MUST throw fatal error
+  const badInitBoard = makeFakeBoardDriver('go13');
+  const badInitClient = new Online.MatchPeerClient({
+    transport, ticket: dec.ticket, role: 'player', displayName: 'BaitTest', boardDriver: badInitBoard,
+  });
+  for (const badRules of ['chinese', 'aga', null, '', {}, { toString: null }]) {
+    assert.throws(
+      () => badInitClient._applySnapshot({
+        type: 'ROOM_SNAPSHOT', matchId: 1, stateEpoch: 0, assignedSeat: 2,
+        goRules: badRules, moveHistory: [], stateHash: hBoard.getStateHash(), clocks: null,
+      }, true),
+      (err) => err && err.protocolCode === 'GO_RULES_MISMATCH' && err.fatal === true,
+      `Initial ROOM_SNAPSHOT with bad goRules=${JSON.stringify(badRules)} must fail closed`
+    );
+  }
+  assert.equal(badInitClient._hasInitialSnapshot, false, 'Rejected initial snapshot must not mark client initialized');
+
+  // Security: Mid-match DESYNC_RESYNC & REMATCH_START with invalid/bait-and-switch goRules MUST be ignored
+  const preEpoch = guest.stateEpoch;
+  const preMatchId = guest.matchId;
+  for (const badRules of ['chinese', 'aga', null, {}, { toString: null }]) {
+    guest._handleHostFrame({
+      type: 'DESYNC_RESYNC', matchId: preMatchId, stateEpoch: preEpoch + 5, assignedSeat: 2,
+      goRules: badRules, moveHistory: [], stateHash: hBoard.getStateHash(), clocks: null,
+    });
+    assert.equal(guest.goRules, 'japanese', 'DESYNC_RESYNC must not mutate goRules');
+    assert.equal(guest.stateEpoch, preEpoch, 'Rejected DESYNC_RESYNC must not advance stateEpoch');
+    assert.equal(gBoard.getGoRules(), 'japanese');
+
+    guest._handleHostFrame({
+      type: 'REMATCH_START', matchId: preMatchId + 1, stateEpoch: 0, swapSides: false,
+      goRules: badRules, seats: guest.seats, ply: 0, moveHistory: [], turn: 1, clocks: null,
+    });
+    assert.equal(guest.matchId, preMatchId, 'Rejected REMATCH_START must not advance matchId');
+    assert.equal(guest.goRules, 'japanese');
+    assert.equal(gBoard.getGoRules(), 'japanese');
+  }
+
+  // Security: Stale REMATCH_START (matchId <= current) must return BEFORE any applyGoRules call
+  let applyGoCalls = 0;
+  const origApplyGo = gBoard.applyGoRules;
+  gBoard.applyGoRules = (r) => { applyGoCalls++; return origApplyGo(r); };
+  guest._handleHostFrame({
+    type: 'REMATCH_START', matchId: guest.matchId, stateEpoch: 0, swapSides: false,
+    goRules: 'japanese', seats: guest.seats, ply: 0, moveHistory: [], turn: 1, clocks: null,
+  });
+  assert.equal(applyGoCalls, 0, 'Stale REMATCH_START must not invoke applyGoRules');
+  gBoard.applyGoRules = origApplyGo;
+
+  // Security: Non-Go game snapshots must strip injected wire goRules to null
+  const hexTok = Online.encodeTicket({ g: 'hexode', id: dummyId, r: 'https://use1-1.relay.n0.iroh.link/' });
+  const hexDec = Online.decodeTicket(hexTok);
+  let lastNonGoSnap = null;
+  const nonGoDriver = {
+    ...makeFakeBoardDriver('hex9'),
+    applySnapshot(s) { lastNonGoSnap = s; },
+  };
+  const nonGoClient = new Online.MatchPeerClient({
+    transport, ticket: hexDec.ticket, role: 'player', displayName: 'HexPlayer', boardDriver: nonGoDriver,
+  });
+  nonGoClient._applySnapshot({
+    type: 'ROOM_SNAPSHOT', matchId: 1, stateEpoch: 0, assignedSeat: 2,
+    goRules: 'japanese', moveHistory: [], stateHash: nonGoDriver.getStateHash(), clocks: null,
+  }, true);
+  assert.equal(nonGoClient.goRules, null, 'Non-Go client goRules must stay null');
+  assert.equal(lastNonGoSnap.goRules, null, 'Non-Go boardDriver.applySnapshot must receive goRules: null');
+
+  // Play moves to terminal (move 99 ends toy game) & verify rematch restores synced Japanese rules
+  assert.equal(host.submitHostMove(40).ok, true);
+  await waitUntil(() => gBoard.getMoveHistory().length === 1, 2000, 'guest got ply 1');
+  assert.equal(guest.submitLocalMove(99).ok, true);
+  await waitUntil(() => host.matchEnded && guest.matchEnded, 2000, 'both reached terminal');
+
+  // Simulate both players locally switching to Chinese during post-game review, then accepting Rematch
+  hBoard.applyGoRules('chinese');
+  gBoard.applyGoRules('chinese');
+  host.offerRematchFromHost(true);
+  await waitUntil(() => host.pendingRematch[1] !== null, 1000, 'host rematch offer recorded');
+  guest.sendRematchResponse(true);
+  await waitUntil(() => host.matchId === 2 && guest.matchId === 2, 2000, 'rematch started');
+  assert.equal(hBoard.getGoRules(), 'japanese', 'Rematch restores synced Japanese rules on Host');
+  assert.equal(gBoard.getGoRules(), 'japanese', 'Rematch restores synced Japanese rules on Guest');
+  assert.equal(hBoard.getStateHash(), gBoard.getStateHash());
+
+  // Host persistence preserves goRules across reload
+  const saved = host.exportPersistedState();
+  assert.equal(saved.goRules, 'japanese');
+
+  await spec.close();
+  await guest.close();
+  await host.close();
+
+  // Go 19x19 520-ply + oversized chat must stay <= SAFE_FRAME_BUDGET (65024 B) & flat DESYNC_RESYNC < MAX_FRAME_BYTES
+  const go19Board = makeFakeBoardDriver('go19');
+  const maxMoves = [];
+  for (let i = 0; i < 520; i++) {
+    maxMoves.push({ moveId: i % 361, side: (i % 2) + 1, notation: 'Q16' });
+  }
+  go19Board.applySnapshot({ goRules: 'japanese', moveHistory: maxMoves });
+  const go19Host = new Online.MatchRoomHost({
+    transport, gameId: 'go19', R: 19, C: 19, boardDriver: go19Board,
+    hostName: 'Go19Host', hostSeat: 1, policy: 'open', allowSpectators: true, goRules: 'japanese',
+  });
+  for (let i = 0; i < 60; i++) {
+    go19Host.chat.matchChat.push({ id: i + 1, matchId: 1, channel: 'match', from: 'Go19Host', role: 'player', seat: 1, text: 'X'.repeat(600), ts: i });
+    go19Host.chat.spectatorChat.push({ id: i + 100, matchId: 1, channel: 'spectator', from: 'Watcher', role: 'spectator', seat: 0, text: 'Y'.repeat(600), ts: i });
+  }
+  const bigSnap = go19Host.buildRoomSnapshot('player', 2, false);
+  const safeBudget = Online.MAX_FRAME_BYTES - 512;
+  const bigSnapBytes = Buffer.byteLength(JSON.stringify(bigSnap), 'utf8');
+  assert.equal(bigSnap.moveHistory.length, 520, '520-ply Go 19x19 moveHistory preserved intact');
+  assert.equal(bigSnap.goRules, 'japanese', 'Go 19x19 snapshot preserves goRules');
+  assert.ok(bigSnapBytes <= safeBudget, `520-ply Go 19x19 snapshot (${bigSnapBytes} B) exceeded SAFE_FRAME_BUDGET (${safeBudget} B)`);
+
+  const flatResync = { ...bigSnap, type: 'DESYNC_RESYNC', reason: 'HASH_MISMATCH' };
+  assert.equal(flatResync.snapshot, undefined, 'DESYNC_RESYNC must remain flat (no nested .snapshot)');
+  const flatResyncBytes = Buffer.byteLength(JSON.stringify(flatResync), 'utf8');
+  assert.ok(flatResyncBytes < Online.MAX_FRAME_BYTES, `Flat DESYNC_RESYNC (${flatResyncBytes} B) must be < MAX_FRAME_BYTES (${Online.MAX_FRAME_BYTES} B)`);
+  const encodedResync = Online.encodeFrame(flatResync);
+  assert.ok(encodedResync.byteLength <= Online.MAX_FRAME_BYTES + 4);
+  await go19Host.close();
 });
 
 console.log(`\nAll ${passed} online security, privacy & protocol test suites PASSED.`);

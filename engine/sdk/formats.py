@@ -19,7 +19,7 @@ import numpy as np
 CTRL1_MAGIC = b"CTRL1\x00\x00\x00"
 MARS_MAGIC = b"LOMG"
 
-GAME_IDS = {0: "ttt", 1: "hex9", 2: "go9", 3: "chess", 4: "hex11"}
+GAME_IDS = {0: "ttt", 1: "hex9", 2: "go9", 3: "chess", 4: "hex11", 5: "go13", 6: "go19"}
 GAME_NAME_TO_ID = {v: k for k, v in GAME_IDS.items()}
 
 ARCH_NAMES = {
@@ -120,6 +120,7 @@ class CtrlSpec:
     stem_3x3: bool
     prequantized: bool
     use_loxo_rel: bool
+    has_own_head: bool = False
     # Computed offsets
     offsets: Dict[str, int] = dataclasses.field(default_factory=dict)
     spans: List[CtrlQuantSpan] = dataclasses.field(default_factory=list)
@@ -335,6 +336,10 @@ class CtrlSpec:
                 add_mat("wpromo_from", self.n_promo, D)
                 add_mat("wpromo_to", self.n_promo, D)
 
+        if self.has_own_head:
+            add_vec_i8("wown", D)
+            add_vec_i8("bown", 1)
+
         if self.total_params == 0:
             self.total_params = cur
         elif cur != self.total_params:
@@ -368,6 +373,7 @@ class CtrlSpec:
             "n_actions": self.n_actions, "n_promo": self.n_promo,
             "val_head_mode": self.val_head_mode, "val_hid": self.val_hid,
             "promo_mode": self.promo_mode, "use_loxo_rel": self.use_loxo_rel,
+            "has_own_head": self.has_own_head,
             "margin_scale": self.margin_scale,
             "nparams": self.total_params, "int8_bytes": self.int8_bytes,
             "kib_tier": max(16, int(round(self.int8_bytes / 1024.0))),
@@ -397,7 +403,7 @@ def parse_ctrl1(data: bytes) -> Tuple[CtrlSpec, np.ndarray]:
         val_head_mode=vmode, val_hid=vhid, promo_mode=prmode, flags=flags,
         total_params=nparams,
         stem_3x3=bool(flags & 1), prequantized=bool(flags & 2),
-        use_loxo_rel=bool(flags & 8),
+        use_loxo_rel=bool(flags & 8), has_own_head=bool(flags & 16),
     )
     sp.build_layout_and_spans()
     params = np.frombuffer(data[120:], dtype=np.float32).copy()
@@ -518,7 +524,8 @@ def pack_ctrl1_native_int8(sp: CtrlSpec, params: np.ndarray) -> Tuple[bytes, np.
         sp.ctrl_type, sp.D, sp.H, sp.head_dim, sp.d_ff,
         (sp.L & 0xFF) | ((sp.K & 0xFF) << 8) | ((sp.se_r & 0xFF) << 16)
         | ((sp.val_head_mode & 0x3) << 24) | ((sp.promo_mode & 0x3) << 26)
-        | ((1 if sp.use_loxo_rel else 0) << 28) | ((1 if sp.stem_3x3 else 0) << 29),
+        | ((1 if sp.use_loxo_rel else 0) << 28) | ((1 if sp.stem_3x3 else 0) << 29)
+        | ((1 if sp.has_own_head else 0) << 30),
         float(sp.margin_scale),
     )
     # Also append val_hid, total_params, n_fp16, n_int8 (16 bytes -> 80-byte total header)

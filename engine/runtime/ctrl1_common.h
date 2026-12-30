@@ -225,6 +225,7 @@ typedef struct {
     int32_t total_params;
     int32_t Hs, Da, Da4, dff4, ser4, C_in4, N4;
     float   margin_scale;
+    int32_t has_own_head;
 } CtrlSpecC;
 
 typedef struct {
@@ -237,6 +238,7 @@ typedef struct {
     int wpol, upol, vpol, vgap, bpol, wpass, wpass_gap, bpass;
     int wval, bval, wmar, bmar, wvh, bvh, wwdl, bwdl;
     int wpromo, bpromo, wpromo_from, wpromo_to;
+    int wown, bown;
 } CtrlOffC;
 
 static uint8_t   g_wire_buf[BP_MAX_WIRE];
@@ -290,7 +292,12 @@ static float g_tex_wqkv[3 * BP_MAX_DA * BP_MAX_HS * 4];
 static float g_tex_wgu[2 * BP_MAX_DFF * BP_MAX_HS * 4];
 #endif
 static float g_tex_wo[BP_MAX_HS * BP_MAX_DA4 * 3 * 4];
+#if defined(BP_FUSED_ACTIVE) && BP_FUSED_USE_LOXO
+// BoardPack-Fusion-3.1 synthesizes the tiny L1-resident (dr, dc) Loxo2D LUT directly in JS!
+static float g_tex_rel[4];
+#else
 static float g_tex_rel[BP_MAX_H * BP_MAX_N * BP_MAX_N4 * 4];
+#endif
 static float g_tex_loxo[BP_MAX_H * 4];
 static float g_tex_se1[BP_MAX_SER * (2 * BP_MAX_HS + 1) * 4];
 static float g_tex_se2[2 * BP_MAX_D * (BP_MAX_SER4 + 1) * 4];
@@ -303,17 +310,30 @@ static float g_tex_vwdl2[3 * 5 * 4];
 // Dynamic Batch I/O Buffers
 static uint8_t g_batch_planes_u8[BP_MAX_B * BP_MAX_CIN * BP_MAX_N];
 static float   g_gpu_planes[BP_MAX_B * BP_MAX_CIN4 * BP_MAX_N * 4];
-static float   g_gpu_readback[BP_MAX_B * 64 * 12 * 4]; // covers both PerSite (32*B*4) & Chess Bilinear (12*64*B*4)
+#if defined(BP_FUSED_ACTIVE) && BP_FUSED_POL_MODE != 2
+static float   g_gpu_readback[BP_MAX_B * (BP_MAX_N4 + 1) * 4];
+#else
+static float   g_gpu_readback[BP_MAX_B * 64 * 12 * 4]; // covers both PerSite & Chess Bilinear (12*64*B*4)
+#endif
 
 // Unpacked neural outputs consumed by MCTS & JS parity verifier
 static float g_batch_val[BP_MAX_B];
 static float g_batch_mar[BP_MAX_B];
-static float g_batch_logits[BP_MAX_B * (BP_MAX_N + 1)];          // PerSite / PerSitePass (Go9, Hex9, Hex11)
+static float g_batch_logits[BP_MAX_B * (BP_MAX_N + 1)];          // PerSite / PerSitePass (Go, Hex, Tak, etc.)
+static float g_batch_own[BP_MAX_N];                              // Single-board live neural ownership [-1, +1] (b==0)
+#if defined(BP_FUSED_ACTIVE) && BP_FUSED_POL_MODE != 2
+static float g_batch_qf[4];
+static float g_batch_kt[4];
+static float g_batch_bf[4];
+static float g_batch_bt[4];
+static float g_batch_promo[4];
+#else
 static float g_batch_qf[BP_MAX_B * 64 * BP_MAX_PRANK];           // Bilinear Chess
 static float g_batch_kt[BP_MAX_B * 64 * BP_MAX_PRANK];           // Bilinear Chess
 static float g_batch_bf[BP_MAX_B * 64];                          // Bilinear Chess
 static float g_batch_bt[BP_MAX_B * 64];                          // Bilinear Chess
 static float g_batch_promo[BP_MAX_B * 2 * 64 * BP_MAX_PROMO];    // Site-conditioned Chess promo
+#endif
 
 // -----------------------------------------------------------------------------
 // Geometry LUTs (bit-identical to ctrl_spec.h)
@@ -381,6 +401,7 @@ static int ctrl_build_layout_and_unpack(int wire_len) {
     g_sp.promo_mode    = (int32_t)((pk >> 26) & 0x3u);
     g_sp.use_loxo_rel  = (int32_t)((pk >> 28) & 0x1u);
     g_sp.stem_3x3      = (int32_t)((pk >> 29) & 0x1u);
+    g_sp.has_own_head  = (int32_t)((pk >> 30) & 0x1u);
     g_sp.margin_scale  = hf[15];
     g_sp.val_hid       = (int32_t)h32[16];
     g_sp.total_params  = (int32_t)h32[17];
@@ -550,6 +571,13 @@ static int ctrl_build_layout_and_unpack(int wire_len) {
         }
     }
 
+    // 7. Optional per-site neural ownership head (flags bit 4 / pk bit 30)
+    g_off.wown = g_off.bown = -1;
+    if (g_sp.has_own_head) {
+        UNPACK_VEC_I8(g_off.wown, D);
+        UNPACK_VEC_I8(g_off.bown, 1);
+    }
+
     #undef UNPACK_FP16
     #undef UNPACK_VEC_I8
     #undef UNPACK_MAT
@@ -645,17 +673,22 @@ static void ctrl_pack_gpu_textures(void) {
 
     // 5 & 6: tex_rel & tex_loxo
     if (g_sp.use_loxo_rel) {
+#if !defined(BP_FUSED_ACTIVE) || !BP_FUSED_USE_LOXO
         bp_zero(g_tex_rel, (size_t)(N * N4 * 4) * 4);
         for (int i = 0; i < N; ++i) {
             float* row = &g_tex_rel[i * N4 * 4];
             for (int j = 0; j < N; ++j) row[j] = g_dist_lut[i * N + j];
         }
+#else
+        (void)N; (void)N4;
+#endif
         bp_zero(g_tex_loxo, (size_t)(H * 4) * 4);
         for (int h = 0; h < H; ++h) {
             g_tex_loxo[h * 4 + 0] = bp_spf(P[g_off.loxo_a + h]);
             g_tex_loxo[h * 4 + 1] = bp_spf(P[g_off.loxo_b + h]);
         }
     } else {
+#if !defined(BP_FUSED_ACTIVE) || !BP_FUSED_USE_LOXO
         bp_zero(g_tex_rel, (size_t)(H * N * N4 * 4) * 4);
         for (int h = 0; h < H; ++h) {
             const float* er = &P[g_off.e_rel + h * g_sp.rel_bins];
@@ -664,6 +697,7 @@ static void ctrl_pack_gpu_textures(void) {
                 for (int j = 0; j < N; ++j) row[j] = er[g_rel_lut[i * N + j]];
             }
         }
+#endif
     }
 
     // 7: tex_se1 (W = 2*Hs + 1, H = se_r)
@@ -1312,7 +1346,17 @@ static void ctrl_eval_one_cpu(int b) {
         g_batch_mar[b] = e1 * inv;
     }
 
+    // 4b. Optional per-site neural ownership readout (computed for b==0 live board)
+    if (b == 0 && g_sp.has_own_head && g_off.wown >= 0 && g_off.bown >= 0) {
+        const float* wown = &P[g_off.wown];
+        float bown = P[g_off.bown];
+        for (int sq = 0; sq < N; ++sq) {
+            g_batch_own[sq] = bp_tanhf(bown + bp_dot(wown, &u[sq * D], D));
+        }
+    }
+
     // 5. Policy & Promo Readout
+#if !defined(BP_FUSED_ACTIVE) || BP_FUSED_POL_MODE == 2
     if (g_sp.policy_mode == 2) {
         int rp = g_sp.pol_rank;
         float* qfb = &g_batch_qf[b * 64 * BP_MAX_PRANK];
@@ -1348,7 +1392,9 @@ static void ctrl_eval_one_cpu(int b) {
                 }
             }
         }
-    } else {
+    } else
+#endif
+    {
 #if !defined(BP_FUSED_ACTIVE) || !BP_FUSED_ZERO_BILINEAR
         int rp = g_sp.pol_rank;
         float ctx[BP_MAX_PRANK];
@@ -1378,10 +1424,9 @@ static void ctrl_eval_one_cpu(int b) {
 BP_EXPORT void wasm_unpack_gpu_readback(int B) {
     if (B > BP_MAX_B) B = BP_MAX_B;
     int N = g_sp.N;
+#if !defined(BP_FUSED_ACTIVE) || BP_FUSED_POL_MODE == 2
     if (g_sp.policy_mode == 2) {
         // Bilinear Chess: W = 12, H = B * 64 RGBA32F
-        // For each (sq, b): col 0..3 = qf[0..15], col 4..7 = kt[0..15], col 8 = (bf, bt, val_if_sq0, mar_if_sq0),
-        //                   col 9 = promo_from[0..3], col 10 = promo_to[0..3]
         for (int b = 0; b < B; ++b) {
             float* qfb = &g_batch_qf[b * 64 * BP_MAX_PRANK];
             float* ktb = &g_batch_kt[b * 64 * BP_MAX_PRANK];
@@ -1406,7 +1451,9 @@ BP_EXPORT void wasm_unpack_gpu_readback(int B) {
                 }
             }
         }
-    } else {
+    } else
+#endif
+    {
         // PerSite / PerSitePass: W = N4 + 1, H = B RGBA32F
         // cols 0..N4-1 = logits[0..N-1], col N4 = (pass_logit, val, mar, 0)
         int W = g_sp.N4 + 1;
@@ -1474,6 +1521,7 @@ BP_EXPORT uintptr_t wasm_get_ptr(int id) {
         case 108: return (uintptr_t)g_batch_bf;
         case 109: return (uintptr_t)g_batch_bt;
         case 110: return (uintptr_t)g_batch_promo;
+        case 111: return (uintptr_t)g_batch_own;
         default: return 0;
     }
 }

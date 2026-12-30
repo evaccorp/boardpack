@@ -1,0 +1,36 @@
+#pragma once
+#include <cstddef>
+namespace std {
+template <typename T>
+constexpr const T& min(const T& a, const T& b) noexcept { return (b < a) ? b : a; }
+template <typename T>
+constexpr const T& max(const T& a, const T& b) noexcept { return (a < b) ? a : b; }
+template <typename T>
+constexpr const T& clamp(const T& v, const T& lo, const T& hi) noexcept {
+  return (v < lo) ? lo : ((hi < v) ? hi : v);
+}
+template <typename T>
+constexpr void swap(T& a, T& b) noexcept { T t = a; a = b; b = t; }
+template <typename It, typename T>
+void fill(It first, It last, const T& v) {
+  for (; first != last; ++first) *first = v;
+}
+template <typename It, typename Cmp>
+void sort(It first, It last, Cmp cmp) {
+  for (It i = first; i != last; ++i) {
+    auto key = *i;
+    It j = i;
+    while (j != first) {
+      It prev = j; --prev;
+      if (!cmp(key, *prev)) break;
+      *j = *prev;
+      j = prev;
+    }
+    *j = key;
+  }
+}
+template <typename It>
+void sort(It first, It last) {
+  sort(first, last, [](const auto& a, const auto& b) { return a < b; });
+}
+}

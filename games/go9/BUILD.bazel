@@ -2,7 +2,9 @@ load("//bzl:boardpack.bzl", "boardpack_game")
 
 boardpack_game(
     name = "go9",
+    board_js = "//games/go_common:go_board.js",
     checkpoint = "model.ctrl1",
+    hdrs = ["//games/go_common:headers"],
     max_batch = 256,
     model_name = "Poincaré H3",
     output_html = "go9_poincare32k.html",

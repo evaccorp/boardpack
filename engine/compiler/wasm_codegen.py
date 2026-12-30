@@ -94,11 +94,22 @@ def compile_wasm_aot(
     out.parent.mkdir(parents=True, exist_ok=True)
 
     cmd = list(zig_cc_cmd) if zig_cc_cmd else find_zig_cc()
-    cmd.extend([
-        "-target", "wasm32-freestanding",
-        "-O3", "-msimd128",
-        "-fno-exceptions", "-fno-builtin",
-    ])
+    is_cpp = src.suffix.lower() in (".cpp", ".cc", ".cxx")
+    if is_cpp:
+        # Switch `zig cc` -> `zig c++` (or `python -m ziglang cc` -> `c++`)
+        if cmd and cmd[-1] == "cc":
+            cmd[-1] = "c++"
+        cmd.extend([
+            "-target", "wasm32-freestanding",
+            "-std=c++17", "-O3", "-msimd128",
+            "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics", "-fno-builtin",
+        ])
+    else:
+        cmd.extend([
+            "-target", "wasm32-freestanding",
+            "-O3", "-msimd128",
+            "-fno-exceptions", "-fno-builtin",
+        ])
     for inc in include_dirs:
         cmd.append(f"-I{Path(inc).resolve()}")
     if fused_header is not None:
@@ -140,7 +151,12 @@ def compile_native_test_exe(
     out = Path(output_exe).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = list(zig_cc_cmd) if zig_cc_cmd else find_zig_cc()
-    cmd.extend(["-O2"])
+    if src.suffix.lower() in (".cpp", ".cc", ".cxx"):
+        if cmd and cmd[-1] == "cc":
+            cmd[-1] = "c++"
+        cmd.extend(["-std=c++17", "-O2", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics"])
+    else:
+        cmd.extend(["-O2"])
     for inc in include_dirs:
         cmd.append(f"-I{Path(inc).resolve()}")
     if fused_header is not None:

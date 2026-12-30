@@ -107,6 +107,8 @@ def _boardpack_wasm_impl(ctx):
     out = ctx.outputs.out
     runtime_hdrs = ctx.files._runtime_headers
     inc_dirs = {h.dirname: True for h in runtime_hdrs}
+    for h in ctx.files.hdrs:
+        inc_dirs[h.dirname] = True
     inc_dirs[ctx.file.src.dirname] = True
 
     args = ctx.actions.args()
@@ -144,8 +146,8 @@ def _boardpack_wasm_impl(ctx):
 boardpack_wasm = rule(
     implementation = _boardpack_wasm_impl,
     attrs = {
-        "src": attr.label(allow_single_file = [".c"], mandatory = True),
-        "hdrs": attr.label_list(allow_files = [".h"]),
+        "src": attr.label(allow_single_file = [".c", ".cpp"], mandatory = True),
+        "hdrs": attr.label_list(allow_files = True),
         "fused_header": attr.label(allow_single_file = [".h"]),
         "defines": attr.string_list(),
         "initial_memory_mb": attr.int(default = 64),
@@ -309,6 +311,9 @@ def _boardpack_rules_test_impl(ctx):
     inc_short = {}
     for h in runtime_hdrs:
         inc_short[h.short_path.rsplit("/", 1)[0]] = True
+    for d in ctx.files.deps:
+        if "/" in d.short_path:
+            inc_short[d.short_path.rsplit("/", 1)[0]] = True
     src_sp = ctx.file.src.short_path
     inc_short[src_sp.rsplit("/", 1)[0]] = True
 
@@ -334,7 +339,7 @@ boardpack_rules_test = rule(
     implementation = _boardpack_rules_test_impl,
     test = True,
     attrs = {
-        "src": attr.label(allow_single_file = [".c"], mandatory = True),
+        "src": attr.label(allow_single_file = [".c", ".cpp"], mandatory = True),
         "deps": attr.label_list(allow_files = True),
         "fused_header": attr.label(allow_single_file = [".h"]),
         "defines": attr.string_list(),
@@ -426,6 +431,7 @@ def boardpack_game(
         checkpoint_archive = None,
         checkpoint_inner = None,
         src = "game.c",
+        hdrs = [],
         board_js = "board.js",
         extra_css = None,
         manifest = "plugin.json",
@@ -466,6 +472,7 @@ def boardpack_game(
     boardpack_wasm(
         name = name + "_wasm",
         src = src,
+        hdrs = hdrs,
         fused_header = ":" + name + "_bp_fused_config.h",
         defines = defines,
         initial_memory_mb = initial_memory_mb,
@@ -499,7 +506,7 @@ def boardpack_game(
         boardpack_rules_test(
             name = name + "_rules_test",
             src = rules_test,
-            deps = [src],
+            deps = [src] + hdrs,
             fused_header = ":" + name + "_bp_fused_config.h",
             defines = defines,
         )

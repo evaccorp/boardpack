@@ -1057,6 +1057,164 @@ async function runSuiteA5PrivacyGate(browser, srv) {
 // =============================================================================
 // SUITE B: REAL bp_iroh_wasm.wasm Over Live n0.computer WebSocket Relays!
 // =============================================================================
+// =============================================================================
+// SUITE A6: Go 13x13 Online Japanese 6.5 Ruleset Sync & Fair Play Territory Lock
+// =============================================================================
+async function runSuiteA6Go13JapaneseSync(browser, srv) {
+  console.log('\n[Suite A6] Go 13x13 Japanese 6.5 Ruleset Sync, Fair Play Territory Lock & Double-Pass Scoring');
+  const ctx = await browser.createContext();
+  const host = await browser.newPage('go13-host', ctx);
+  const guest = await browser.newPage('go13-guest', ctx);
+
+  try {
+    const url = `${srv.baseUrl}/go13_poincare128k.html?net=mock`;
+    await host.goto(url);
+    await clearOriginStorage(host);
+
+    // Host opens Online Lobby, selects Japanese (6.5 Komi) scoring rules, and hosts Fair Play room
+    await host.click('#btnOnline');
+    await host.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 8000, 'go13 host lobby');
+    const selectedJapanese = await host.eval(() => {
+      const dlg = document.querySelector('dialog.bp-onl-dialog[open]');
+      const sels = Array.from(dlg.querySelectorAll('select.bp-onl-sel'));
+      const goSel = sels.find((s) => Array.from(s.options).some((o) => o.value === 'japanese'));
+      if (!goSel) return false;
+      goSel.value = 'japanese';
+      goSel.dispatchEvent(new Event('change', { bubbles: true }));
+      return goSel.value === 'japanese';
+    });
+    assert.equal(selectedJapanese, true, 'Host lobby must expose Go Scoring Rules selector with Japanese option');
+
+    await host.clickButtonByText('dialog.bp-onl-dialog[open]', 'Continue');
+    await host.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 5000, 'go13 host consent');
+    await host.clickButtonByText('dialog.bp-onl-dialog[open]', 'Accept & Host Room');
+    const ticket = await host.waitFor(() => {
+      const inputs = Array.from(document.querySelectorAll('dialog.bp-onl-dialog[open] input.bp-onl-inp'));
+      return inputs[1]?.value?.startsWith('bp1_') ? inputs[1].value : null;
+    }, 8000, 'go13 ticket');
+    await host.clickButtonByText('dialog.bp-onl-dialog[open]', 'Close');
+
+    // Guest opens invite link (starts locally on Chinese 7.5) & verifies Join Gate shows Japanese scoring
+    await guest.goto(`${url}#join=${encodeURIComponent(ticket)}`);
+    await guest.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 8000, 'go13 guest gate');
+    const gateText = await guest.eval(() => document.querySelector('dialog.bp-onl-dialog[open]')?.textContent || '');
+    assert.match(gateText, /Japanese \(Territory · 6\.5 Komi\)/, 'Guest Join Gate must advertise synced Japanese scoring');
+
+    await guest.clickButtonByText('dialog.bp-onl-dialog[open]', 'Join');
+    await host.waitFor(() => !document.getElementById('nameP2')?.textContent?.includes('Waiting'), 8000, 'go13 guest joined');
+
+    // Both Host & Guest must be synced to Japanese 6.5, with rule buttons + Fair Play Territory locked live!
+    for (const p of [host, guest]) {
+      const ui = await p.eval(() => ({
+        jpActive: document.getElementById('goRuleJp')?.classList.contains('active') || false,
+        cnActive: document.getElementById('goRuleCn')?.classList.contains('active') || false,
+        cnDisabled: Boolean(document.getElementById('goRuleCn')?.disabled),
+        jpDisabled: Boolean(document.getElementById('goRuleJp')?.disabled),
+        terrDisabled: Boolean(document.getElementById('goBtnTerr')?.disabled),
+        barText: document.getElementById('onlineBarInfo')?.textContent || '',
+      }));
+      assert.equal(ui.jpActive, true, `${p.name}: Japanese rule button must be active`);
+      assert.equal(ui.cnActive, false, `${p.name}: Chinese rule button must not be active`);
+      assert.equal(ui.cnDisabled && ui.jpDisabled, true, `${p.name}: Go rule buttons must be locked during live online match`);
+      assert.equal(ui.terrDisabled, true, `${p.name}: Live Territory estimator must be locked by Fair Play`);
+      assert.match(ui.barText, /Japanese 6\.5/, `${p.name}: Online bar must show Japanese 6.5`);
+    }
+
+    // Play 2 stones + double pass to reach terminal & verify deterministic scoring + post-game unlock
+    await host.eval(() => document.querySelectorAll('#goPts .go-pt')[84].click());
+    await guest.waitFor(() => (document.getElementById('plyCount')?.textContent || '').includes('Ply 1'), 8000, 'go13 guest ply 1');
+    await guest.eval(() => document.querySelectorAll('#goPts .go-pt')[42].click());
+    await host.waitFor(() => (document.getElementById('plyCount')?.textContent || '').includes('Ply 2'), 8000, 'go13 host ply 2');
+
+    await host.click('#btnSpecial');
+    await guest.waitFor(() => (document.getElementById('plyCount')?.textContent || '').includes('Ply 3'), 8000, 'go13 guest sees pass 1');
+    await guest.click('#btnSpecial');
+
+    for (const p of [host, guest]) {
+      await p.waitFor(() => document.getElementById('gameoverOverlay')?.classList.contains('visible'), 10000, `${p.name} terminal game-over overlay`);
+      const post = await p.eval(() => ({
+        score: document.getElementById('goScore')?.textContent || '',
+        sub: document.getElementById('goSub')?.textContent || '',
+        cnDisabled: Boolean(document.getElementById('goRuleCn')?.disabled),
+        terrDisabled: Boolean(document.getElementById('goBtnTerr')?.disabled),
+      }));
+      assert.match(post.sub, /Japanese Territory \(6\.5 Komi\)/, `${p.name}: terminal score must use synced Japanese 6.5 Komi`);
+      assert.equal(post.cnDisabled, false, `${p.name}: rule switcher unlocks post-game for local review`);
+      assert.equal(post.terrDisabled, false, `${p.name}: territory button unlocks post-game`);
+    }
+
+    host.assertClean('Suite A6 Go13');
+    guest.assertClean('Suite A6 Go13');
+    console.log('  [PASS] Suite A6 Go 13x13 Japanese 6.5 Ruleset Sync & Fair Play Territory Lock');
+  } finally {
+    await host.close();
+    await guest.close();
+    await browser.disposeContext(ctx);
+  }
+}
+
+// =============================================================================
+// SUITE A7: HexODE S7 2-Tab Pie Rule SWAP Lockstep + Go 9x9 / Go 19x19 Smoke Boot
+// =============================================================================
+async function runSuiteA7HexodeAndGoSmoke(browser, srv) {
+  console.log('\n[Suite A7] HexODE S7 Pie Rule SWAP Online Lockstep + Go 9x9 / Go 19x19 Boot Smoke');
+  const ctx = await browser.createContext();
+  const host = await browser.newPage('hexode-host', ctx);
+  const guest = await browser.newPage('hexode-guest', ctx);
+
+  try {
+    const url = `${srv.baseUrl}/hexode_128k.html?net=mock`;
+    await host.goto(url);
+    await clearOriginStorage(host);
+
+    await host.click('#btnOnline');
+    await host.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 8000, 'hexode host lobby');
+    await host.clickButtonByText('dialog.bp-onl-dialog[open]', 'Continue');
+    await host.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 5000, 'hexode host consent');
+    await host.clickButtonByText('dialog.bp-onl-dialog[open]', 'Accept & Host Room');
+    const ticket = await host.waitFor(() => {
+      const inputs = Array.from(document.querySelectorAll('dialog.bp-onl-dialog[open] input.bp-onl-inp'));
+      return inputs[1]?.value?.startsWith('bp1_') ? inputs[1].value : null;
+    }, 8000, 'hexode ticket');
+    await host.clickButtonByText('dialog.bp-onl-dialog[open]', 'Close');
+
+    await guest.goto(`${url}#join=${encodeURIComponent(ticket)}`);
+    await guest.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 8000, 'hexode guest gate');
+    await guest.clickButtonByText('dialog.bp-onl-dialog[open]', 'Join');
+    await host.waitFor(() => !document.getElementById('nameP2')?.textContent?.includes('Waiting'), 8000, 'hexode guest joined');
+
+    // Host plays center hex F6 (sq 60 on 11x11)
+    await host.eval(() => {
+      const cells = document.querySelectorAll('.hex-cell');
+      cells[60].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await guest.waitFor(() => {
+      const btn = document.getElementById('btnSpecial');
+      return btn && getComputedStyle(btn).display !== 'none' && btn.dataset.moveId === '-2';
+    }, 8000, 'HexODE Guest sees Pie Rule SWAP (-2)');
+
+    await guest.click('#btnSpecial');
+    for (const p of [host, guest]) {
+      await p.waitFor(() => (document.getElementById('movesList')?.textContent || '').includes('SWAP') &&
+        (document.getElementById('plyCount')?.textContent || '').includes('Ply 2'), 8000, `${p.name} HexODE SWAP synced`);
+    }
+
+    // Smoke-boot Go 9x9 and Go 19x19 (verify clean WASM/UI boot, toolbar present, 0 errors)
+    for (const file of ['go9_poincare32k.html', 'go19_poincare256k.html']) {
+      await guest.goto(`${srv.baseUrl}/${file}`);
+      await guest.waitFor(() => Boolean(document.getElementById('goRuleCn') && document.getElementById('goBtnTerr')), 10000, `${file} boot`);
+    }
+
+    host.assertClean('Suite A7 HexODE');
+    guest.assertClean('Suite A7 HexODE & Go Smoke');
+    console.log('  [PASS] Suite A7 HexODE S7 Pie Rule SWAP Lockstep + Go 9x9 / Go 19x19 Boot Smoke');
+  } finally {
+    await host.close();
+    await guest.close();
+    await browser.disposeContext(ctx);
+  }
+}
+
 async function runSuiteBLiveIroh(browser, srv) {
   console.log('\n[Suite B] REAL bp_iroh_wasm.wasm over Live n0.computer Relays (QUIC v1 + TLS 1.3 RPK X25519MLKEM768)');
   const ctxHost = await browser.createContext();
@@ -1165,7 +1323,11 @@ async function runSuiteBLiveIroh(browser, srv) {
 async function main() {
   for (const required of [
     'chess_poincare130k.html',
+    'go9_poincare32k.html',
+    'go13_poincare128k.html',
+    'go19_poincare256k.html',
     'hex9_poincare32k.html',
+    'hexode_128k.html',
     'marsv4_othello.html',
     'connect4_sdk_demo.html',
     'boardpack_online.js',
@@ -1188,6 +1350,8 @@ async function main() {
       if (shouldRun('A3')) await runSuiteA3Othello(browser, srv);
       if (shouldRun('A4')) await runSuiteA4Connect4Bot(browser, srv);
       if (shouldRun('A5')) await runSuiteA5PrivacyGate(browser, srv);
+      if (shouldRun('A6')) await runSuiteA6Go13JapaneseSync(browser, srv);
+      if (shouldRun('A7')) await runSuiteA7HexodeAndGoSmoke(browser, srv);
     }
     if (!SKIP_LIVE && shouldRun('B')) {
       await runSuiteBLiveIroh(browser, srv);

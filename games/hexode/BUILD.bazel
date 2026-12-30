@@ -1,0 +1,15 @@
+load("//bzl:boardpack.bzl", "boardpack_game")
+
+boardpack_game(
+    name = "hexode",
+    checkpoint = "model.pdec4",
+    hdrs = glob([
+        "solvers/*.h",
+        "stdshim/*",
+    ]),
+    max_batch = 64,
+    model_name = "HexODE S7",
+    output_html = "hexode_128k.html",
+    rules_test = "rules_test.cpp",
+    src = "game.cpp",
+)

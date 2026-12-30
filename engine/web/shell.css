@@ -95,7 +95,9 @@ body.atmo-santorini {
     radial-gradient(ellipse 60% 50% at 75% 16%, rgba(168, 72, 118, 0.12) 0%, transparent 60%),
     linear-gradient(162deg, #101b2c 0%, #101520 52%, #0c0e14 100%);
 }
-body.atmo-go9 {
+body.atmo-go9,
+body.atmo-go13,
+body.atmo-go19 {
   background-image:
     radial-gradient(ellipse 78% 64% at 24% 16%, rgba(128, 76, 86, 0.24) 0%, transparent 66%),
     radial-gradient(ellipse 66% 58% at 82% 84%, rgba(148, 102, 46, 0.20) 0%, transparent 62%),
@@ -142,6 +144,12 @@ body.atmo-connect4 {
   flex-direction: column;
   gap: 10px;
 }
+.app-shell.go-wide-13 { max-width: 1200px; }
+.app-shell.go-wide-19 { max-width: 1320px; }
+.app-shell.go-wide-13 .score-strip,
+.app-shell.go-wide-13 .status-tray { max-width: 636px; }
+.app-shell.go-wide-19 .score-strip,
+.app-shell.go-wide-19 .status-tray { max-width: 740px; }
 
 /* Top Bar */
 .topbar {
@@ -504,6 +512,18 @@ body.atmo-connect4 {
   max-width: 680px;
   aspect-ratio: 1.44 / 1;
   padding: 10px;
+}
+.board-cabinet.go-cabinet {
+  max-width: 564px;
+  aspect-ratio: auto;
+  padding: 9px 9px 8px;
+}
+.board-cabinet.go-cabinet-13 {
+  max-width: 636px;
+}
+.board-cabinet.go-cabinet-19 {
+  max-width: 740px;
+  padding: 10px 10px 9px;
 }
 
 .board-mount {
@@ -955,8 +975,233 @@ body.atmo-connect4 {
 .promo-choice svg { width: 82%; height: 82%; filter: drop-shadow(0 2px 3px rgba(0,0,0,0.5)); }
 
 /* ========================================================================= */
-/* 3. GO 9x9 JAPANESE KAYA WOOD GOBAN & SLATE/CLAMSHELL STONES               */
+/* 3. GO 9x9 / 13x13 / 19x19 KAYA GOBAN, DUAL SCORING & TERRITORY OVERLAY    */
 /* ========================================================================= */
+.go-shell {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.go-goban-wrap {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  position: relative;
+}
+.go-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 10px;
+  background: rgba(14, 10, 7, 0.56);
+  border: 1px solid rgba(223, 182, 107, 0.22);
+  flex-wrap: wrap;
+}
+.go-rule-seg {
+  display: inline-flex;
+  gap: 3px;
+  background: rgba(10, 7, 5, 0.65);
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid rgba(214, 174, 104, 0.16);
+}
+.go-rule-btn {
+  border: none;
+  background: transparent;
+  color: var(--cream-muted);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.go-rule-btn:hover { color: var(--cream); }
+.go-rule-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.go-rule-btn.active {
+  background: linear-gradient(180deg, rgba(223, 182, 107, 0.28), rgba(164, 118, 46, 0.18));
+  color: var(--gold-bright);
+  box-shadow: inset 0 0 0 1px rgba(242, 207, 136, 0.45);
+}
+.go-tool-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.go-est-pill {
+  display: none;
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: #9bf2c3;
+  background: rgba(18, 56, 36, 0.58);
+  border: 1px solid rgba(70, 200, 132, 0.35);
+  padding: 3px 8px;
+  border-radius: 999px;
+}
+.go-est-pill.visible { display: inline-flex; }
+.go-terr-btn {
+  border: 1px solid rgba(214, 174, 104, 0.26);
+  background: rgba(38, 28, 20, 0.85);
+  color: var(--cream-muted);
+  font-family: var(--sans);
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.go-terr-btn:hover { color: var(--cream); border-color: var(--border-brass-strong); }
+.go-terr-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.go-terr-btn.active {
+  background: rgba(70, 200, 132, 0.18);
+  border-color: rgba(70, 200, 132, 0.62);
+  color: #9bf2c3;
+}
+.go-review-bar {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px;
+  border-radius: 9px;
+  background: rgba(56, 36, 18, 0.72);
+  border: 1px solid rgba(242, 207, 136, 0.48);
+  font-size: 0.71rem;
+  color: var(--gold-bright);
+  flex-wrap: wrap;
+}
+.go-review-bar.visible { display: flex; }
+.go-rev-btns { display: flex; gap: 5px; }
+.go-rev-btn {
+  border: 1px solid rgba(223, 182, 107, 0.38);
+  background: rgba(24, 18, 13, 0.86);
+  color: var(--cream);
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.go-rev-btn:hover { border-color: var(--gold-bright); }
+.go-rev-btn.primary {
+  background: linear-gradient(180deg, #dfb66b, #b6893e);
+  color: #1a120a;
+  border-color: #f3d598;
+}
+.go-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 22px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: rgba(14, 10, 7, 0.50);
+  border: 1px solid rgba(214, 174, 104, 0.14);
+  font-family: var(--mono);
+  font-size: 0.67rem;
+  color: var(--cream-muted);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.go-ft-key {
+  color: var(--gold-bright);
+  font-weight: 700;
+  padding-right: 4px;
+  border-right: 1px solid rgba(214, 174, 104, 0.28);
+}
+.go-ft-atari { color: #ff9c7a; }
+.go-sz-13 .coord-lbl { font-size: 0.60rem; }
+.go-sz-19 .coord-lbl { font-size: 0.62rem; letter-spacing: 0.01em; }
+.go-sz-19 .grid-frame { grid-template-columns: 20px 1fr 20px; grid-template-rows: 20px 1fr 20px; }
+.go-sz-19 .go-stone { width: 92%; height: 92%; }
+.go-sz-19 .go-ghost { width: 88%; height: 88%; }
+.go-sz-19 .go-last-ring { width: 48%; height: 48%; border-width: 1.8px; }
+.go-sz-19 .mind-badge { inset: 2%; }
+.go-sz-19 .mind-pct { font-size: 0.58rem; }
+.go-sz-13 .go-stone { width: 90%; height: 90%; }
+.go-sz-13 .mind-pct { font-size: 0.56rem; }
+.go-sz-13 .mind-q { font-size: 0.45rem; }
+
+.goban-surface.scoring-review .go-pt.has-b,
+.goban-surface.scoring-review .go-pt.has-w { cursor: pointer; }
+.go-pt.in-atari::before {
+  content: "";
+  position: absolute;
+  inset: 2%;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 134, 74, 0.88);
+  box-shadow: 0 0 8px rgba(255, 118, 54, 0.65);
+  pointer-events: none;
+  z-index: 3;
+  animation: goAtariPulse 1.35s ease-in-out infinite;
+}
+.go-sz-19 .go-pt.in-atari::before { border-width: 1.5px; inset: 0; }
+@keyframes goAtariPulse {
+  0%, 100% { opacity: 0.88; transform: scale(1.0); }
+  50% { opacity: 0.42; transform: scale(1.05); }
+}
+.go-pt.is-dead .go-stone {
+  opacity: 0.36 !important;
+  filter: saturate(0.5);
+}
+.go-dead-x {
+  position: absolute;
+  width: 56%;
+  height: 56%;
+  pointer-events: none;
+  z-index: 7;
+  opacity: 0;
+}
+.go-dead-x::before, .go-dead-x::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 0;
+  width: 2.2px;
+  height: 100%;
+  border-radius: 2px;
+  background: #e64545;
+  box-shadow: 0 0 3px rgba(0, 0, 0, 0.75);
+}
+.go-dead-x::before { transform: translateX(-50%) rotate(45deg); }
+.go-dead-x::after { transform: translateX(-50%) rotate(-45deg); }
+.go-pt.is-dead .go-dead-x { opacity: 0.96; }
+
+.go-terr {
+  position: absolute;
+  width: 34%;
+  height: 34%;
+  border-radius: 2.5px;
+  pointer-events: none;
+  z-index: 6;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+.go-terr.terr-b {
+  background: #14171c;
+  border: 1px solid rgba(244, 224, 178, 0.55);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+}
+.go-terr.terr-w {
+  background: #fffaf0;
+  border: 1px solid rgba(54, 38, 18, 0.62);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.38);
+}
+.go-terr.est-dead-dot {
+  width: 30%;
+  height: 30%;
+  border-radius: 50%;
+  z-index: 7;
+}
+
 .goban-surface {
   width: 100%;
   height: 100%;

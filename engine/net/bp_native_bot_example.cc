@@ -278,7 +278,9 @@ struct GameShape {
 std::optional<GameShape> LookupGameShape(std::string_view game_id) {
   if (game_id == "othello" || game_id == "chess") return GameShape{8, 8};
   if (game_id == "go9" || game_id == "hex9") return GameShape{9, 9};
-  if (game_id == "hex11") return GameShape{11, 11};
+  if (game_id == "go13") return GameShape{13, 13};
+  if (game_id == "go19") return GameShape{19, 19};
+  if (game_id == "hex11" || game_id == "hexode") return GameShape{11, 11};
   if (game_id == "connect4") return GameShape{6, 7};
   if (game_id == "tak" || game_id == "santorini") return GameShape{5, 5};
   return std::nullopt;
@@ -346,8 +348,8 @@ std::optional<DialConfig> DecodeTicket(std::string_view raw_arg,
   return cfg;
 }
 
-// Reference legal-move selector for grid games (Connect4, Hex9, Hex11, Go9, Tak,
-// Santorini opening). Plug in your own search / UCI engine here!
+// Reference legal-move selector for grid games (Connect4, Hex9, Hex11, HexODE,
+// Go9/13/19, Tak, Santorini opening). Plug in your own search / UCI engine here!
 std::optional<int32_t> SelectLegalMove(std::string_view game_id,
                                        const GameShape& shape,
                                        const std::vector<int32_t>& history) {
@@ -372,7 +374,7 @@ std::optional<int32_t> SelectLegalMove(std::string_view game_id,
     return std::nullopt;
   }
 
-  if (game_id == "hex9" || game_id == "hex11") {
+  if (game_id == "hex9" || game_id == "hex11" || game_id == "hexode") {
     const int cells = shape.rows * shape.cols;
     std::unordered_set<int32_t> occupied;
     for (size_t i = 0; i < history.size(); ++i) {
@@ -398,14 +400,28 @@ std::optional<int32_t> SelectLegalMove(std::string_view game_id,
     return std::nullopt;
   }
 
-  if (game_id == "go9") {
-    // Pass move (81) is always legal in 9x9 Go; pick an unplayed intersection first.
-    constexpr int32_t kGo9Pass = 81;
+  if (game_id == "go9" || game_id == "go13" || game_id == "go19") {
+    // Pass move (R*C) is always legal in Go; pick an unplayed opening star/center point first.
+    const int n = shape.rows;
+    const int32_t go_pass = static_cast<int32_t>(shape.rows * shape.cols);
+    const int mid = n / 2;
+    const int star = (n >= 13) ? 3 : 2;
+    const int far = n - 1 - star;
     std::unordered_set<int32_t> played(history.begin(), history.end());
-    for (int32_t sq : {40, 20, 24, 56, 60, 22, 38, 42, 58}) {
+    for (int32_t sq : {
+             mid * n + mid,
+             star * n + star,
+             star * n + far,
+             far * n + star,
+             far * n + far,
+             star * n + mid,
+             mid * n + star,
+             mid * n + far,
+             far * n + mid,
+         }) {
       if (played.find(sq) == played.end()) return sq;
     }
-    return kGo9Pass;
+    return go_pass;
   }
 
   if (game_id == "tak") {

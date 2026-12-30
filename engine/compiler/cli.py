@@ -32,6 +32,8 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from engine.compiler.ctrl1_fusion import compile_ctrl1_fused
+from engine.compiler.hexode_fusion import compile_hexode_fused
+from engine.compiler.hexode_spec import PDEC1_MAGIC, parse_pdec4
 from engine.compiler.marsv4_fusion import compile_marsv4_fused
 from engine.compiler.wasm_codegen import audit_wasm_sections, compile_native_test_exe, compile_wasm_aot, find_zig_cc
 from engine.sdk.bundler import audit_net_companion, audit_pii, build_standalone_html, minify_html
@@ -52,7 +54,7 @@ ENGINE_DIR = _THIS.parents[1]
 WEB_DIR = ENGINE_DIR / "web"
 RUNTIME_DIR = ENGINE_DIR / "runtime"
 
-BUILTIN_CALIBRATIONS = {"othello", "chess", "go9", "hex9", "hex11"}
+BUILTIN_CALIBRATIONS = {"othello", "chess", "go9", "go13", "go19", "hex9", "hex11", "hexode"}
 
 
 def _pretty_arch(arch_code: str, use_loxo: bool = False) -> str:
@@ -97,6 +99,13 @@ def _build_about_paragraphs(
             f_note,
             "<strong>Calibration:</strong> Anchored to 16-thread Egaroucid 7.8.2 (<code>Edax 4.6 L10 = 2000 Elo</code>; up to 53.1% over 256 games vs L20) with exact α-β endgame solver.",
         ]
+    if fmt == "hexode":
+        kib = meta.get("int8_bytes", 127390) / 1024.0
+        return [
+            f"<strong>{model_display}</strong> (<code>S7_rl_r3_lr4e-4</code>) is a <strong>{nparams}-parameter</strong> ({kib:.2f} KiB QLoRA NF4 + INT8 + FP16) conservative Chiral S²-LLG PDE + Dual-Stage Coupled <code>ExactXAXB</code> Variational Catcher with on-GPU 1,024-slot warm-state inheritance.",
+            f_note,
+            "<strong>Solvers &amp; Calibration:</strong> Bundles authentic 184-template <code>Bit128</code> MoHex H-Search, inferior-cell pruning, and <code>MoveCache df-pn</code> right in zero-import WASM. Calibrated on <code>Hex11-MoHex-RAVE</code> (<code>3,647.7 ± 420.6</code> Elo GPU / <code>3,166.7 ± 134.1</code> CPU 1T; <code>254/256</code> vs Wolve &amp; MoHex 2.0; <code>9/64</code> vs 2,070×-larger <code>258 MB KataHex-b28 16T</code>).",
+        ]
 
     kib = meta.get("int8_bytes", meta["nparams"]) / 1024.0
     geom = f"D={meta['D']}, H={meta['H']}, K={meta['K']}, d_ff={meta['d_ff']}"
@@ -106,7 +115,9 @@ def _build_about_paragraphs(
     )
     bench_notes = {
         "chess": "<strong>Calibration:</strong> Anchored to Stockfish 19 CCRL Blitz skill levels &amp; UCI_LimitStrength 2400–2800 (130 KiB Poincaré H3 reached <code>2,900.7 UCI</code> / <code>2,844.4 Joint</code> and went unbeaten <code>8W-8D-0L</code> vs Stockfish 19 UCI 2800).",
-        "go9": "<strong>Calibration:</strong> Anchored to CGOS 9×9 Chinese 7.5 Komi ratings (GNU Go 3.8 L0=1542, L10=1800) and KataGo b18 (32 KiB Poincaré H3 + Loxo2D reached <code>2,326.6 CGOS</code> at 93W-3L and scored <code>2W-14L</code> vs 98 MB KataGo b18).",
+        "go9": "<strong>Calibration:</strong> Anchored to CGOS 9×9 (GNU Go 3.8 L0=1542, L10=1800) and KataGo b18 (32 KiB Poincaré H3 + Loxo2D reached <code>2,326.6 CGOS</code> at 93W-3L and scored <code>2W-14L</code> vs 98 MB KataGo b18). Supports live-switchable <strong>Chinese (7.5)</strong> &amp; <strong>Japanese (6.5)</strong> scoring + Monte-Carlo territory estimator.",
+        "go13": "<strong>Training &amp; Scoring:</strong> 128 KiB Poincaré H3 + 2D Loxo-Rel (16-plane tactical/liberty/Komi/ruleset inputs + per-intersection Neural Ownership head) trained on KataGo <code>b18c384nbt</code> 13×13 Chinese &amp; Japanese self-play (D4-deduplicated). Includes live Neural Ownership territory estimation, Atari warnings, and interactive dead-stone scoring.",
+        "go19": "<strong>Training &amp; Scoring:</strong> Full-size 19×19 Goban running a 256 KiB Poincaré H3 + 2D Loxo-Rel (16-plane + Neural Ownership head) checkpoint trained on KataGo <code>b18c384nbt</code> 19×19 data, accelerated with <code>BoardPack-Fusion-3.1</code> L1 <code>(dr,dc)</code> LUT + Branchless Zero-<code>log()</code> Flash-Softmax + Parallel <code>PoolStats→SE1</code>.",
         "hex9": "<strong>Calibration:</strong> Anchored to Hex9-MoHex-Anchor (MoHex 1.0 = 2000) and KataHex b28 (32 KiB Poincaré H3 reached <code>2,415.8 pure-NN</code> at 95W-1L and scored <code>3W-13L</code> vs 258 MB KataHex b28).",
         "hex11": "<strong>Calibration:</strong> Anchored to Hex11-RAVE official 11×11 ladder and KataHex b28 (32 KiB Poincaré H3 + Loxo2D reached <code>1,919.3 1Ks</code>, <code>2,048.7 +VC</code>, and scored <code>3W-13L +VC</code> / <code>1W-15L pure-NN</code> vs 258 MB KataHex b28).",
     }
@@ -132,6 +143,9 @@ def cmd_fuse(args: argparse.Namespace) -> int:
     if raw[:4] == MARS_MAGIC:
         sp, params = parse_mars(raw)
         artifacts = compile_marsv4_fused(sp, params, max_batch=max_b)
+    elif raw[:8] == PDEC1_MAGIC:
+        m = parse_pdec4(raw)
+        artifacts = compile_hexode_fused(m, max_batch=max_b)
     elif raw[:8] == CTRL1_MAGIC:
         sp, params = parse_ctrl1(raw)
         if sp.ctrl_type not in SUPPORTED_CTRL_ARCHS:
@@ -197,6 +211,13 @@ def cmd_pack(args: argparse.Namespace) -> int:
         meta["kib_tier"] = 128
         weights_bytes = pack_fp32_rotl1(params)
         size_desc = f"{sp.nparams:,} FP32 Params"
+    elif raw_ckpt[:8] == PDEC1_MAGIC:
+        m = parse_pdec4(raw_ckpt)
+        fmt = "hexode"
+        arch_code = "hexode_s7"
+        meta = m.to_meta(S=int(manifest.get("rows", 11)))
+        weights_bytes = raw_ckpt
+        size_desc = f"{m.n_params:,} Params · {m.n_payload_bytes / 1024:.2f} KiB NF4+I8"
     elif raw_ckpt[:8] == CTRL1_MAGIC:
         sp, params = parse_ctrl1(raw_ckpt)
         fmt = "ctrl1"

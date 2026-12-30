@@ -4,7 +4,7 @@
 
 # BoardPack — AOT WebGL2 + WASM Kernel Fusion Compiler & Neural Board-Game Suite
 
-BoardPack compiles compact neural board-game models (`.ctrl1` Poincaré H³ / Möbius S² / Hybrid-ConvViT and `.mars` S² Spinor LLG + Kadanoff V-Cycle) together with freestanding C game rules and physical tabletop renderers into **single-file, zero-dependency, offline `.html` applications** (110–260 KiB each) built end-to-end with **Bazel**.
+BoardPack compiles compact neural board-game models (`.ctrl1` Poincaré H³ / Möbius S² / Hybrid-ConvViT and `.mars` S² Spinor LLG + Kadanoff V-Cycle) together with freestanding C game rules and physical tabletop renderers into **single-file, zero-dependency, offline `.html` applications** (147–462 KiB each) built end-to-end with **Bazel**.
 
 Every standalone HTML embeds its compressed neural weights, AOT-fused WebGL2 GLSL ES 3.00 shaders, zero-import WASM SIMD128 rules + 3-wave Async PBO PUCT MCTS engine, interactive 1-turn board replays with transcript import/export, empirical Elo scaling curves, and an illustrated 4-step *How to Play* guide — with **zero external URLs, zero PII, zero WASM imports, and bit-verified GPU ↔ WASM FP32 parity (`glErr=0`)**.
 
@@ -37,13 +37,17 @@ The codebase cleanly separates the **engine + kernel fusion compiler** from **ea
 │   ├── web/                     # Game-agnostic tabletop UI shell, tutorial modal & parity harness
 │   ├── sdk/                     # Checkpoint parsers, quantization packers, PII auditor & calibration
 │   └── tests/                   # Fusion compiler unit tests (//engine/tests:fusion_compiler_test)
-├── games/                       # <<< 8 SELF-CONTAINED BOARD GAME INSTANCES >>>
-│   ├── BUILD.bazel              # //games:suite (8 HTMLs + gallery) and //games:publish
+├── games/                       # <<< 11 SELF-CONTAINED BOARD GAME INSTANCES >>>
+│   ├── BUILD.bazel              # //games:suite (11 HTMLs + gallery + companions) and //games:publish
+│   ├── go_common/               # Shared Go engine (9/13/19 bitboards, Chinese & Japanese scoring, Neural/MC territory)
 │   ├── othello/                 # MarsV4 H4 · Othello 8×8 (+ exact α-β endgame solver)
 │   ├── chess/                   # Poincaré H³ 130K · FIDE Chess 8×8 (+ Mate-in-2 solver)
-│   ├── go9/                     # Poincaré H³ 32K + 2D Loxo-Rel · Go 9×9 (Chinese 7.5 Komi)
+│   ├── go9/                     # Poincaré H³ 32K + 2D Loxo-Rel · Go 9×9 (Chinese 7.5 / Japanese 6.5)
+│   ├── go13/                    # Poincaré H³ 128K + 2D Loxo-Rel · Go 13×13 (16-plane + Neural Ownership)
+│   ├── go19/                    # Poincaré H³ 256K + 2D Loxo-Rel · Go 19×19 (16-plane + Neural Ownership)
 │   ├── hex9/                    # Poincaré H³ 32K · Hex 9×9 (+ Pie rule & 1-ply connection solver)
 │   ├── hex11/                   # Poincaré H³ 32K + 2D Loxo-Rel · Hex 11×11
+│   ├── hexode/                  # HexODE S7 128K · Hex 11×11 (Chiral S²-LLG PDE + 184-T H-Search + df-pn)
 │   ├── connect4/                # Poincaré H³ 18K · Connect Four 6×7 (+ Win/Block solver)
 │   ├── tak/                     # Poincaré H³ 18K · Tak 5×5 (stacks, walls, capstones & Tak check)
 │   └── santorini/               # Poincaré H³ 18K · Santorini 5×5 (360° rotatable isometric 3D diorama)
@@ -52,40 +56,43 @@ The codebase cleanly separates the **engine + kernel fusion compiler** from **ea
 
 ---
 
-## WebGL2 + WASM Kernel Fusion Compiler (`BoardPack-Fusion-3.0`)
+## WebGL2 + WASM Kernel Fusion Compiler (`BoardPack-Fusion-3.1`)
 
 At Bazel build time (`boardpack_fuse`), the compiler ingests each game's exact checkpoint, builds a typed operator DAG, runs a sequence of lossless FP32 optimization passes, and emits **both** a specialized WebGL2 GLSL ES 3.00 runtime and a model-specialized `bp_fused_config.h` WASM SIMD128 header:
 
 1. **Dual-Spinor 4-MRT Tensor Packing (`dual_spinor_4mrt_packing`)**: Splits spatial activations across paired even/odd half-height textures (`Hs/2`), halving fragment count and cutting activation texture bandwidth by `2×` across `Stem`, `DW5`, `SpatialMix`, `SpatialUpd`, and `W_dn + MlpUpd`.
 2. **Transposed 4-Row Dense `RGBA32F` Weight Packing (`transposed_vec4_weights`, `BP_FUSED_TRANSPOSED_W`)**: Transposes `tWqkv` (`W=D, H=3·Da4`) and zero-padded `tWgu` (`W=D, H=2·dff16·4`) to eliminate wasted `.w` channels — cutting QKV/SwiGLU weight fetches & texture footprint by `25%`, replacing scalar `dot` + indexed `vec4[t]` writes with pure register `vec4` FMA, and making `SwiGLU` 100% branch-free across all `d_ff` dimensions.
-3. **Vertical Operator Fusion (`fuse_pw_wo`, `fuse_pool_se1`, `fuse_se2_spatial_upd`)**:
+3. **Vertical Operator Fusion & Board-Size-Aware Parallel Reduction (`fuse_pw_wo`, `fuse_pool_se1`, `fuse_se2_spatial_upd`)**:
    - Fuses Pointwise `1×1` directly into `W_o` (`SpatialMix`, with hoisted even/odd branch), eliminating `K` FBO passes and the `tPwOut` VRAM round-trip.
-   - Fuses channel mean/std pooling directly into warp-uniform `SE1` (`FusedPoolSE1`, branchless unrolled when `se_r % 4 == 0`), eliminating `K` per-tick `PoolStats` FBO switches.
+   - Fuses channel mean/std pooling directly into warp-uniform `SE1` (`FusedPoolSE1`, branchless unrolled when `se_r % 4 == 0`) on compact boards (`N < 160`), and automatically switches to **parallel `PoolStats → SE1`** on large boards (`N ≥ 160`: Go 13×13 & Go 19×19) to eliminate `4×` redundant full-board DRAM scans.
    - Fuses `SE2` gating directly into `SpatialUpd + NextMlpScale`, eliminating `K` tiny FBO switches and `tSeGb`.
-4. **Shared-KV Multi-Query MRT Attention (`dual_query_shared_kv_attn` / `quad_query_shared_kv_micro_attn`)**: Tiles 2 adjacent query sites into 4-MRT outputs in `.ctrl1` (`2×` fewer `K/V` loads + `4×` fewer `j4` rel fetches) and tiles **4 query squares** into 4-MRT outputs (`W=16, H=B·24`) in MarsV4 `MicroAttn` (`4×` fewer `O(64²)` `Scur` loads & fragments across all 9 micro ticks).
-5. **Algebraic Loxo2D Constant Folding (`const_fold_and_dce`)**: Precomputes `(tanh(φ), sech(φ), log(½(1+e⁻²φ)) - δ·d)` once into an `RGBA32F` LUT, making 2D Loxo-Rel attention completely branch-free with zero `exp(-φ)` evaluations in the `O(N²)` inner loop. Also folds `SA[K]`, `SM[K]`, `CH[Hs]`, and policy biases directly into GLSL constants.
+4. **L1-Resident `(dr, dc)` Loxo2D LUT + Branchless Zero-`log()` Flash-Softmax (`dual_query_l1_loxo_attn`)**: Compresses the 2D Loxo-Rel attention table from `N × H·N` (`8.34 MB` on 19×19) to an L1-resident `C × H·R` LUT (`23.1 KiB` on 19×19 — **`361×` smaller**, `10.8 KiB` on 13×13, `28.2 KiB` signed C2 on Hex 11×11), eliminates all integer `/`/`%` via nested `(rj, cj)` indexing, and folds `0.5·(1+e⁻²φ)·den` directly into the softmax weight to eliminate **100% of `log()` calls** in the `O(N²)` inner loop with zero warp divergence.
+5. **Shared-KV Multi-Query MRT Attention**: Tiles 2 adjacent query sites into 4-MRT outputs in `.ctrl1` (`2×` fewer `K/V` loads + optimal register occupancy) and tiles **4 query squares** into 4-MRT outputs (`W=16, H=B·24`) in MarsV4 `MicroAttn`.
 6. **Dead-Op Elimination & Epilogue Fusion**: Strips bilinear `POL_RANK` loops when weights are zero (Tak, Santorini) and fuses `FinalPool + ValAux` directly into `pOut` (`175 → 67` draws, `-61.7%`); emits 4-row fused Chess policy readout (`dot_row4`).
-7. **Static Texture-Unit Register Allocation & State Elision**: Pins all tick-loop static weight textures to dedicated WebGL2 units (`6..15`), binds sampler uniforms once at link time (eliminating `237` `gl.uniform1i` calls/batch on MarsV4), and caches dynamic binds/programs/viewports.
-8. **WASM SIMD128 MCTS + Triple-Buffered 3-Wave Async PBO (`B = 256`)**: Tightens static buffers in `bp_fused_config.h`, vectorizes PUCT child selection (4 edges/iter) and `bp_expf4` softmax priors with WASM SIMD128 (`v128_t`), incrementally caches `vis_pol` in backprop, accelerates Go 9×9 move generation via `ctz` empty-bitboard scan, and overlaps CPU tree expansion with GPU inference across a 3-wave PBO ring (`maxB = 256`, automatically clamped to `gl.MAX_TEXTURE_SIZE` on smaller GPUs).
+7. **Static Texture-Unit Register Allocation & State Elision**: Pins all tick-loop static weight textures to dedicated WebGL2 units (`6..15`), binds sampler uniforms once at link time, and caches dynamic binds/programs/viewports.
+8. **WASM SIMD128 MCTS + Triple-Buffered 3-Wave Async PBO (`B = 128–256`)**: Tightens static buffers in `bp_fused_config.h` (omitting unused `g_tex_rel` on Loxo2D models and Chess-only buffers on PerSite games), vectorizes PUCT child selection and `bp_expf4` softmax priors with WASM SIMD128 (`v128_t`), and overlaps CPU tree expansion with GPU inference across a 3-wave PBO ring.
 
 ---
 
 ## Verified Benchmarks & Bit-Exact GPU ↔ WASM Parity
 
-Measured live in Chrome WebGL2 (`NVIDIA GeForce RTX 5090`, 0 console errors across all 8 games + gallery, warm MCTS search with **BoardPack-Fusion-3.0** 3-wave Async PBO at `B = 256`):
+Measured live in Chrome WebGL2 (`NVIDIA GeForce RTX 5090`, 0 console errors across all 10 games + gallery, warm MCTS search with **BoardPack-Fusion-3.1** 3-wave Async PBO):
 
-| Game Instance | Model & Params | Standalone HTML | Draws (Unfused → Fused) | Frags Saved | GPU ↔ WASM FP32 Parity | Live Throughput |
-|---|---|---:|---|---:|---|---:|
-| **Connect Four (6×7)** | Poincaré H³ · 18,195 | 146.1 KiB | `175 → 69` (`-60.6%`) | `-73.8%` | `PASS · glErr=0 · ΔV=0.00e+0 · ΔLogit=5.96e-8` | **553,633 sims/s** |
-| **Santorini 5×5 (3D)** | Poincaré H³ · 18,431 | 161.9 KiB | `175 → 67` (`-61.7%`) | `-73.9%` | `PASS · glErr=0 · ΔV=2.38e-7 · ΔLogit=1.31e-6` | **282,551 sims/s** |
-| **Tak 5×5** | Poincaré H³ · 18,431 | 160.9 KiB | `175 → 67` (`-61.7%`) | `-73.9%` | `PASS · glErr=0 · ΔV=2.09e-7 · ΔLogit=1.13e-6` | **262,726 sims/s** |
-| **Hex 9×9** | Poincaré H³ · 30,277 | 169.5 KiB | `175 → 69` (`-60.6%`) | `-74.0%` | `PASS · glErr=0 · ΔV=2.98e-8 · ΔLogit=7.63e-6` | **153,125 sims/s** |
-| **Go 9×9 (Loxo2D)** | Poincaré H³ · 30,205 | 168.4 KiB | `175 → 69` (`-60.6%`) | `-74.0%` | `PASS · glErr=0 · ΔV=3.61e-7 · ΔLogit=1.10e-5` | **139,799 sims/s** |
-| **Othello 8×8** | MarsV4 H4 · 32,666 | 285.4 KiB | `87 → 47` (`-46.0%`) | `-37.2%` | `PASS · glErr=0 · ΔV=5.96e-8 · ΔLogit=3.43e-5` | **115,274 sims/s** |
-| **Chess 8×8 (130K)** | Poincaré H³ · 127,703 | 297.8 KiB | `175 → 69` (`-60.6%`) | `-73.8%` | `PASS · glErr=0 · ΔV=7.26e-8 · ΔPol=8.52e-6` | **79,891 sims/s** |
-| **Hex 11×11 (Loxo2D)** | Poincaré H³ · 30,281 | 170.1 KiB | `175 → 69` (`-60.6%`) | `-74.0%` | `PASS · glErr=0 · ΔV=3.58e-7 · ΔLogit=1.57e-5` | **69,613 sims/s** |
+| Game Instance | Model & Params | Standalone HTML | Draws (Unfused → Fused) | GPU ↔ WASM FP32 Parity | Live Throughput |
+|---|---|---:|---|---|---:|
+| **Connect Four (6×7)** | Poincaré H³ · 18,195 | 146.9 KiB | `175 → 69` (`-60.6%`) | `PASS · glErr=0 · ΔV=0.00e+0 · ΔLogit=5.96e-8` | **553,633 sims/s** |
+| **Santorini 5×5 (3D)** | Poincaré H³ · 18,431 | 162.4 KiB | `175 → 67` (`-61.7%`) | `PASS · glErr=0 · ΔV=2.38e-7 · ΔLogit=1.31e-6` | **282,551 sims/s** |
+| **Tak 5×5** | Poincaré H³ · 18,431 | 161.4 KiB | `175 → 67` (`-61.7%`) | `PASS · glErr=0 · ΔV=2.09e-7 · ΔLogit=1.13e-6` | **262,726 sims/s** |
+| **Hex 9×9** | Poincaré H³ · 30,277 | 170.0 KiB | `175 → 69` (`-60.6%`) | `PASS · glErr=0 · ΔV=2.98e-8 · ΔLogit=7.63e-6` | **153,125 sims/s** |
+| **Othello 8×8** | MarsV4 H4 · 32,666 | 286.6 KiB | `87 → 47` (`-46.0%`) | `PASS · glErr=0 · ΔV=5.96e-8 · ΔLogit=3.43e-5` | **115,274 sims/s** |
+| **Go 9×9 (Loxo2D)** | Poincaré H³ · 30,205 | 177.0 KiB | `175 → 69` (`-60.6%`) | `PASS · glErr=0 · ΔV=3.33e-7 · ΔLogit=1.10e-5` | **79,051 sims/s** |
+| **Chess 8×8 (130K)** | Poincaré H³ · 127,703 | 299.4 KiB | `175 → 69` (`-60.6%`) | `PASS · glErr=0 · ΔV=7.26e-8 · ΔPol=8.52e-6` | **58,766 sims/s** |
+| **Hex 11×11 (Loxo2D)** | Poincaré H³ · 30,281 | 170.6 KiB | `175 → 69` (`-60.6%`) | `PASS · glErr=0 · ΔV=2.98e-7 · ΔLogit=2.10e-5` | **49,412 sims/s** |
+| **Go 13×13 (128K)** | Poincaré H³ · 125,934 | 297.5 KiB | `175 → 77` (`-56.0%`) | `PASS · glErr=0 · ΔV=2.09e-7 · ΔLogit=1.84e-5` | **17,170 sims/s** |
+| **Go 19×19 (256K)** | Poincaré H³ · 254,030 | 462.1 KiB | `175 → 77` (`-56.0%`) | `PASS · glErr=0 · ΔV=1.19e-7 · ΔLogit=1.24e-5` | **4,205 sims/s** |
 
-Combined 8-game offline suite size: **1,560.1 KiB** (1.52 MiB total).
+Combined 10-game offline suite size (plus Gallery): **2,375.2 KiB** (2.32 MiB total).
+Go 9×9, 13×13, and 19×19 all support live-switchable **Chinese (Area, 7.5 Komi)** & **Japanese (Territory + Prisoners, 6.5 Komi)** scoring, **Atari (1-liberty) halos**, **group liberty hover inspection**, and **auto/click-to-toggle dead-stone review** at Game Over. Go 13×13 (128 KiB) and Go 19×19 (256 KiB) feature 16-plane tactical/liberty/Komi/ruleset inputs and a trained **per-intersection Neural Ownership head** for instant live territory & dead-stone estimation (Go 9×9 uses the WASM Monte-Carlo territory estimator).
 
 ---
 
@@ -99,17 +106,18 @@ Combined 8-game offline suite size: **1,560.1 KiB** (1.52 MiB total).
 ### Build, Test & Publish
 
 ```bash
-# Build all 8 fused standalone HTML tabletop games + gallery index.html
+# Build all 11 fused standalone HTML tabletop games + gallery index.html + online companions
 bazel build //games:suite
 
 # Build a single game instance (fuses kernels -> compiles WASM -> bundles HTML)
+bazel build //games/go19:go19
+bazel build //games/hexode:hexode
 bazel build //games/santorini:santorini
-bazel build //games/chess:chess
 
-# Run all 17 Bazel tests (fusion compiler unit tests + 8 native C rules tests + 8 zero-PII/WASM audits)
+# Run all 24 Bazel tests (fusion compiler + net audit + 11 native rules tests + 11 zero-PII/WASM audits)
 bazel test //engine/... //games/...
 
-# Publish all 9 standalone offline HTML files into ./web/
+# Publish all 12 standalone offline HTML files + online companions into ./web/
 bazel run //games:publish
 ```
 
@@ -119,7 +127,7 @@ Open `web/index.html` (or any individual `web/*.html` file directly from disk or
 Every game includes an integrated replay bar directly under the board and clickable move history:
 - **1-turn stepping & playback**: Use `|<`, `‹`, `▶ / ❚❚`, `›`, `>|`, the scrubber slider, clickable moves in the **Moves** tab, or keyboard shortcuts (`←`, `→`, `Home`, `End`) to inspect or animate any turn with full piece motion and sound (plus `0.5× / 1× / 2×` speed).
 - **One-turn branching**: Play a move directly on the board from any paused replay position (or click **Play Here**) to branch and continue immediately from that turn.
-- **Transcript import/export**: Use **Copy Transcript** and **Load / Load Transcript** to share or replay complete games across all 8 board games.
+- **Transcript import/export**: Use **Copy Transcript** and **Load / Load Transcript** to share or replay complete games across all 11 board games.
 
 ### Deploying to GitHub Pages
 This repository is preconfigured to publish `web/` via GitHub Actions ([`.github/workflows/pages.yml`](.github/workflows/pages.yml), [`web/.nojekyll`](web/.nojekyll), and [`web/robots.txt`](web/robots.txt)):

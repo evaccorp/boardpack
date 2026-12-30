@@ -105,12 +105,47 @@
     othello: Object.freeze({ file: 'marsv4_othello.html', title: 'Othello', R: 8, C: 8 }),
     chess: Object.freeze({ file: 'chess_poincare130k.html', title: 'Chess', R: 8, C: 8 }),
     go9: Object.freeze({ file: 'go9_poincare32k.html', title: 'Go 9×9', R: 9, C: 9 }),
+    go13: Object.freeze({ file: 'go13_poincare128k.html', title: 'Go 13×13', R: 13, C: 13 }),
+    go19: Object.freeze({ file: 'go19_poincare256k.html', title: 'Go 19×19', R: 19, C: 19 }),
     hex9: Object.freeze({ file: 'hex9_poincare32k.html', title: 'Hex 9×9', R: 9, C: 9 }),
     hex11: Object.freeze({ file: 'hex11_poincare32k.html', title: 'Hex 11×11', R: 11, C: 11 }),
+    hexode: Object.freeze({ file: 'hexode_128k.html', title: 'Hex 11×11 (HexODE)', R: 11, C: 11 }),
     connect4: Object.freeze({ file: 'connect4_sdk_demo.html', title: 'Connect Four', R: 6, C: 7 }),
     tak: Object.freeze({ file: 'tak_poincare20k.html', title: 'Tak 5×5', R: 5, C: 5 }),
     santorini: Object.freeze({ file: 'santorini_poincare20k.html', title: 'Santorini 5×5', R: 5, C: 5 }),
   });
+
+  const GO_GAME_IDS = Object.freeze(new Set(['go9', 'go13', 'go19']));
+
+  function isGoGame(gameId) {
+    return typeof gameId === 'string' && GO_GAME_IDS.has(gameId.toLowerCase());
+  }
+
+  function validateGoRulesSpec(raw, gameId) {
+    if (!isGoGame(gameId)) {
+      if (raw !== undefined && raw !== null) {
+        return { ok: false, error: 'Go scoring rules are only valid for Go games.' };
+      }
+      return { ok: true, goRules: null };
+    }
+    if (raw === undefined || raw === null || raw === '' || raw === 'cn' || raw === 'chinese' || raw === 0) {
+      return { ok: true, goRules: 'chinese' };
+    }
+    if (raw === 'jp' || raw === 'japanese' || raw === 1) {
+      return { ok: true, goRules: 'japanese' };
+    }
+    return { ok: false, error: 'Invalid Go scoring rules in ticket (expected chinese or japanese).' };
+  }
+
+  function normalizeGoRules(raw, gameId) {
+    if (!isGoGame(gameId)) return null;
+    return (raw === 'japanese' || raw === 'jp' || raw === 1) ? 'japanese' : 'chinese';
+  }
+
+  function formatGoRulesLabel(goRules, compact = false) {
+    if (goRules === 'japanese') return compact ? 'Japanese 6.5' : 'Japanese (Territory · 6.5 Komi)';
+    return compact ? 'Chinese 7.5' : 'Chinese (Area · 7.5 Komi)';
+  }
 
   const CLOCK_PRESETS = Object.freeze([
     Object.freeze({ id: 'untimed', label: 'Untimed', baseMs: 0, incMs: 0 }),
@@ -373,6 +408,8 @@
     if (!rv.ok) throw new Error('Invalid ticket relay URL: ' + rv.error);
     const cv = validateClockSpec(spec.clk);
     if (!cv.ok) throw new Error(cv.error);
+    const gv = validateGoRulesSpec(spec.gr !== undefined ? spec.gr : spec.goRules, g);
+    if (!gv.ok) throw new Error(gv.error);
 
     const pol = spec.pol === 'open' ? 'open' : 'fair';
     const payload = {
@@ -389,6 +426,9 @@
     if (spec.ai === 0 || spec.allowAiSeats === false) payload.ai = 0;
     if (cv.clockCfg.baseMs > 0) {
       payload.clk = { baseMs: cv.clockCfg.baseMs, incMs: cv.clockCfg.incMs };
+    }
+    if (gv.goRules === 'japanese') {
+      payload.gr = 'jp';
     }
     const utf8 = new TextEncoder().encode(JSON.stringify(payload));
     const token = 'bp1_' + base64UrlEncodeBytes(utf8);
@@ -468,6 +508,10 @@
     if (!clkCheck.ok) {
       return { ok: false, error: clkCheck.error };
     }
+    const goRulesCheck = validateGoRulesSpec(parsed.gr, g);
+    if (!goRulesCheck.ok) {
+      return { ok: false, error: goRulesCheck.error };
+    }
 
     // Construct a fresh prototype-clean object with strictly allowlisted keys
     const ticket = {
@@ -487,6 +531,7 @@
       allowSpectators: parsed.spec === 0 ? false : true,
       allowAiSeats: parsed.ai === 0 ? false : true,
       clockCfg: clkCheck.clockCfg,
+      goRules: goRulesCheck.goRules,
     };
     return { ok: true, ticket };
   }
@@ -1841,6 +1886,10 @@
       this.allowSpectators = cfg.allowSpectators !== false; // ON by default across all modes
       this.allowAiSeats = cfg.allowAiSeats !== false;
       this.clockCfg = validateClockSpec(cfg.clockCfg).clockCfg;
+      this.goRules = normalizeGoRules(cfg.goRules, this.gameId);
+      if (this.goRules && typeof this.boardDriver?.applyGoRules === 'function') {
+        this.boardDriver.applyGoRules(this.goRules);
+      }
 
       this.matchId = cfg.matchId || 1;
       this.stateEpoch = cfg.stateEpoch || 0;
@@ -1916,6 +1965,7 @@
         spec: this.allowSpectators ? 1 : 0,
         ai: this.allowAiSeats ? 1 : 0,
         clk: this.clockCfg,
+        gr: this.goRules,
       });
 
       this._runAcceptLoop();
@@ -1952,6 +2002,12 @@
           this.clocks.stop();
         }
       }
+      if (isGoGame(this.gameId) && saved.goRules) {
+        this.goRules = normalizeGoRules(saved.goRules, this.gameId);
+        if (typeof this.boardDriver?.applyGoRules === 'function') {
+          this.boardDriver.applyGoRules(this.goRules);
+        }
+      }
       this.chat.loadPersisted(saved.matchChat, saved.spectatorChat);
     }
 
@@ -1973,6 +2029,7 @@
         allowSpectators: this.allowSpectators,
         allowAiSeats: this.allowAiSeats,
         clockCfg: this.clockCfg,
+        goRules: this.goRules,
         matchId: this.matchId,
         stateEpoch: this.stateEpoch,
         matchEnded: this.matchEnded,
@@ -2047,6 +2104,7 @@
         allowAiSeats: this.allowAiSeats,
         spectatorCount: specCount,
         clockCfg: this.clockCfg,
+        ...(this.goRules ? { goRules: this.goRules } : {}),
         seats: this.buildSeatsDescriptor(overrides),
         ply: hist.length,
         turn: st.turn,
@@ -3077,6 +3135,9 @@
       this.endInfo = null;
       this.clocks.reset();
       this.chat.resetForRematch();
+      if (this.goRules && typeof this.boardDriver?.applyGoRules === 'function') {
+        this.boardDriver.applyGoRules(this.goRules);
+      }
       this.boardDriver.resetForRematch();
 
       const baseStart = {
@@ -3084,6 +3145,7 @@
         matchId: this.matchId,
         stateEpoch: 0,
         swapSides,
+        ...(this.goRules ? { goRules: this.goRules } : {}),
         seats: this.buildSeatsDescriptor(),
         ply: 0,
         moveHistory: [],
@@ -3235,6 +3297,7 @@
       this.policy = this.ticket.policy;
       this.allowSpectators = this.ticket.allowSpectators;
       this.allowAiSeats = this.ticket.allowAiSeats;
+      this.goRules = normalizeGoRules(this.ticket.goRules, this.ticket.gameId);
       this.spectatorCount = 0;
       this.seats = null;
 
@@ -3451,7 +3514,17 @@
       this._snapshotReqInFlight = false;
       this._reconnectAttempts = 0;
 
-      this._applySnapshot(firstMsg, true);
+      try {
+        this._applySnapshot(firstMsg, true);
+      } catch (err) {
+        this.conn = null;
+        this.stream = null;
+        this.out = null;
+        try { out.close(); } catch (_) {}
+        try { stream.destroy(); } catch (_) {}
+        try { conn.close(ERR_CODES.SCHEMA_INVALID, err.protocolCode || 'Invalid ROOM_SNAPSHOT'); } catch (_) {}
+        throw err;
+      }
 
       conn.onClosed().then((reason) => this._handleDisconnect(String(reason || ''), conn));
       this._readLoop(stream, conn).catch((err) => {
@@ -3468,6 +3541,26 @@
     }
 
     _applySnapshot(snap, isInitialOrReconnect = false) {
+      const expectedGoRules = normalizeGoRules(this.ticket.goRules, this.ticket.gameId);
+      if (isGoGame(this.ticket.gameId)) {
+        if (snap.goRules !== undefined) {
+          const validWire = typeof snap.goRules === 'string' && snap.goRules !== '';
+          const gv = validWire ? validateGoRulesSpec(snap.goRules, this.ticket.gameId) : { ok: false, goRules: null };
+          if (!gv.ok || gv.goRules !== expectedGoRules) {
+            if (isInitialOrReconnect) {
+              const err = new Error('Host Go scoring rules do not match the invite ticket.');
+              err.protocolCode = 'GO_RULES_MISMATCH';
+              err.fatal = true;
+              throw err;
+            }
+            return;
+          }
+        }
+        this.goRules = expectedGoRules;
+      } else {
+        this.goRules = null;
+      }
+
       this._hasInitialSnapshot = true;
       this._snapshotReqInFlight = false;
       this.roomId = snap.roomId || this.roomId;
@@ -3477,6 +3570,9 @@
       this.policy = snap.policy === 'open' ? 'open' : 'fair';
       this.allowSpectators = snap.allowSpectators !== false;
       this.allowAiSeats = snap.allowAiSeats !== false;
+      if (this.goRules && typeof this.boardDriver?.applyGoRules === 'function') {
+        this.boardDriver.applyGoRules(this.goRules);
+      }
       this.spectatorCount = snap.spectatorCount || 0;
       this.seats = snap.seats || this.seats;
       this.matchEnded = Boolean(snap.matchEnded);
@@ -3490,13 +3586,15 @@
       if (this.matchEnded) this.clocks.stop();
 
       // Replay authoritative moveHistory & verify 64-bit stateHash!
-      this.boardDriver.applySnapshot(snap);
+      // Always pin goRules to this.goRules (null for non-Go) so raw wire goRules never leaks to the shell.
+      const effectiveSnap = Object.assign({}, snap, { goRules: this.goRules });
+      this.boardDriver.applySnapshot(effectiveSnap);
       const localHash = this.boardDriver.getStateHash();
       if (isValidStateHashHex(snap.stateHash) && isValidStateHashHex(localHash) && localHash !== snap.stateHash) {
         this.onEvent({ type: 'HASH_DESYNC_ERROR', expected: snap.stateHash, actual: localHash });
       }
 
-      this.onEvent({ type: 'SNAPSHOT_APPLIED', snapshot: snap, isReconnect: isInitialOrReconnect });
+      this.onEvent({ type: 'SNAPSHOT_APPLIED', snapshot: effectiveSnap, isReconnect: isInitialOrReconnect });
       this.onEvent({ type: 'PERSIST_STATE' });
 
       // If Host reloaded right before ACKing our in-flight move at snap.ply, resend it once!
@@ -3673,6 +3771,18 @@
         }
         case 'REMATCH_START': {
           if (!Number.isInteger(msg.matchId) || msg.matchId <= this.matchId) return;
+          const expectedGoRules = normalizeGoRules(this.ticket.goRules, this.ticket.gameId);
+          if (isGoGame(this.ticket.gameId)) {
+            if (msg.goRules !== undefined) {
+              const validWire = typeof msg.goRules === 'string' && msg.goRules !== '';
+              const gv = validWire ? validateGoRulesSpec(msg.goRules, this.ticket.gameId) : { ok: false, goRules: null };
+              if (!gv.ok || gv.goRules !== expectedGoRules) {
+                return;
+              }
+            }
+          } else if (msg.goRules !== undefined && msg.goRules !== null) {
+            return;
+          }
           this.pendingUnackedMove = null;
           this._snapshotReqInFlight = false;
           this.matchId = msg.matchId;
@@ -3681,6 +3791,14 @@
           this.endInfo = null;
           if (msg.assignedSeat !== undefined) this.assignedSeat = msg.assignedSeat;
           if (msg.seats) this.seats = msg.seats;
+          if (isGoGame(this.ticket.gameId)) {
+            this.goRules = expectedGoRules;
+            if (typeof this.boardDriver?.applyGoRules === 'function') {
+              this.boardDriver.applyGoRules(this.goRules);
+            }
+          } else {
+            this.goRules = null;
+          }
           if (this.policy === 'fair') this.spectatorChat = [];
           this.clocks.loadFromWireSnapshot(msg.clocks);
           this.boardDriver.resetForRematch();
@@ -4319,6 +4437,7 @@
       getStateHash: () => hostApi.getStateHash(),
       getMoveHistory: () => hostApi.getMoveHistory(),
       formatMove: (mv) => hostApi.formatMove(mv),
+      applyGoRules: (r) => hostApi.setGoRules?.(r),
       applyMove: (mv, meta) => hostApi.applyRemoteMove(mv, meta),
       applyTakeback: (targetPly) => hostApi.applyTakeback(targetPly),
       applySnapshot: (snap) => hostApi.applyOnlineSnapshot(snap),
@@ -4385,6 +4504,7 @@
           mySeat: 0,
           localSeat: 0,
           policy: 'fair',
+          goRules: null,
           spectatorCount: 0,
           ...extra,
         });
@@ -4421,6 +4541,7 @@
         timed: Boolean(clkObj && clkObj.isTimed()),
         clocks: clkObj ? clkObj.snapshot() : null,
         policy,
+        goRules: isHost ? hostEngine.goRules : clientEngine.goRules,
         matchEnded,
         allowSpectators: isHost ? hostEngine.allowSpectators : clientEngine.allowSpectators,
         allowAiSeats: isHost ? hostEngine.allowAiSeats : clientEngine.allowAiSeats,
@@ -4492,7 +4613,9 @@
       if (dom.onlineBarInfo) {
         const roleTag = role === 'spectator' ? 'Spectating' : (isHost ? `Host (P${mySeat})` : `Guest (P${mySeat})`);
         const polTag = policy === 'fair' ? 'Fair Play' : 'Open';
-        dom.onlineBarInfo.textContent = `${roleTag} · ${polTag} · ${regionLbl}`;
+        const curGoRules = isHost ? hostEngine.goRules : clientEngine.goRules;
+        const rulesPart = curGoRules ? ` · ${formatGoRulesLabel(curGoRules, true)}` : '';
+        dom.onlineBarInfo.textContent = `${roleTag} · ${polTag}${rulesPart} · ${regionLbl}`;
       }
 
       const canControl = role === 'player' && !ended && (isHost ? Boolean(hostEngine.guestProfile) : true);
@@ -5255,6 +5378,7 @@
       };
       addKv('Game', t.gameInfo.title);
       addKv('Host', t.hostName);
+      if (t.goRules) addKv('Scoring', formatGoRulesLabel(t.goRules));
       addKv('Policy', t.policy === 'fair' ? 'Fair Play (Engine Locked)' : 'Open / Teaching');
       addKv('Clock', formatClockSpecLabel(t.clockCfg));
       addKv('Spectators', t.allowSpectators ? 'Allowed' : 'Disabled (1v1 Only)');
@@ -5672,6 +5796,28 @@
             custClkGrid.style.display = clkSel.value === 'custom' ? 'grid' : 'none';
           });
 
+          let goRulesSel = null;
+          if (isGoGame(GAME_ID)) {
+            const grRow = document.createElement('div');
+            grRow.className = 'bp-onl-row';
+            grRow.innerHTML = '<label class="bp-onl-lbl">Go Scoring Rules (Synced)</label>';
+            goRulesSel = document.createElement('select');
+            goRulesSel.className = 'bp-onl-sel';
+            const curLocalRules = normalizeGoRules(hostApi.getGoRules?.(), GAME_ID) || 'chinese';
+            [
+              ['chinese', 'Chinese (Area · 7.5 Komi)'],
+              ['japanese', 'Japanese (Territory · 6.5 Komi)'],
+            ].forEach(([v, lbl]) => {
+              const o = document.createElement('option');
+              o.value = v;
+              o.textContent = lbl;
+              if (v === curLocalRules) o.selected = true;
+              goRulesSel.appendChild(o);
+            });
+            grRow.appendChild(goRulesSel);
+            paneContainer.appendChild(grRow);
+          }
+
           const seatRow = document.createElement('div');
           seatRow.className = 'bp-onl-row';
           seatRow.innerHTML = '<label class="bp-onl-lbl">Your Seat Controller</label>';
@@ -5778,6 +5924,7 @@
               allowSpectators: chkSpec.checked,
               allowAiSeats: chkAi.checked,
               clockCfg,
+              goRules: goRulesSel ? normalizeGoRules(goRulesSel.value, GAME_ID) : null,
               regionChoice: regSel.value,
               customRelayUrl: custRelayInp.value.trim(),
             };
@@ -5905,10 +6052,19 @@
       await leaveRoom({ silent: true, keepPersisted: true });
       await prepareLocalWorkerBotIfSelected(hostParams.hostSeatType, hostParams.hostSeat);
 
+      const hostGoRules = normalizeGoRules(
+        savedRestore?.goRules !== undefined ? savedRestore.goRules : (hostParams.goRules !== undefined ? hostParams.goRules : hostApi.getGoRules?.()),
+        GAME_ID
+      );
+      if (hostGoRules) {
+        hostApi.setGoRules?.(hostGoRules);
+      }
+
       if (!savedRestore) {
         hostApi.applyOnlineSnapshot({
           moveHistory: [],
           matchEnded: false,
+          ...(hostGoRules ? { goRules: hostGoRules } : {}),
         });
       }
 
@@ -5925,6 +6081,7 @@
         allowSpectators: hostParams.allowSpectators,
         allowAiSeats: hostParams.allowAiSeats,
         clockCfg: hostParams.clockCfg,
+        goRules: hostGoRules,
         onEvent: handleEngineEvent,
       });
 
@@ -5932,6 +6089,7 @@
         hostApi.applyOnlineSnapshot({
           moveHistory: savedRestore.moveHistory || [],
           matchEnded: false,
+          ...(hostGoRules ? { goRules: hostGoRules } : {}),
         });
         hostEngine.restorePersistedState(savedRestore);
       }
@@ -6326,6 +6484,7 @@
                 allowSpectators: saved.allowSpectators !== false,
                 allowAiSeats: saved.allowAiSeats !== false,
                 clockCfg: saved.clockCfg || { baseMs: 0, incMs: 0 },
+                goRules: saved.goRules,
                 regionChoice: 'custom',
                 customRelayUrl: saved.relayUrl,
               },
@@ -6409,6 +6568,11 @@
     ERR_CODES,
     OFFICIAL_N0_RELAYS,
     GAME_HTML_MAP,
+    GO_GAME_IDS,
+    isGoGame,
+    normalizeGoRules,
+    validateGoRulesSpec,
+    formatGoRulesLabel,
     CLOCK_PRESETS,
     sanitizeDisplayName,
     sanitizeChatText,

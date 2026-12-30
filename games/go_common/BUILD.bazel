@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "headers",
+    srcs = ["go_engine.h"],
+)
+
+exports_files([
+    "go_engine.h",
+    "go_board.js",
+])
