@@ -1642,6 +1642,7 @@ body.atmo-connect4 {
   50% { transform: scale(1.4); opacity: 0.45; }
 }
 .status-right { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+.status-right .btn.compact { min-block-size: 26px; }
 
 /* ========================================================================= */
 /* RIGHT SIDEBAR — COMFY CONTROL CARDS                                       */
@@ -1708,6 +1709,42 @@ body.atmo-connect4 {
 .seg-group.compact .seg-btn {
   font-size: 0.72rem;
   padding: 4px 6px;
+}
+.diff-side-bar .seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-block-size: 28px;
+  min-width: 0;
+}
+.diff-side-bar .seg-btn:focus-visible {
+  outline: 2px solid var(--gold-bright);
+  outline-offset: 1px;
+}
+.diff-side-dot.mini-disc {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+}
+.diff-side-dot.mini-disc.black {
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+.diff-side-lbl {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.diff-side-elo {
+  font-family: var(--mono);
+  font-size: 0.65rem;
+  color: var(--cream-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.diff-side-bar .seg-btn.active .diff-side-elo {
+  color: var(--gold-bright);
 }
 .bot-picker-row {
   display: flex;
@@ -1778,6 +1815,7 @@ body.atmo-connect4 {
   transform: translateY(-0.5px);
 }
 .btn:active:not(:disabled) { transform: translateY(0.5px); }
+.btn:focus-visible { outline: 2px solid var(--gold-bright); outline-offset: 2px; }
 .btn:disabled { opacity: 0.42; cursor: not-allowed; }
 .btn.primary {
   background: linear-gradient(180deg, #dfb66b, #b6893e);

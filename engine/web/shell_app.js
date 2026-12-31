@@ -63,6 +63,8 @@
   let uiEngineId = ENGINES[0].id;
   let singleBotId = ENGINES[0].id;
   const dualBotIds = { 1: ENGINES[0].id, 2: ENGINES[0].id };
+  let uiAiSide = 1; // 1 | 2 — active player seat edited in Difficulty card during offline AI vs AI
+  const dualBotDiffs = { 1: Object.create(null), 2: Object.create(null) };
   let onlineBotId = ENGINES[0].id;
   let preferGpu = true;
   function getUiEngine() { return getEngineById(uiEngineId); }
@@ -90,7 +92,7 @@
   const elScoreP1 = $('scoreP1'), elScoreP2 = $('scoreP2');
   const elEvalBarP1 = $('evalBarP1'), elEvalLabel = $('evalLabel'), elEvalSource = $('evalSource');
   const elStatusDot = $('statusDot'), elStatusMsg = $('statusMsg'), elThinkProg = $('thinkProgress');
-  const elBtnSpecial = $('btnSpecial'), elBtnPlayNow = $('btnPlayNow'), elBtnPauseAi = $('btnPauseAi');
+  const elBtnSpecial = $('btnSpecial'), elBtnPlayNow = $('btnPlayNow'), elBtnPlayAi = $('btnPlayAi'), elBtnPauseAi = $('btnPauseAi');
   const elMetaTag = $('boardMetaTag'), elBtnUndo = $('btnUndo'), elBtnHint = $('btnHint');
   const elPresetGrid = $('presetGrid'), elPresetTag = $('presetTag');
   const elProjEg = $('projEg'), elProjDesc = $('projDesc'), elProjElo = $('projElo'), elProjEta = $('projEta');
@@ -134,6 +136,8 @@
   const elBotPickerDual = $('botPickerDual'), elLblBotP1 = $('lblBotP1'), elLblBotP2 = $('lblBotP2');
   const elSelBotP1 = $('selBotP1'), elSelBotP2 = $('selBotP2');
   const elDiffEngineBar = $('diffEngineBar');
+  const elDiffSideBar = $('diffSideBar'), elBtnDiffSide1 = $('btnDiffSide1'), elBtnDiffSide2 = $('btnDiffSide2');
+  const elDiffSideDot1 = $('diffSideDot1'), elDiffSideDot2 = $('diffSideDot2');
 
   function setElVisible(el, visible, displayVal = '') {
     if (!el) return;
@@ -175,6 +179,8 @@
   $('brandSub').textContent = CFG.subtitle;
   $('discP1').className = 'mini-disc ' + CFG.p1Color;
   $('discP2').className = 'mini-disc ' + CFG.p2Color;
+  if (elDiffSideDot1) elDiffSideDot1.className = 'mini-disc diff-side-dot ' + CFG.p1Color;
+  if (elDiffSideDot2) elDiffSideDot2.className = 'mini-disc diff-side-dot ' + CFG.p2Color;
   if (CFG.evalBarClass) $('evalBarTrack').classList.add(CFG.evalBarClass);
   elRoleP1.textContent = CFG.p1Role;
   elRoleP2.textContent = CFG.p2Role;
@@ -248,6 +254,10 @@
   let showMind = false;
   let soundOn = true;
   let aiPaused = false;
+  let aiAwaitingStart = false;
+  function isOfflineAiHalted() {
+    return !onlineState.active && gameMode === 'aivsai' && (aiAwaitingStart || aiPaused);
+  }
 
   let moveHistory = []; // array of { moveId, side, notation }
   let replayPly = null; // null = live head, integer 0..moveHistory.length = replay mode
@@ -343,6 +353,29 @@
     };
   }
   let onlineState = createDefaultOnlineState();
+
+  function isOfflineAiVsAi() {
+    return !onlineState.active && gameMode === 'aivsai';
+  }
+  function getSeatDiff(side, engOverride = null) {
+    const s = (side === 2) ? 2 : 1;
+    const eng = engOverride || getEngineById(dualBotIds[s]);
+    let cfg = dualBotDiffs[s][eng.id];
+    if (!cfg) {
+      cfg = { targetSims: eng.targetSims, solverMode: eng.solverMode };
+      dualBotDiffs[s][eng.id] = cfg;
+    }
+    return cfg;
+  }
+  function getUiDiffConfig(engOverride = null) {
+    const eng = engOverride || getUiEngine();
+    if (isOfflineAiVsAi()) return getSeatDiff(uiAiSide, eng);
+    return eng;
+  }
+  function getSearchDiffConfig(side, eng, analyzeOnly = false) {
+    if (!analyzeOnly && isOfflineAiVsAi()) return getSeatDiff(side, eng);
+    return eng;
+  }
 
   function normalizeOnlineSeat(side, raw) {
     const isMineDefault = (onlineState.role === 'player' && onlineState.mySeat === side);
@@ -1599,6 +1632,7 @@
 
   function renderScalingChart() {
     const eng = getUiEngine();
+    const diff = getUiDiffConfig(eng);
     const cal = eng.cal;
     const maxS = getMaxSims(eng);
     const Wv = 340, Hv = 106;
@@ -1627,7 +1661,7 @@
     const pts = [];
     for (let i = 0; i <= 48; i++) {
       const s = Math.pow(maxS, i / 48);
-      const p = projectStrength(s, eng.solverMode, cal);
+      const p = projectStrength(s, diff.solverMode, cal);
       pts.push(`${xOf(s).toFixed(1)},${yOf(p.yVal).toFixed(1)}`);
     }
     const areaPts = `${xOf(1).toFixed(1)},${(Hv - padB).toFixed(1)} ${pts.join(' ')} ${xOf(maxS).toFixed(1)},${(Hv - padB).toFixed(1)}`;
@@ -1641,8 +1675,8 @@
       parts.push(`<polygon points="${px.toFixed(1)},${(py - 3.6).toFixed(1)} ${(px + 3.6).toFixed(1)},${py.toFixed(1)} ${px.toFixed(1)},${(py + 3.6).toFixed(1)} ${(px - 3.6).toFixed(1)},${py.toFixed(1)}" fill="#46c884" stroke="#13100d" stroke-width="0.8"/>`);
     }
 
-    const cur = projectStrength(eng.targetSims, eng.solverMode, cal);
-    const cx = xOf(eng.targetSims), cy = yOf(cur.yVal);
+    const cur = projectStrength(diff.targetSims, diff.solverMode, cal);
+    const cx = xOf(diff.targetSims), cy = yOf(cur.yVal);
     parts.push(`<line x1="${cx.toFixed(1)}" y1="${padT}" x2="${cx.toFixed(1)}" y2="${Hv - padB}" stroke="rgba(242,207,136,0.55)" stroke-dasharray="3 2" stroke-width="1"/>`);
     parts.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="5" fill="#f2cf88" stroke="#1a120a" stroke-width="1.6"/>`);
     elScalingSvg.innerHTML = parts.join('');
@@ -1655,41 +1689,92 @@
     for (const pr of cal.presets) {
       const st = projectStrength(pr.sims, pr.solver, cal);
       const btn = document.createElement('button');
+      btn.type = 'button';
       btn.className = 'preset-btn';
       btn.dataset.pid = pr.id;
       btn.title = `${pr.desc} (${fmtSims(pr.sims)})`;
       btn.innerHTML = `<div class="preset-name">${pr.name}</div><div class="preset-lv">${st.shortText}</div>`;
       btn.addEventListener('click', () => {
         const curEng = getUiEngine();
-        curEng.targetSims = pr.sims;
-        curEng.solverMode = pr.solver;
+        const diff = getUiDiffConfig(curEng);
+        diff.targetSims = pr.sims;
+        diff.solverMode = pr.solver;
         syncDifficultyUI();
       });
       elPresetGrid.appendChild(btn);
     }
   }
 
+  function syncAiSideSummaryUI() {
+    const inAi = isOfflineAiVsAi();
+    if (elDiffSideBar) {
+      elDiffSideBar.style.display = inAi ? 'grid' : 'none';
+    }
+    if (elDiffEngineBar) {
+      elDiffEngineBar.style.display = (HAS_MULTI_ENGINES && !inAi) ? 'grid' : 'none';
+    }
+    if (inAi) {
+      for (const s of [1, 2]) {
+        const engS = getEngineById(dualBotIds[s]);
+        const diffS = getSeatDiff(s, engS);
+        const projS = projectStrength(diffS.targetSims, diffS.solverMode, engS.cal);
+        const sideLbl = s === 1 ? CFG.p1Label : CFG.p2Label;
+        const eloStr = `~${projS.elo.toLocaleString()}`;
+        const btn = s === 1 ? elBtnDiffSide1 : elBtnDiffSide2;
+        if (btn) {
+          const isAct = (uiAiSide === s);
+          btn.classList.toggle('active', isAct);
+          btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+          const lblEl = btn.querySelector('.diff-side-lbl');
+          const eloEl = btn.querySelector('.diff-side-elo');
+          if (lblEl) lblEl.textContent = sideLbl;
+          if (eloEl) eloEl.textContent = eloStr;
+          btn.title = `Configure ${sideLbl} (${engS.label} · ${eloStr} Elo · ${fmtSims(diffS.targetSims)})`;
+        }
+        const roleEl = s === 1 ? elRoleP1 : elRoleP2;
+        const badgeEl = s === 1 ? elBadgeP1 : elBadgeP2;
+        if (roleEl) roleEl.textContent = `${sideLbl} · ${eloStr} Elo`;
+        if (badgeEl) badgeEl.title = `${engS.label} (${sideLbl}) · ${eloStr} Elo · ${fmtSims(diffS.targetSims)}`;
+      }
+    } else {
+      if (elRoleP1) elRoleP1.textContent = CFG.p1Role;
+      if (elRoleP2) elRoleP2.textContent = CFG.p2Role;
+      if (elBadgeP1) elBadgeP1.removeAttribute('title');
+      if (elBadgeP2) elBadgeP2.removeAttribute('title');
+    }
+  }
+
   function syncDifficultyUI() {
     const eng = getUiEngine();
+    const diff = getUiDiffConfig(eng);
     const cal = eng.cal;
-    const proj = projectStrength(eng.targetSims, eng.solverMode, cal);
-    elSimsSlider.value = String(simsToSlider(eng.targetSims, eng));
-    elSimsReadout.textContent = fmtSims(eng.targetSims);
+    const proj = projectStrength(diff.targetSims, diff.solverMode, cal);
+    if (isOfflineAiVsAi()) {
+      const sideLabel = uiAiSide === 1 ? CFG.p1Label : CFG.p2Label;
+      $('diffTitle').textContent = HAS_MULTI_ENGINES
+        ? `${sideLabel} · ${eng.label}`
+        : `${sideLabel} Bot Difficulty`;
+    } else {
+      $('diffTitle').textContent = `${eng.label} Difficulty`;
+    }
+    elSimsSlider.value = String(simsToSlider(diff.targetSims, eng));
+    elSimsReadout.textContent = fmtSims(diff.targetSims);
     elProjEg.textContent = proj.badgeText;
     elProjElo.textContent = `~${proj.elo.toLocaleString()} Elo`;
-    elProjEta.textContent = fmtEta(eng.targetSims, eng);
+    elProjEta.textContent = fmtEta(diff.targetSims, eng);
 
     let matched = null;
     for (const pr of cal.presets) {
-      if (pr.sims === eng.targetSims && pr.solver === eng.solverMode) matched = pr;
+      if (pr.sims === diff.targetSims && pr.solver === diff.solverMode) matched = pr;
     }
     elPresetTag.textContent = matched ? matched.name : 'Custom';
     elProjDesc.textContent = matched ? matched.desc : `Empirical projection · ${cal.scaleName}`;
     elPresetGrid.querySelectorAll('.preset-btn').forEach(b => b.classList.toggle('active', !!matched && b.dataset.pid === matched.id));
-    elSolverPills.querySelectorAll('.solver-pill').forEach(b => b.classList.toggle('active', Number(b.dataset.solver) === eng.solverMode));
+    elSolverPills.querySelectorAll('.solver-pill').forEach(b => b.classList.toggle('active', Number(b.dataset.solver) === diff.solverMode));
     if (elDiffEngineBar) {
       elDiffEngineBar.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.eid === eng.id));
     }
+    syncAiSideSummaryUI();
     renderScalingChart();
     if (onlineState.active && onlineCtrl && typeof onlineCtrl.onDifficultyChanged === 'function') {
       onlineCtrl.onDifficultyChanged();
@@ -1711,17 +1796,38 @@
     }
   }
 
+  function selectUiAiSide(side) {
+    uiAiSide = (side === 2) ? 2 : 1;
+    const eng = getEngineById(dualBotIds[uiAiSide]);
+    selectUiEngine(eng.id);
+    ensureEngineReady(eng).then(() => {
+      if (uiEngineId === eng.id) {
+        syncHwBadge(eng);
+        if (!searchActive && shouldAutoRefreshEval()) refreshMindRoot();
+      }
+    }).catch(() => {});
+  }
+
   function syncBotPickerUI() {
+    syncAiSideSummaryUI();
     if (!HAS_MULTI_ENGINES) return;
     const showOffline = !onlineState.active;
     if (elBotPickerSingle) elBotPickerSingle.style.display = (showOffline && gameMode !== 'aivsai') ? 'flex' : 'none';
     if (elBotPickerDual) elBotPickerDual.style.display = (showOffline && gameMode === 'aivsai') ? 'grid' : 'none';
-    if (elDiffEngineBar) elDiffEngineBar.style.display = 'grid';
     if (elBotSingleGroup) {
       elBotSingleGroup.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.eid === singleBotId));
     }
     if (elSelBotP1) elSelBotP1.value = dualBotIds[1];
     if (elSelBotP2) elSelBotP2.value = dualBotIds[2];
+  }
+
+  for (const [sideNum, btn] of [[1, elBtnDiffSide1], [2, elBtnDiffSide2]]) {
+    if (!btn) continue;
+    btn.addEventListener('click', () => {
+      if (!isOfflineAiVsAi() || uiAiSide === sideNum) return;
+      playSound('ui_click');
+      selectUiAiSide(sideNum);
+    });
   }
 
   if (HAS_MULTI_ENGINES) {
@@ -1761,6 +1867,7 @@
         if (onlineState.active) return;
         const chosen = getEngineById(sel.value);
         dualBotIds[sideNum] = chosen.id;
+        uiAiSide = sideNum;
         selectUiEngine(chosen.id);
         syncSeatsFromOfflineMode('aivsai');
         syncBotPickerUI();
@@ -1771,7 +1878,7 @@
           cancelSearch();
         }
         renderAll();
-        if (gameMode === 'aivsai' && !aiPaused && replayPly === null && !isMatchOver(stNow) && !searchActive) {
+        if (gameMode === 'aivsai' && replayPly === null && !isMatchOver(stNow) && !searchActive) {
           advanceTurn();
         }
       });
@@ -2225,7 +2332,11 @@
       delete elBtnSpecial.dataset.moveId;
     }
 
-    elBtnPauseAi.style.display = (!onlineState.active && gameMode === 'aivsai' && !matchOver && replayPly === null) ? 'inline-flex' : 'none';
+    const showOfflineAiCtrl = (!onlineState.active && gameMode === 'aivsai' && !matchOver && replayPly === null);
+    if (elBtnPlayAi) {
+      elBtnPlayAi.style.display = (showOfflineAiCtrl && aiAwaitingStart) ? 'inline-flex' : 'none';
+    }
+    elBtnPauseAi.style.display = (showOfflineAiCtrl && !aiAwaitingStart) ? 'inline-flex' : 'none';
     elBtnPauseAi.textContent = aiPaused ? 'Resume' : 'Pause';
 
     BOARD.render(st, {
@@ -2600,7 +2711,7 @@
       if (!opts.analyzeOnly && !onlineState.active && !isHumanTurn()) return null;
     } else {
       if (isMatchOver(st) || st.autoPass) return null;
-      if (!returnMove && (!isLocalBuiltinAi(st.turn) || (!onlineState.active && gameMode === 'aivsai' && aiPaused))) return null;
+      if (!returnMove && (!isLocalBuiltinAi(st.turn) || isOfflineAiHalted())) return null;
     }
 
     clearPendingTimers();
@@ -2647,9 +2758,10 @@
     };
 
     // 1. Check tactical/endgame solver first (skip Othello 25M sync endgame solver below 4000ms remaining!)
+    const diffCfg = getSearchDiffConfig(st.turn, eng, analyzeOnly);
     const skipSyncOthelloSolver = (GAME_ID === 'othello' && maxThinkMs < 4000);
-    if (eng.solverMode > 0 && !skipSyncOthelloSolver) {
-      const solv = BOARD.trySolver(eng.solverMode, st, () => evalBatchAuto(eng, 1), eng.W);
+    if (diffCfg.solverMode > 0 && !skipSyncOthelloSolver) {
+      const solv = BOARD.trySolver(diffCfg.solverMode, st, () => evalBatchAuto(eng, 1), eng.W);
       if (solv && solv.found && isLegalMove(st, solv.move)) {
         if (!isFairPlayLocked()) {
           elStatSolver.textContent = solv.label;
@@ -2687,7 +2799,7 @@
           renderAll();
           return solv.move;
         }
-        if (!onlineState.active && gameMode === 'aivsai' && aiPaused) { renderAll(); return null; }
+        if (isOfflineAiHalted()) { renderAll(); return null; }
         const cur = BOARD.getState();
         if (isMatchOver(cur) || cur.autoPass || !isLocalBuiltinAi(cur.turn)) { renderAll(); return null; }
         if (!commitMove(solv.move, 'local_ai')) {
@@ -2699,9 +2811,11 @@
     }
 
     // 2. Chunked 3-Wave Pipelined PUCT MCTS loop (Triple-Buffered Async PBO CPU<->GPU overlap!)
-    BOARD.prepareMctsReset(!eng.mctsTreeDirty, eng.W);
+    // Avoid leaking search visits between P1 and P2 when both offline AI seats share one WASM engine.
+    const sharedAiEngine = (!analyzeOnly && isOfflineAiVsAi() && dualBotIds[1] === dualBotIds[2]);
+    BOARD.prepareMctsReset(!eng.mctsTreeDirty && !sharedAiEngine, eng.W);
     eng.mctsTreeDirty = false;
-    const goal = analyzeOnly ? Math.min(Math.max(400, eng.targetSims), 4000) : Math.max(1, eng.targetSims);
+    const goal = analyzeOnly ? Math.min(Math.max(400, diffCfg.targetSims), 4000) : Math.max(1, diffCfg.targetSims);
     let usePipe = !!(isGpuHealthy(eng, true) && eng.gpu.supportsAsync && eng.W.wasm_mcts_select_batch_slot && goal > 8);
     const maxWaves = (usePipe && eng.gpu.waveSlots >= 2) ? eng.gpu.waveSlots : 2;
     let batchSz = isGpuHealthy(eng, true) ? Math.min(eng.cfg.gpuBatch || CFG.gpuBatch || 256, eng.gpu.maxB || 256) : 8;
@@ -2861,8 +2975,11 @@
         populateMindFromResult(res);
         updateTelemetry(res, st, sps, goal <= 1 ? '0-Ply Policy' : (usePipe ? `PUCT · ${maxWaves}-Wave PBO` : 'PUCT MCTS'), eng);
       }
+      const searchTag = analyzeOnly
+        ? `Hint (${eng.label})`
+        : (isOfflineAiVsAi() ? `${eng.label} (${sideLabel})` : eng.label);
       setStatus(
-        `${analyzeOnly ? `Hint (${eng.label})` : eng.label} · ${res.totalSims.toLocaleString()} / ${goal.toLocaleString()} sims (${Math.round(sps).toLocaleString()}/s)`,
+        `${searchTag} · ${res.totalSims.toLocaleString()} / ${goal.toLocaleString()} sims (${Math.round(sps).toLocaleString()}/s)`,
         true
       );
       if (getEffectiveShowMind()) renderAll();
@@ -2961,7 +3078,7 @@
       renderAll();
       return chosen;
     }
-    if (!onlineState.active && gameMode === 'aivsai' && aiPaused) { renderAll(); return null; }
+    if (isOfflineAiHalted()) { renderAll(); return null; }
     const curAfter = BOARD.getState();
     if (isMatchOver(curAfter) || curAfter.autoPass || !isLocalBuiltinAi(curAfter.turn)) { renderAll(); return null; }
     if (chosen === null || !commitMove(chosen, 'local_ai')) {
@@ -3206,8 +3323,13 @@
     // Othello forced auto-pass when a player has zero legal moves (offline only)
     if (st.autoPass) {
       const who = st.turn === 1 ? CFG.p1Label : CFG.p2Label;
-      if (gameMode === 'aivsai' && aiPaused) {
-        setStatus(`AI vs AI paused — ${who} forced pass.`, false);
+      if (isOfflineAiHalted()) {
+        setStatus(
+          aiAwaitingStart
+            ? `AI vs AI ready — configure each bot, then press Play (${who} forced pass).`
+            : `AI vs AI paused — ${who} forced pass.`,
+          false
+        );
         renderAll();
         return;
       }
@@ -3216,7 +3338,7 @@
       autoPassTimerId = setTimeout(() => {
         autoPassTimerId = null;
         if (ep !== turnEpoch || searchActive || onlineState.active) return;
-        if (gameMode === 'aivsai' && aiPaused) return;
+        if (isOfflineAiHalted()) return;
         const cur = BOARD.getState();
         if (!isMatchOver(cur) && cur.autoPass) commitMove(-1, 'autopass');
       }, 620);
@@ -3226,16 +3348,22 @@
     const sideLabel = st.turn === 1 ? CFG.p1Label : CFG.p2Label;
     if (isSideAi(st.turn)) {
       const nextEng = getEngineForSide(st.turn);
-      if (gameMode === 'aivsai' && aiPaused) {
-        setStatus(`AI vs AI paused — ${nextEng.label} (${sideLabel}) to move.`, false);
+      if (isOfflineAiHalted()) {
+        setStatus(
+          aiAwaitingStart
+            ? `AI vs AI ready — configure each bot, then press Play (${nextEng.label} · ${sideLabel} to move).`
+            : `AI vs AI paused — ${nextEng.label} (${sideLabel}) to move.`,
+          false
+        );
         renderAll();
+        if (aiAwaitingStart && getEffectiveShowMind()) refreshMindRoot();
       } else {
         setStatus(`${nextEng.label} (${sideLabel}) preparing next move…`, false);
         const ep = turnEpoch;
         turnTimerId = setTimeout(() => {
           turnTimerId = null;
           if (ep !== turnEpoch || searchActive || onlineState.active) return;
-          if (gameMode === 'aivsai' && aiPaused) return;
+          if (isOfflineAiHalted()) return;
           const cur = BOARD.getState();
           if (!isMatchOver(cur) && !cur.autoPass && isLocalBuiltinAi(cur.turn)) runSearch(false);
         }, gameMode === 'aivsai' ? 160 : 50);
@@ -3277,6 +3405,7 @@
     hintMoveId = null;
     mindMap = new Map();
     aiPaused = false;
+    aiAwaitingStart = (!onlineState.active && gameMode === 'aivsai');
     resetTelemetry();
     renderAll();
     advanceTurn();
@@ -3356,7 +3485,7 @@
     if (total === 0) return;
 
     cancelSearch();
-    if (!onlineState.active && gameMode === 'aivsai') aiPaused = true;
+    if (!onlineState.active && gameMode === 'aivsai' && !aiAwaitingStart) aiPaused = true;
     clearGameOverFlourish();
     BOARD.clearSelection?.();
     hintMoveId = null;
@@ -3444,7 +3573,7 @@
     if (!W || isOnlineLive() || moveHistory.length === 0) return;
     stopReplayPlayback();
     cancelSearch();
-    if (!onlineState.active && gameMode === 'aivsai') aiPaused = true;
+    if (!onlineState.active && gameMode === 'aivsai' && !aiAwaitingStart) aiPaused = true;
     clearGameOverFlourish();
     BOARD.clearSelection?.();
     replayPlaying = true;
@@ -3515,6 +3644,7 @@
     hintMoveId = null;
     mindMap = new Map();
     aiPaused = false;
+    aiAwaitingStart = false;
     lastMoveId = moveHistory.length ? moveHistory[moveHistory.length - 1].moveId : null;
     clearAllMctsCaches();
     resetTelemetry();
@@ -3638,7 +3768,7 @@
     moveHistory = parsed;
     clearAllMctsCaches();
     resetTelemetry();
-    if (gameMode === 'aivsai') aiPaused = true;
+    if (gameMode === 'aivsai' && !aiAwaitingStart) aiPaused = true;
     clearGameOverFlourish();
     hintMoveId = null;
     mindMap = new Map();
@@ -3929,6 +4059,15 @@
       manualFlip = false;
       syncSeatsFromOfflineMode(gameMode);
       aiPaused = false;
+      aiAwaitingStart = (gameMode === 'aivsai');
+      if (gameMode === 'aivsai') {
+        getSeatDiff(1);
+        getSeatDiff(2);
+        uiAiSide = 1;
+        selectUiEngine(dualBotIds[uiAiSide]);
+      } else {
+        selectUiEngine(singleBotId);
+      }
       stopReplayPlayback();
       cancelSearch();
       BOARD.clearSelection?.();
@@ -3996,8 +4135,22 @@
     runSearch(true, { analyzeOnly: onlineState.active || !isHumanTurn() });
   });
   elBtnPlayNow.addEventListener('click', () => { searchForceCommit = true; });
+  if (elBtnPlayAi) {
+    elBtnPlayAi.addEventListener('click', () => {
+      if (!W || onlineState.active || gameMode !== 'aivsai' || !aiAwaitingStart) return;
+      const wasFocused = (document.activeElement === elBtnPlayAi);
+      aiAwaitingStart = false;
+      aiPaused = false;
+      playSound('ui_click');
+      renderAll();
+      if (wasFocused && elBtnPauseAi && elBtnPauseAi.style.display !== 'none') {
+        elBtnPauseAi.focus();
+      }
+      advanceTurn();
+    });
+  }
   elBtnPauseAi.addEventListener('click', () => {
-    if (!W || onlineState.active) return;
+    if (!W || onlineState.active || aiAwaitingStart) return;
     aiPaused = !aiPaused;
     if (aiPaused) {
       cancelSearch();
@@ -4086,7 +4239,7 @@
 
   elSimsSlider.addEventListener('input', () => {
     const eng = getUiEngine();
-    eng.targetSims = sliderToSims(Number(elSimsSlider.value), eng);
+    getUiDiffConfig(eng).targetSims = sliderToSims(Number(elSimsSlider.value), eng);
     syncDifficultyUI();
   });
 
@@ -4096,14 +4249,14 @@
     const xRel = (e.clientX - rect.left) / rect.width;
     const padL = 32 / 340, padR = 10 / 340;
     const t = Math.max(0, Math.min(1, (xRel - padL) / (1 - padL - padR)));
-    eng.targetSims = sliderToSims(t * 1000, eng);
+    getUiDiffConfig(eng).targetSims = sliderToSims(t * 1000, eng);
     syncDifficultyUI();
   });
 
   elSolverPills.addEventListener('click', (e) => {
     const btn = e.target.closest('.solver-pill');
     if (!btn) return;
-    getUiEngine().solverMode = Number(btn.dataset.solver);
+    getUiDiffConfig().solverMode = Number(btn.dataset.solver);
     syncDifficultyUI();
   });
 
@@ -4296,6 +4449,9 @@
     } else if (wasActive) {
       detachToOffline();
       return;
+    }
+    if (!wasActive && onlineState.active) {
+      selectUiEngine(onlineBotId);
     }
     renderAll();
     if (wasActive && onlineState.active && !onlineState.matchEnded &&
@@ -4588,6 +4744,10 @@
     matchEndPresented = false;
     onlineState = createDefaultOnlineState();
     syncSeatsFromOfflineMode(gameMode);
+    if (gameMode === 'aivsai') {
+      aiAwaitingStart = true;
+      aiPaused = false;
+    }
 
     setElVisible(elOnlineMatchBar, false);
     setElVisible(elOnlineOfferBanner, false);
@@ -4603,6 +4763,7 @@
     if (elTabChat && elTabChat.classList.contains('active')) {
       activateSidebarTab('moves');
     }
+    selectUiEngine(gameMode === 'aivsai' ? dualBotIds[uiAiSide] : singleBotId);
     renderAll();
   }
 
@@ -4647,7 +4808,7 @@
     eng.targetSims = pr.sims;
     eng.solverMode = pr.solver;
     onlineBotId = eng.id;
-    selectUiEngine(eng.id);
+    if (!isOfflineAiVsAi()) selectUiEngine(eng.id);
     return getDifficultyInfo(eng.id);
   }
 
@@ -4681,7 +4842,7 @@
       setSelectedOnlineEngine: (id) => {
         const eng = getEngineById(id);
         onlineBotId = eng.id;
-        selectUiEngine(eng.id);
+        if (!isOfflineAiVsAi()) selectUiEngine(eng.id);
         ensureEngineReady(eng).then(() => { if (uiEngineId === eng.id) syncHwBadge(eng); }).catch(() => {});
         return eng.id;
       },

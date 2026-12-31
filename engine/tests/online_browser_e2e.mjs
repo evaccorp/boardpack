@@ -1200,26 +1200,49 @@ async function runSuiteA7Hex11DualBotAndGoSmoke(browser, srv) {
     assert.equal(botUi.singleBtns[0].active, true, 'HexODE S7 must be active default engine');
     assert.deepEqual(botUi.diffBtns, ['hexode', 'poincare']);
 
-    // Configure both engines to 1 eval so offline cross-engine AI-vs-AI & online cross-bot tests finish rapidly
+    // Configure both engines to 1 eval (Casual preset) so offline cross-engine AI-vs-AI & online cross-bot tests finish rapidly
     await host.eval(() => {
       for (const eid of ['hexode', 'poincare']) {
         const b = document.querySelector(`#diffEngineBar button[data-eid="${eid}"]`);
         if (b) b.click();
-        const inp = document.getElementById('inSims');
-        if (inp) {
-          inp.value = '1';
-          inp.dispatchEvent(new Event('change', { bubbles: true }));
-        }
+        const casual = document.querySelector('#presetGrid .preset-btn');
+        if (casual) casual.click();
       }
       document.querySelector('#diffEngineBar button[data-eid="hexode"]')?.click();
     });
 
-    // Switch to AI-vs-AI and pair HexODE S7 (Red) vs Poincaré H3 (Blue)
+    // Switch to AI-vs-AI: verify per-side Difficulty switcher replaces engine bar & supports mirror-match distinct Elos
     await host.click('#modeGroup button[data-mode="aivsai"]');
     await host.waitFor(() => {
       const wrap = document.getElementById('botPickerDual');
-      return wrap && getComputedStyle(wrap).display !== 'none';
-    }, 5000, 'dual AI-vs-AI bot picker visible');
+      const playBtn = document.getElementById('btnPlayAi');
+      const sideBar = document.getElementById('diffSideBar');
+      return wrap && getComputedStyle(wrap).display !== 'none' &&
+             playBtn && getComputedStyle(playBtn).display !== 'none' &&
+             sideBar && getComputedStyle(sideBar).display !== 'none';
+    }, 5000, 'dual AI-vs-AI bot picker, per-side Difficulty bar, and Play button visible');
+
+    // Test same-engine mirror match (HexODE S7 vs HexODE S7) with independent Elos for Red (P1) vs Blue (P2)
+    await host.click('#btnDiffSide2');
+    await host.eval(() => {
+      const presets = document.querySelectorAll('#presetGrid .preset-btn');
+      if (presets[2]) presets[2].click(); // Higher preset for Blue (P2)
+    });
+    const mirrorDiff = await host.eval(() => ({
+      engineBarHidden: getComputedStyle(document.getElementById('diffEngineBar')).display === 'none',
+      p1SideElo: document.querySelector('#btnDiffSide1 .diff-side-elo')?.textContent?.trim(),
+      p2SideElo: document.querySelector('#btnDiffSide2 .diff-side-elo')?.textContent?.trim(),
+      roleP1: document.getElementById('roleP1')?.textContent?.trim(),
+      roleP2: document.getElementById('roleP2')?.textContent?.trim(),
+      titleP2: document.getElementById('diffTitle')?.textContent?.trim(),
+    }));
+    assert.equal(mirrorDiff.engineBarHidden, true, 'Engine bar must yield to P1/P2 seat bar in offline AI-vs-AI');
+    assert.notEqual(mirrorDiff.p1SideElo, mirrorDiff.p2SideElo, 'Mirror-match P1 and P2 bots must hold independent Elos');
+    assert.ok(mirrorDiff.roleP1.includes(mirrorDiff.p1SideElo), `Score strip P1 role should show P1 Elo (${mirrorDiff.p1SideElo}), got ${mirrorDiff.roleP1}`);
+    assert.ok(mirrorDiff.roleP2.includes(mirrorDiff.p2SideElo), `Score strip P2 role should show P2 Elo (${mirrorDiff.p2SideElo}), got ${mirrorDiff.roleP2}`);
+    assert.match(mirrorDiff.titleP2, /Blue · HexODE S7/, `Difficulty title should show Blue · HexODE S7, got ${mirrorDiff.titleP2}`);
+
+    // Now pair HexODE S7 (Red) vs Poincaré H3 (Blue) and verify P2 switches automatically to Blue · Poincaré H3
     await host.eval(() => {
       const s1 = document.getElementById('selBotP1');
       const s2 = document.getElementById('selBotP2');
@@ -1231,15 +1254,46 @@ async function runSuiteA7Hex11DualBotAndGoSmoke(browser, srv) {
     const dualNames = await host.eval(() => ({
       p1: document.getElementById('nameP1')?.textContent?.trim(),
       p2: document.getElementById('nameP2')?.textContent?.trim(),
+      diffTitle: document.getElementById('diffTitle')?.textContent?.trim(),
+      side2Pressed: document.getElementById('btnDiffSide2')?.getAttribute('aria-pressed'),
     }));
     assert.equal(dualNames.p1, 'HexODE S7', 'P1 AI-vs-AI scoreboard label must show HexODE S7');
     assert.equal(dualNames.p2, 'Poincaré H3', 'P2 AI-vs-AI scoreboard label must show Poincaré H3');
+    assert.match(dualNames.diffTitle, /Blue · Poincaré H3/, `Changing P2 bot should focus Blue Difficulty, got ${dualNames.diffTitle}`);
+    assert.equal(dualNames.side2Pressed, 'true', 'P2 side button should be active after changing P2 bot');
 
-    // Let HexODE S7 play Ply 1 and lazy-loaded Poincaré H3 boot & play Ply 2
+    // Verify offline AI-vs-AI holds at Ply 0 until user clicks Play (even after changing bot dropdowns)
+    await sleep(350);
+    const aiWaitState = await host.eval(() => ({
+      ply: document.getElementById('plyCount')?.textContent || '',
+      playVis: getComputedStyle(document.getElementById('btnPlayAi')).display !== 'none',
+      pauseVis: getComputedStyle(document.getElementById('btnPauseAi')).display !== 'none',
+      status: document.getElementById('statusMsg')?.textContent || '',
+    }));
+    assert.ok(aiWaitState.ply.includes('Ply 0'), `Offline AI-vs-AI must wait at Ply 0 before Play, got ${aiWaitState.ply}`);
+    assert.equal(aiWaitState.playVis, true, 'Offline AI-vs-AI Play button must remain visible while configuring bots');
+    assert.equal(aiWaitState.pauseVis, false, 'Pause button must stay hidden before Play is clicked');
+    assert.match(aiWaitState.status, /press Play/i, `Status should prompt user to press Play, got: ${aiWaitState.status}`);
+
+    // Click Play to start AI-vs-AI, then let HexODE S7 play Ply 1 and lazy-loaded Poincaré H3 boot & play Ply 2
+    await host.click('#btnPlayAi');
+    await host.waitFor(() => {
+      const playVis = getComputedStyle(document.getElementById('btnPlayAi')).display !== 'none';
+      const pauseVis = getComputedStyle(document.getElementById('btnPauseAi')).display !== 'none';
+      return !playVis && pauseVis;
+    }, 5000, 'Play button switches to Pause after starting AI-vs-AI');
     await host.waitFor(() => {
       const m = (document.getElementById('plyCount')?.textContent || '').match(/Ply (\d+)/);
       return m && Number(m[1]) >= 2;
     }, 15000, 'HexODE S7 vs Poincaré H3 AI-vs-AI reaches Ply 2');
+
+    // New Game while in AI-vs-AI must reset to Ply 0 and again wait for Play
+    await host.click('#btnNew');
+    await host.waitFor(() => (document.getElementById('plyCount')?.textContent || '').includes('Ply 0') &&
+      getComputedStyle(document.getElementById('btnPlayAi')).display !== 'none', 5000, 'New Game in AI-vs-AI returns to Play gate');
+    await sleep(300);
+    const plyAfterNew = await host.eval(() => document.getElementById('plyCount')?.textContent || '');
+    assert.ok(plyAfterNew.includes('Ply 0'), `New Game in AI-vs-AI must hold at Ply 0 until Play, got ${plyAfterNew}`);
 
     // Return to Play Red and reset board before online tests
     await host.click('#modeGroup button[data-mode="p1"]');
@@ -1363,11 +1417,59 @@ async function runSuiteA7Hex11DualBotAndGoSmoke(browser, srv) {
     await guest.click('#btnOnlineLeave');
     await host.click('#btnOnlineLeave');
 
-    // 4. Smoke-boot Go 9x9 and Go 19x19 (verify clean WASM/UI boot, toolbar present, 0 errors)
-    for (const file of ['go9_poincare32k.html', 'go19_poincare256k.html']) {
-      await guest.goto(`${srv.baseUrl}/${file}`);
-      await guest.waitFor(() => Boolean(document.getElementById('goRuleCn') && document.getElementById('goBtnTerr')), 10000, `${file} boot`);
-    }
+    // 4. Smoke-boot Go 9x9 (including single-engine AI-vs-AI Play gate & independent per-seat Elos) and Go 19x19
+    await guest.goto(`${srv.baseUrl}/go9_poincare32k.html`);
+    await guest.waitFor(() => Boolean(document.getElementById('goRuleCn') && document.getElementById('goBtnTerr')), 10000, 'go9_poincare32k.html boot');
+    await guest.click('#modeGroup button[data-mode="aivsai"]');
+    await guest.waitFor(() => getComputedStyle(document.getElementById('btnPlayAi')).display !== 'none' &&
+      getComputedStyle(document.getElementById('diffSideBar')).display !== 'none', 5000, 'go9 AI-vs-AI Play button and per-side Difficulty bar visible');
+
+    // Configure Black (P1) to Casual (1 eval) and White (P2) to Amateur (16 sims) and verify independent Elos!
+    await guest.click('#btnDiffSide1');
+    await guest.eval(() => {
+      const presets = document.querySelectorAll('#presetGrid .preset-btn');
+      if (presets[0]) presets[0].click();
+    });
+    await guest.click('#btnDiffSide2');
+    await guest.eval(() => {
+      const presets = document.querySelectorAll('#presetGrid .preset-btn');
+      if (presets[1]) presets[1].click();
+    });
+    const go9SideCheck = await guest.eval(() => {
+      const p2Sims = document.getElementById('simsReadout')?.textContent?.trim();
+      const p1SideElo = document.querySelector('#btnDiffSide1 .diff-side-elo')?.textContent?.trim();
+      const p2SideElo = document.querySelector('#btnDiffSide2 .diff-side-elo')?.textContent?.trim();
+      const roleP1 = document.getElementById('roleP1')?.textContent?.trim();
+      const roleP2 = document.getElementById('roleP2')?.textContent?.trim();
+      document.getElementById('btnDiffSide1').click();
+      const p1Sims = document.getElementById('simsReadout')?.textContent?.trim();
+      return { p1Sims, p2Sims, p1SideElo, p2SideElo, roleP1, roleP2 };
+    });
+    assert.notEqual(go9SideCheck.p1Sims, go9SideCheck.p2Sims, `Go9 P1 (${go9SideCheck.p1Sims}) and P2 (${go9SideCheck.p2Sims}) must retain separate sim budgets`);
+    assert.notEqual(go9SideCheck.p1SideElo, go9SideCheck.p2SideElo, `Go9 P1 (${go9SideCheck.p1SideElo}) and P2 (${go9SideCheck.p2SideElo}) must display distinct Elos`);
+    assert.ok(go9SideCheck.roleP1.includes(go9SideCheck.p1SideElo), `Go9 P1 score role must show P1 Elo, got ${go9SideCheck.roleP1}`);
+    assert.ok(go9SideCheck.roleP2.includes(go9SideCheck.p2SideElo), `Go9 P2 score role must show P2 Elo, got ${go9SideCheck.roleP2}`);
+
+    await sleep(300);
+    const go9PrePlay = await guest.eval(() => document.getElementById('plyCount')?.textContent || '');
+    assert.ok(go9PrePlay.includes('Ply 0'), `Single-engine Go9 AI-vs-AI must hold at Ply 0 until Play, got ${go9PrePlay}`);
+    await guest.click('#btnPlayAi');
+    await guest.waitFor(() => {
+      const m = (document.getElementById('plyCount')?.textContent || '').match(/Ply (\d+)/);
+      return m && Number(m[1]) >= 2;
+    }, 15000, 'go9 AI-vs-AI plays both P1 and P2 turns after clicking Play');
+
+    // Leaving AI-vs-AI hides per-side bar and restores normal role labels
+    await guest.click('#modeGroup button[data-mode="p1"]');
+    const go9AfterLeave = await guest.eval(() => ({
+      sideBarHidden: getComputedStyle(document.getElementById('diffSideBar')).display === 'none',
+      roleP1: document.getElementById('roleP1')?.textContent?.trim(),
+    }));
+    assert.equal(go9AfterLeave.sideBarHidden, true, 'Per-side Difficulty bar must hide outside AI-vs-AI');
+    assert.equal(go9AfterLeave.roleP1, 'Black · Prisoners', `Role label must restore outside AI-vs-AI, got ${go9AfterLeave.roleP1}`);
+
+    await guest.goto(`${srv.baseUrl}/go19_poincare256k.html`);
+    await guest.waitFor(() => Boolean(document.getElementById('goRuleCn') && document.getElementById('goBtnTerr')), 10000, 'go19_poincare256k.html boot');
 
     host.assertClean('Suite A7 Hex11 Dual-Bot');
     guest.assertClean('Suite A7 Hex11 Dual-Bot & Go Smoke');

@@ -119,9 +119,10 @@
           <span id="statusMsg">Unpacking neural weights &amp; shaders…</span>
         </div>
         <div class="status-right">
-          <button id="btnSpecial" class="btn compact" style="display:none;"></button>
-          <button id="btnPlayNow" class="btn compact primary" style="display:none;">Play Now</button>
-          <button id="btnPauseAi" class="btn compact" style="display:none;">Pause</button>
+          <button type="button" id="btnSpecial" class="btn compact" style="display:none;"></button>
+          <button type="button" id="btnPlayNow" class="btn compact primary" style="display:none;">Play Now</button>
+          <button type="button" id="btnPlayAi" class="btn compact primary" style="display:none;" title="Start AI vs AI match"><span aria-hidden="true">▶&#xFE0E;</span><span>Play</span></button>
+          <button type="button" id="btnPauseAi" class="btn compact" style="display:none;">Pause</button>
         </div>
         <div id="thinkProgress" class="think-progress"></div>
       </div>
@@ -204,6 +205,10 @@
           <div class="card-tag" id="presetTag">—</div>
         </div>
         <div id="diffEngineBar" class="seg-group compact" style="display:none;"></div>
+        <div id="diffSideBar" class="seg-group compact diff-side-bar" role="group" aria-label="Select AI player to configure" style="display:none;">
+          <button type="button" class="seg-btn active" id="btnDiffSide1" data-side="1" aria-pressed="true"><span id="diffSideDot1" class="mini-disc diff-side-dot" aria-hidden="true"></span><span class="diff-side-lbl">P1</span><span class="diff-side-elo"></span></button>
+          <button type="button" class="seg-btn" id="btnDiffSide2" data-side="2" aria-pressed="false"><span id="diffSideDot2" class="mini-disc diff-side-dot" aria-hidden="true"></span><span class="diff-side-lbl">P2</span><span class="diff-side-elo"></span></button>
+        </div>
 
         <div class="preset-grid" id="presetGrid"></div>
 
