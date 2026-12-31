@@ -2450,4 +2450,52 @@ await runTest('28. External Bridge Bot forwards Draw/Takeback to human UI (no au
   assert.equal(Online.shouldAutoDeclineOffer('worker_bot'), true, 'Worker Bot seat must auto-decline Draw/Takeback');
 });
 
+// -----------------------------------------------------------------------------
+// 29. Bridge Ready Auto-Switch Transitions & CLI Command Hint Polish
+// -----------------------------------------------------------------------------
+await runTest('29. Bridge Ready modal auto-advances Host to Invite, auto-closes Guest/live Host, and keeps manually reopened modal open', () => {
+  // Host waiting for bridge before guest joins -> auto-switch to Share Invite Link!
+  assert.equal(
+    Online.decideBridgeReadyModalAction({ modalOpen: true, autoAdvanceOnReady: true, isHost: true, hasGuest: false }),
+    'open_invite'
+  );
+  // Host waiting for bridge when guest already joined -> close modal straight to board / Start Match!
+  assert.equal(
+    Online.decideBridgeReadyModalAction({ modalOpen: true, autoAdvanceOnReady: true, isHost: true, hasGuest: true }),
+    'close'
+  );
+  // Guest waiting for bridge -> close modal straight to board!
+  assert.equal(
+    Online.decideBridgeReadyModalAction({ modalOpen: true, autoAdvanceOnReady: true, isHost: false, hasGuest: false }),
+    'close'
+  );
+  // User reopened Bridge modal when already connected (autoAdvanceOnReady=false) -> keep open!
+  assert.equal(
+    Online.decideBridgeReadyModalAction({ modalOpen: true, autoAdvanceOnReady: false, isHost: true, hasGuest: false }),
+    'keep_open'
+  );
+  // Modal not open -> keep_open (no-op)
+  assert.equal(
+    Online.decideBridgeReadyModalAction({ modalOpen: false, autoAdvanceOnReady: true, isHost: true, hasGuest: false }),
+    'keep_open'
+  );
+
+  // Game-specific engine hints & clean <your-engine> CLI placeholder
+  assert.match(Online.getBridgeEngineHint('chess'), /stockfish/i);
+  assert.match(Online.getBridgeEngineHint('go9'), /katago/i);
+  assert.match(Online.getBridgeEngineHint('othello'), /edax/i);
+  const runner = new Online.ExternalBridgeBotRunner({ gameId: 'othello', port: 45123, secret: 'a'.repeat(32) });
+  const cmd = runner.getCliCommand('local_ws');
+  assert.match(cmd, /^bp_bot_bridge --pair bplocal1_\S+ --protocol othello-gtp --cmd "<your-engine>"$/);
+  runner.destroy();
+
+  // Built-in engine UI visibility policy (hide Difficulty card, Engine tab & Backend pill ONLY for online spectators & bridge_bot)
+  assert.equal(Online.shouldHideBuiltinEngineUi({ active: false, role: 'offline', localController: 'human' }), false);
+  assert.equal(Online.shouldHideBuiltinEngineUi({ active: true, role: 'player', localController: 'human' }), false);
+  assert.equal(Online.shouldHideBuiltinEngineUi({ active: true, role: 'player', localController: 'builtin_ai' }), false);
+  assert.equal(Online.shouldHideBuiltinEngineUi({ active: true, role: 'player', localController: 'worker_bot' }), false);
+  assert.equal(Online.shouldHideBuiltinEngineUi({ active: true, role: 'player', localController: 'bridge_bot' }), true);
+  assert.equal(Online.shouldHideBuiltinEngineUi({ active: true, role: 'spectator', localController: 'human' }), true);
+});
+
 console.log(`\nAll ${passed} online security, privacy & protocol test suites PASSED.`);

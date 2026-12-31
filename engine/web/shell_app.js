@@ -127,6 +127,7 @@
   const elChatChanBar = $('chatChanBar'), elBtnChatMute = $('btnChatMute');
   const elChatMessages = $('chatMessages'), elChatForm = $('chatForm'), elChatInput = $('chatInput'), elBtnChatSend = $('btnChatSend');
   const elSidebar = document.querySelector('.sidebar');
+  const elAppShell = document.querySelector('.app-shell');
   const elModalMount = $('bpOnlineModalMount');
   const elModeGroup = $('modeGroup'), elBtnNew = $('btnNew'), elBtnRematch = $('btnRematch');
   const elGoRematchStatus = $('goRematchStatus'), elGoPrimaryActions = $('goPrimaryActions');
@@ -446,6 +447,12 @@
       onlineState.role === 'player' &&
       seats[onlineState.mySeat]?.kind === 'human'
     );
+  }
+  function shouldHideBuiltinEngineUI() {
+    if (!onlineState.active) return false;
+    if (onlineState.role === 'spectator') return true;
+    if (onlineState.role === 'player' && seats[onlineState.mySeat]?.kind === 'bridge_bot') return true;
+    return false;
   }
   function getEffectiveShowMind() {
     return !!(showMind && !isFairPlayLocked());
@@ -2236,7 +2243,9 @@
     const effShowMind = getEffectiveShowMind();
 
     elNameP1.textContent = seats[1].label;
+    elNameP1.title = seats[1].label;
     elNameP2.textContent = seats[2].label;
+    elNameP2.title = seats[2].label;
     elScoreP1.textContent = String(st.p1Score);
     elScoreP2.textContent = String(st.p2Score);
     elMetaTag.textContent = st.metaTag;
@@ -2247,11 +2256,13 @@
       if (onlineState.hasExplicitSeats) {
         if (elSeatBadgeP1) {
           elSeatBadgeP1.textContent = seats[1].badge || '';
-          setElVisible(elSeatBadgeP1, !!seats[1].badge, 'inline-flex');
+          elSeatBadgeP1.title = seats[1].badge || '';
+          setElVisible(elSeatBadgeP1, !!seats[1].badge, 'inline-block');
         }
         if (elSeatBadgeP2) {
           elSeatBadgeP2.textContent = seats[2].badge || '';
-          setElVisible(elSeatBadgeP2, !!seats[2].badge, 'inline-flex');
+          elSeatBadgeP2.title = seats[2].badge || '';
+          setElVisible(elSeatBadgeP2, !!seats[2].badge, 'inline-block');
         }
       }
       if (onlineState.hasExplicitSpectatorCount && elSpectatorPill) {
@@ -2266,6 +2277,12 @@
       setElVisible(elSpectatorPill, false);
       if (elBtnOnline) elBtnOnline.classList.remove('live');
       if (elSidebar) elSidebar.classList.remove('online-active');
+    }
+    const hideBuiltinEngine = shouldHideBuiltinEngineUI();
+    if (elAppShell) elAppShell.classList.toggle('online-hide-builtin-engine', hideBuiltinEngine);
+    if (hideBuiltinEngine && elTabEngine && elTabEngine.classList.contains('active')) {
+      const chatTabVisible = Boolean(elTabBtnChat && elTabBtnChat.style.display !== 'none');
+      activateSidebarTab(chatTabVisible ? 'chat' : 'moves');
     }
     syncGameOverRematchUI();
 
@@ -3984,8 +4001,13 @@
   });
 
   function activateSidebarTab(tabName) {
-    const btn = document.querySelector(`.tab-btn[data-tab="${tabName}"]`);
-    const pane = $('tab-' + tabName);
+    let targetTab = tabName;
+    if (targetTab === 'engine' && shouldHideBuiltinEngineUI()) {
+      const chatTabVisible = Boolean(elTabBtnChat && elTabBtnChat.style.display !== 'none');
+      targetTab = chatTabVisible ? 'chat' : 'moves';
+    }
+    const btn = document.querySelector(`.tab-btn[data-tab="${targetTab}"]`);
+    const pane = $('tab-' + targetTab);
     if (!btn || !pane) return;
     document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
     document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
@@ -4454,6 +4476,7 @@
     }
     if (!wasActive && onlineState.active) {
       selectUiEngine(onlineBotId);
+      activateSidebarTab('chat');
     }
     renderAll();
     if (wasActive && onlineState.active && !onlineState.matchEnded &&
@@ -4761,9 +4784,10 @@
     setElVisible(elTabBtnChat, false);
     setElVisible(elChatUnreadBadge, false);
     setElVisible(elOnlineChatUnreadBadge, false);
+    if (elAppShell) elAppShell.classList.remove('online-hide-builtin-engine');
 
     if (elTabChat && elTabChat.classList.contains('active')) {
-      activateSidebarTab('moves');
+      activateSidebarTab('engine');
     }
     selectUiEngine(gameMode === 'aivsai' ? dualBotIds[uiAiSide] : singleBotId);
     renderAll();
@@ -4814,8 +4838,9 @@
     return getDifficultyInfo(eng.id);
   }
 
-  function openChatTab() {
+  function openChatTab(opts = null) {
     activateSidebarTab('chat');
+    if (opts && opts.silent) return;
     const card = elTabBtnChat?.closest?.('.card');
     if (card && typeof card.scrollIntoView === 'function') {
       try { card.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (_) {}

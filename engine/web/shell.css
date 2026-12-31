@@ -316,8 +316,8 @@ body.atmo-connect4 {
 .player-badge {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 5px 9px;
+  gap: 8px;
+  padding: 5px 8px;
   border-radius: 11px;
   border: 1px solid transparent;
   transition: all 0.25s ease;
@@ -354,39 +354,44 @@ body.atmo-connect4 {
   box-shadow: inset 0 1px 2px rgba(220,235,255,0.4), 0 3px 6px rgba(0,0,0,0.55);
 }
 
-.player-meta { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; }
-.player-name-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
-.player-badge.right .player-name-row { flex-direction: row-reverse; }
+.player-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.player-name-row { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; max-width: 100%; }
+.player-badge.right .player-name-row { align-items: flex-end; }
 .player-name {
-  font-size: 0.78rem;
+  font-size: 0.79rem;
   font-weight: 600;
   color: var(--cream);
   letter-spacing: 0.02em;
+  line-height: 1.2;
+  max-width: 100%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .seat-sub-badge {
   font-family: var(--mono);
-  font-size: 0.59rem;
+  font-size: 0.58rem;
   font-weight: 600;
-  line-height: 1.2;
-  padding: 1px 5px;
+  line-height: 1.25;
+  padding: 1px 6px;
   border-radius: 999px;
   background: rgba(223, 182, 107, 0.14);
   border: 1px solid rgba(223, 182, 107, 0.34);
   color: var(--gold-bright);
+  max-width: 100%;
   white-space: nowrap;
-  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
 }
-.player-role { font-size: 0.67rem; color: var(--cream-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.player-role { font-size: 0.66rem; line-height: 1.15; color: var(--cream-muted); max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .player-clock {
   font-family: var(--mono);
-  font-size: 0.82rem;
+  font-size: 0.78rem;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
-  padding: 4px 8px;
+  padding: 3px 7px;
   border-radius: 8px;
   background: rgba(12, 9, 7, 0.68);
   border: 1px solid rgba(214, 174, 104, 0.24);
@@ -2599,6 +2604,12 @@ dialog.bp-import-dialog[open] {
 }
 
 /* Fair Play Engine Tab Lock */
+.app-shell.online-hide-builtin-engine .sidebar-card-difficulty,
+.app-shell.online-hide-builtin-engine .tab-btn[data-tab="engine"],
+.app-shell.online-hide-builtin-engine #tab-engine,
+.app-shell.online-hide-builtin-engine #btnBackend {
+  display: none !important;
+}
 #tab-engine.fair-locked .stat-grid,
 #tab-engine.fair-locked .pv-strip,
 #tab-engine.fair-locked .fusion-strip,
@@ -2905,6 +2916,9 @@ dialog.bp-import-dialog[open] {
   body { padding: 10px 10px 20px; }
   .preset-grid { grid-template-columns: repeat(2, 1fr); }
   .score-strip { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding: 8px 10px; gap: 6px; }
+  .player-badge { gap: 6px; padding: 4px 6px; }
+  .mini-disc { width: 22px; height: 22px; }
+  .player-score { font-size: 1.32rem; }
   .eval-center { grid-column: 1 / -1; order: 3; width: 100%; min-width: 0; }
   .eval-bar-track { width: 100%; max-width: 240px; }
   .gameover-card { width: 92%; padding: 14px 16px; }

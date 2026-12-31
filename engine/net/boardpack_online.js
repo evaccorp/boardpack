@@ -255,6 +255,29 @@
     return localController === 'builtin_ai' || localController === 'worker_bot';
   }
 
+  function getBridgeEngineHint(gameId) {
+    const g = String(gameId || '').toLowerCase();
+    if (g === 'chess') return 'stockfish or lc0';
+    if (g === 'go9' || g === 'go13' || g === 'go19') return 'katago gtp or gnugo --mode gtp';
+    if (g === 'othello') return 'edax or python my_bot.py';
+    if (g === 'hex9' || g === 'hex11') return 'mohex or python my_hex_bot.py';
+    if (g === 'tak') return 'topaz or python my_tak_bot.py';
+    return 'python my_bot.py';
+  }
+
+  function decideBridgeReadyModalAction({ modalOpen, autoAdvanceOnReady, isHost, hasGuest } = {}) {
+    if (!modalOpen || !autoAdvanceOnReady) return 'keep_open';
+    if (isHost && !hasGuest) return 'open_invite';
+    return 'close';
+  }
+
+  function shouldHideBuiltinEngineUi({ active, role, localController } = {}) {
+    if (!active) return false;
+    if (role === 'spectator') return true;
+    if (role === 'player' && localController === 'bridge_bot') return true;
+    return false;
+  }
+
   function isValidStateHashHex(s) {
     return typeof s === 'string' && /^[0-9a-f]{16}$/.test(s);
   }
@@ -5307,9 +5330,9 @@
       const proto = this.getSuggestedProtocol();
       const tok = m === 'iroh' ? this.getIrohPairingToken() : this.getLocalPairingToken();
       if (!tok) {
-        return `bp_bot_bridge --listen --port ${this.port} --game ${this.gameId} --protocol ${proto} --cmd "<your-bot>"`;
+        return `bp_bot_bridge --listen --port ${this.port} --game ${this.gameId} --protocol ${proto} --cmd "<your-engine>"`;
       }
-      return `bp_bot_bridge --pair ${tok} --protocol ${proto} --cmd "<your-bot>"`;
+      return `bp_bot_bridge --pair ${tok} --protocol ${proto} --cmd "<your-engine>"`;
     }
 
     setIrohEndpointInfo({ endpointId, relayUrl, enablePkarr } = {}) {
@@ -6025,6 +6048,16 @@
 .bp-onl-err{color:#ff8e88;font-size:.78rem;min-height:1em}
 .bp-onl-badge-ok{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;background:rgba(70,200,132,.18);border:1px solid rgba(70,200,132,.55);color:#8df0b8;font-size:.73rem;font-weight:700}
 .bp-onl-badge-warn{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;background:rgba(235,155,60,.2);border:1px solid rgba(235,155,60,.65);color:#ffd28a;font-size:.73rem;font-weight:700}
+.bp-onl-codebox{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.77rem;line-height:1.46;background:rgba(0,0,0,.44);border:1px solid rgba(223,182,107,.32);border-radius:9px;padding:10px 12px;color:#f7dc9c;white-space:pre-wrap;word-break:break-all;user-select:all;margin:0;max-height:124px;overflow-y:auto}
+.bp-onl-actions-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.bp-onl-hint{font-size:.75rem;color:#b9aa96;line-height:1.42}
+.bp-onl-details{border:1px solid rgba(223,182,107,.22);border-radius:10px;background:rgba(0,0,0,.22);overflow:hidden}
+.bp-onl-details summary{list-style:none;cursor:pointer;padding:8px 12px;font-size:.77rem;font-weight:600;color:#d8c8b0;display:flex;align-items:center;gap:6px;user-select:none}
+.bp-onl-details summary::-webkit-details-marker{display:none}
+.bp-onl-details summary::before{content:'▸';color:#dfb66b;font-size:.78rem;transition:transform .15s ease;display:inline-block}
+.bp-onl-details[open] summary::before{transform:rotate(90deg)}
+.bp-onl-details summary:hover{color:#fff5e0;background:rgba(223,182,107,.08)}
+.bp-onl-details-body{padding:9px 12px 11px;display:flex;flex-direction:column;gap:8px;border-top:1px solid rgba(223,182,107,.14)}
 `;
 
   function injectCompanionStyles() {
@@ -6722,13 +6755,15 @@
       if (dom.seatBadgeP1) {
         const b1 = seatBadgeInfoFor(1);
         dom.seatBadgeP1.textContent = b1.text;
-        dom.seatBadgeP1.style.display = b1.text ? 'inline-flex' : 'none';
+        dom.seatBadgeP1.title = b1.text;
+        dom.seatBadgeP1.style.display = b1.text ? 'inline-block' : 'none';
         dom.seatBadgeP1.classList.toggle('offline', b1.offline);
       }
       if (dom.seatBadgeP2) {
         const b2 = seatBadgeInfoFor(2);
         dom.seatBadgeP2.textContent = b2.text;
-        dom.seatBadgeP2.style.display = b2.text ? 'inline-flex' : 'none';
+        dom.seatBadgeP2.title = b2.text;
+        dom.seatBadgeP2.style.display = b2.text ? 'inline-block' : 'none';
         dom.seatBadgeP2.classList.toggle('offline', b2.offline);
       }
 
@@ -8276,7 +8311,7 @@
         bb.dataset.inviteBridgeBadge = '1';
         bb.className = bridgeRunner.connected ? 'bp-onl-badge-ok' : 'bp-onl-badge-warn';
         bb.textContent = bridgeRunner.connected
-          ? `Bridge Ready: ${bridgeRunner.engineName} ✓`
+          ? `⚡ Bridge Ready: ${bridgeRunner.engineName} ✓`
           : 'Waiting for External Bridge…';
         badgeRow.appendChild(bb);
       }
@@ -8382,10 +8417,11 @@
       if (!bridgeRunner || localController !== 'bridge_bot') return;
       const isHost = Boolean(hostEngine);
       const { dlg, body, foot } = createModalShell(
-        'External Bridge Bot · Strict Mode',
-        'Connect Local Engine (UCI / GTP / TEI / NDJSON)'
+        'External Bridge Bot',
+        'Connect Local Engine'
       );
       dlg.dataset.bpModal = 'bridge';
+      dlg.dataset.autoAdvanceOnReady = bridgeRunner.connected ? '0' : '1';
 
       const statusRow = document.createElement('div');
       statusRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;';
@@ -8410,12 +8446,12 @@
       tabWs.type = 'button';
       tabWs.className = 'bp-onl-tab';
       tabWs.dataset.bridgeMode = 'local_ws';
-      tabWs.textContent = 'Local WebSocket (Default)';
+      tabWs.textContent = 'Local WebSocket (Fastest)';
       const tabIroh = document.createElement('button');
       tabIroh.type = 'button';
       tabIroh.className = 'bp-onl-tab';
       tabIroh.dataset.bridgeMode = 'iroh';
-      tabIroh.textContent = 'Encrypted iroh QUIC (Safari / Remote)';
+      tabIroh.textContent = 'Encrypted iroh (Safari / Remote)';
       modeTabs.appendChild(tabWs);
       modeTabs.appendChild(tabIroh);
       body.appendChild(modeTabs);
@@ -8428,18 +8464,33 @@
       formErr.className = 'bp-onl-err';
       body.appendChild(formErr);
 
-      const copyWithFeedback = async (txt, inputEl, btn, okLabel) => {
+      const copyWithFeedback = async (txt, selectEl, btn, okLabel) => {
         const orig = btn.textContent;
+        let copied = false;
         try {
-          await navigator.clipboard.writeText(txt);
-          btn.textContent = okLabel;
-        } catch (_) {
-          if (inputEl && typeof inputEl.select === 'function') {
-            inputEl.select();
-            try { document.execCommand?.('copy'); } catch (__) {}
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(txt);
+            copied = true;
           }
-          btn.textContent = okLabel;
+        } catch (_) {}
+        if (!copied) {
+          try {
+            if (selectEl && typeof selectEl.select === 'function') {
+              selectEl.select();
+              copied = Boolean(document.execCommand?.('copy'));
+            } else {
+              const ta = document.createElement('textarea');
+              ta.value = txt;
+              ta.setAttribute('readonly', '');
+              ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+              document.body.appendChild(ta);
+              ta.select();
+              copied = Boolean(document.execCommand?.('copy'));
+              ta.remove();
+            }
+          } catch (_) {}
         }
+        btn.textContent = copied ? okLabel : 'Select & Copy';
         setTimeout(() => { if (btn.isConnected) btn.textContent = orig; }, 1600);
       };
 
@@ -8448,7 +8499,7 @@
         if (bridgeRunner.connected) {
           statusBadge.className = 'bp-onl-badge-ok';
           const protoPart = bridgeRunner.protocol ? ` (${bridgeRunner.protocol})` : '';
-          statusBadge.textContent = `Bridge Ready: ${bridgeRunner.engineName}${protoPart} ✓`;
+          statusBadge.textContent = `⚡ Bridge Ready: ${bridgeRunner.engineName}${protoPart} ✓`;
         } else if (bridgeRunner.status === 'disconnected') {
           statusBadge.className = 'bp-onl-badge-warn';
           statusBadge.textContent = 'Bridge disconnected — reconnect with token';
@@ -8472,15 +8523,110 @@
         tabWs.classList.toggle('active', mode === 'local_ws');
         tabIroh.classList.toggle('active', mode === 'iroh');
 
-        if (mode === 'local_ws') {
-          const tip = document.createElement('div');
-          tip.className = 'bp-onl-notice';
-          tip.textContent = 'Zero-relay loopback pairing over ws://127.0.0.1. Run bp_bot_bridge with the token below, or paste the URL printed by bp_bot_bridge --listen.';
-          pane.appendChild(tip);
+        if (mode === 'iroh' && !isValidHex32(bridgeRunner.secret)) {
+          bridgeRunner.regenerateSecret();
+        }
 
-          // Editable ephemeral port + Apply / Regenerate
-          const portRow = document.createElement('div');
-          portRow.className = 'bp-onl-row';
+        const transportHint = document.createElement('div');
+        transportHint.className = 'bp-onl-hint';
+        transportHint.textContent = mode === 'local_ws'
+          ? 'Connects directly over loopback ws://127.0.0.1 with zero relay hop.'
+          : 'End-to-end encrypted over QUIC — use for Safari on HTTPS or remote machines.';
+        pane.appendChild(transportHint);
+
+        // Single primary step: 1. Run this in your terminal
+        const pairTok = mode === 'iroh' ? bridgeRunner.getIrohPairingToken() : bridgeRunner.getLocalPairingToken();
+        const cliCmd = mode === 'iroh' && !pairTok
+          ? 'Binding encrypted iroh endpoint…'
+          : bridgeRunner.getCliCommand(mode);
+
+        const stepRow = document.createElement('div');
+        stepRow.className = 'bp-onl-row';
+        const stepLbl = document.createElement('label');
+        stepLbl.className = 'bp-onl-lbl';
+        stepLbl.textContent = '1. Run this in your terminal';
+        const codeBox = document.createElement('pre');
+        codeBox.className = 'bp-onl-codebox';
+        codeBox.dataset.bridgeCliInput = mode;
+        codeBox.textContent = cliCmd;
+
+        const actionsRow = document.createElement('div');
+        actionsRow.className = 'bp-onl-actions-row';
+        const btnCopyCli = document.createElement('button');
+        btnCopyCli.type = 'button';
+        btnCopyCli.className = 'btn compact primary';
+        btnCopyCli.textContent = 'Copy Command';
+        btnCopyCli.disabled = mode === 'iroh' && !pairTok;
+        btnCopyCli.addEventListener('click', () => copyWithFeedback(cliCmd, null, btnCopyCli, 'Copied Command ✓'));
+
+        const btnCopyTok = document.createElement('button');
+        btnCopyTok.type = 'button';
+        btnCopyTok.className = 'btn compact';
+        btnCopyTok.textContent = 'Copy Token Only';
+        btnCopyTok.disabled = !pairTok;
+        btnCopyTok.dataset.bridgeCopyToken = mode;
+        btnCopyTok.addEventListener('click', () => copyWithFeedback(pairTok, null, btnCopyTok, 'Copied Token ✓'));
+
+        actionsRow.appendChild(btnCopyCli);
+        actionsRow.appendChild(btnCopyTok);
+
+        const engHint = document.createElement('div');
+        engHint.className = 'bp-onl-hint';
+        engHint.textContent = `Replace <your-engine> with your engine executable (e.g. ${getBridgeEngineHint(GAME_ID)}).`;
+
+        stepRow.appendChild(stepLbl);
+        stepRow.appendChild(codeBox);
+        stepRow.appendChild(actionsRow);
+        stepRow.appendChild(engHint);
+        pane.appendChild(stepRow);
+
+        // Secondary disclosure 1 (Local WS only): Bridge-first paste input
+        if (mode === 'local_ws') {
+          const pasteDet = document.createElement('details');
+          pasteDet.className = 'bp-onl-details';
+          pasteDet.dataset.bridgePasteDetails = '1';
+          const pasteSum = document.createElement('summary');
+          pasteSum.textContent = 'Already started bp_bot_bridge --listen? Paste URL or token';
+          const pasteBody = document.createElement('div');
+          pasteBody.className = 'bp-onl-details-body';
+          const paInline = document.createElement('div');
+          paInline.className = 'bp-onl-inline';
+          const pasteInp = document.createElement('input');
+          pasteInp.className = 'bp-onl-inp bp-onl-mono';
+          pasteInp.dataset.bridgePasteInput = '1';
+          pasteInp.placeholder = 'ws://127.0.0.1:42123#token=...';
+          const btnConnectPaste = document.createElement('button');
+          btnConnectPaste.type = 'button';
+          btnConnectPaste.className = 'btn compact';
+          btnConnectPaste.textContent = 'Connect';
+          btnConnectPaste.addEventListener('click', () => {
+            formErr.textContent = '';
+            const res = bridgeRunner.applyPastedLocalBridge(pasteInp.value);
+            if (!res.ok) {
+              formErr.textContent = res.error;
+              return;
+            }
+            pasteInp.value = '';
+            renderModePane();
+          });
+          paInline.appendChild(pasteInp);
+          paInline.appendChild(btnConnectPaste);
+          pasteBody.appendChild(paInline);
+          pasteDet.appendChild(pasteSum);
+          pasteDet.appendChild(pasteBody);
+          pane.appendChild(pasteDet);
+        }
+
+        // Secondary disclosure 2 (Both modes): Advanced port & token settings
+        const advDet = document.createElement('details');
+        advDet.className = 'bp-onl-details';
+        advDet.dataset.bridgeAdvancedDetails = '1';
+        const advSum = document.createElement('summary');
+        advSum.textContent = 'Advanced (Port & token settings)';
+        const advBody = document.createElement('div');
+        advBody.className = 'bp-onl-details-body';
+
+        if (mode === 'local_ws') {
           const pLbl = document.createElement('label');
           pLbl.className = 'bp-onl-lbl';
           pLbl.textContent = 'Loopback Port (1024–65535)';
@@ -8514,163 +8660,30 @@
           pInline.appendChild(portInp);
           pInline.appendChild(btnApplyPort);
           pInline.appendChild(btnRegen);
-          portRow.appendChild(pLbl);
-          portRow.appendChild(pInline);
-          pane.appendChild(portRow);
-
-          const localTok = bridgeRunner.getLocalPairingToken();
-          if (localTok) {
-            const tokRow = document.createElement('div');
-            tokRow.className = 'bp-onl-row';
-            const tLbl = document.createElement('label');
-            tLbl.className = 'bp-onl-lbl';
-            tLbl.textContent = 'Local Pairing Token (bplocal1_...)';
-            const tInline = document.createElement('div');
-            tInline.className = 'bp-onl-inline';
-            const tokInp = document.createElement('input');
-            tokInp.className = 'bp-onl-inp bp-onl-mono';
-            tokInp.readOnly = true;
-            tokInp.dataset.bridgeTokenInput = 'local_ws';
-            tokInp.value = localTok;
-            const btnCopyTok = document.createElement('button');
-            btnCopyTok.type = 'button';
-            btnCopyTok.className = 'btn compact';
-            btnCopyTok.textContent = 'Copy Token';
-            btnCopyTok.addEventListener('click', () => copyWithFeedback(localTok, tokInp, btnCopyTok, 'Copied ✓'));
-            tInline.appendChild(tokInp);
-            tInline.appendChild(btnCopyTok);
-            tokRow.appendChild(tLbl);
-            tokRow.appendChild(tInline);
-            pane.appendChild(tokRow);
-          }
-
-          const cliCmd = bridgeRunner.getCliCommand('local_ws');
-          const cliRow = document.createElement('div');
-          cliRow.className = 'bp-onl-row';
-          const cLbl = document.createElement('label');
-          cLbl.className = 'bp-onl-lbl';
-          cLbl.textContent = 'Ready-to-Run CLI Command';
-          const cInline = document.createElement('div');
-          cInline.className = 'bp-onl-inline';
-          const cliInp = document.createElement('input');
-          cliInp.className = 'bp-onl-inp bp-onl-mono';
-          cliInp.readOnly = true;
-          cliInp.dataset.bridgeCliInput = 'local_ws';
-          cliInp.value = cliCmd;
-          const btnCopyCli = document.createElement('button');
-          btnCopyCli.type = 'button';
-          btnCopyCli.className = 'btn compact primary';
-          btnCopyCli.textContent = 'Copy CLI';
-          btnCopyCli.addEventListener('click', () => copyWithFeedback(cliCmd, cliInp, btnCopyCli, 'Copied ✓'));
-          cInline.appendChild(cliInp);
-          cInline.appendChild(btnCopyCli);
-          cliRow.appendChild(cLbl);
-          cliRow.appendChild(cInline);
-          pane.appendChild(cliRow);
-
-          // Bridge-first paste input (ws://127.0.0.1:<port>#token=<hex> or bplocal1_...)
-          const pasteRow = document.createElement('div');
-          pasteRow.className = 'bp-onl-row';
-          const paLbl = document.createElement('label');
-          paLbl.className = 'bp-onl-lbl';
-          paLbl.textContent = 'Started bp_bot_bridge --listen first? Paste ws://127.0.0.1:<port>#token=<hex> or bplocal1_...';
-          const paInline = document.createElement('div');
-          paInline.className = 'bp-onl-inline';
-          const pasteInp = document.createElement('input');
-          pasteInp.className = 'bp-onl-inp bp-onl-mono';
-          pasteInp.dataset.bridgePasteInput = '1';
-          pasteInp.placeholder = 'ws://127.0.0.1:42123#token=...';
-          const btnConnectPaste = document.createElement('button');
-          btnConnectPaste.type = 'button';
-          btnConnectPaste.className = 'btn compact';
-          btnConnectPaste.textContent = 'Connect';
-          btnConnectPaste.addEventListener('click', () => {
-            formErr.textContent = '';
-            const res = bridgeRunner.applyPastedLocalBridge(pasteInp.value);
-            if (!res.ok) {
-              formErr.textContent = res.error;
-              return;
-            }
-            pasteInp.value = '';
-            renderModePane();
-          });
-          paInline.appendChild(pasteInp);
-          paInline.appendChild(btnConnectPaste);
-          pasteRow.appendChild(paLbl);
-          pasteRow.appendChild(paInline);
-          pane.appendChild(pasteRow);
+          advBody.appendChild(pLbl);
+          advBody.appendChild(pInline);
         } else {
-          const note = document.createElement('div');
-          note.className = 'bp-onl-notice';
-          note.textContent = 'Use Encrypted iroh Mode for Safari on HTTPS or remote bots running on another machine. Your browser accepts only authenticated BRIDGE_HELLO connections matching this 32-hex secret.';
-          pane.appendChild(note);
-
-          if (!isValidHex32(bridgeRunner.secret)) {
-            bridgeRunner.regenerateSecret();
-          }
-          const irohTok = bridgeRunner.getIrohPairingToken();
-          const tokRow = document.createElement('div');
-          tokRow.className = 'bp-onl-row';
-          const tLbl = document.createElement('label');
-          tLbl.className = 'bp-onl-lbl';
-          tLbl.textContent = 'Encrypted iroh Pairing Token (bpbot1_...)';
-          const tInline = document.createElement('div');
-          tInline.className = 'bp-onl-inline';
-          const tokInp = document.createElement('input');
-          tokInp.className = 'bp-onl-inp bp-onl-mono';
-          tokInp.readOnly = true;
-          tokInp.dataset.bridgeTokenInput = 'iroh';
-          tokInp.value = irohTok || 'Binding iroh endpoint…';
-          const btnCopyTok = document.createElement('button');
-          btnCopyTok.type = 'button';
-          btnCopyTok.className = 'btn compact';
-          btnCopyTok.textContent = 'Copy Token';
-          btnCopyTok.disabled = !irohTok;
-          btnCopyTok.addEventListener('click', () => copyWithFeedback(irohTok, tokInp, btnCopyTok, 'Copied ✓'));
-          tInline.appendChild(tokInp);
-          tInline.appendChild(btnCopyTok);
-          tokRow.appendChild(tLbl);
-          tokRow.appendChild(tInline);
-          pane.appendChild(tokRow);
-
-          const cliCmd = bridgeRunner.getCliCommand('iroh');
-          const cliRow = document.createElement('div');
-          cliRow.className = 'bp-onl-row';
-          const cLbl = document.createElement('label');
-          cLbl.className = 'bp-onl-lbl';
-          cLbl.textContent = 'Ready-to-Run CLI Command (Encrypted iroh)';
-          const cInline = document.createElement('div');
-          cInline.className = 'bp-onl-inline';
-          const cliInp = document.createElement('input');
-          cliInp.className = 'bp-onl-inp bp-onl-mono';
-          cliInp.readOnly = true;
-          cliInp.dataset.bridgeCliInput = 'iroh';
-          cliInp.value = cliCmd;
-          const btnCopyCli = document.createElement('button');
-          btnCopyCli.type = 'button';
-          btnCopyCli.className = 'btn compact primary';
-          btnCopyCli.textContent = 'Copy CLI';
-          btnCopyCli.disabled = !irohTok;
-          btnCopyCli.addEventListener('click', () => copyWithFeedback(cliCmd, cliInp, btnCopyCli, 'Copied ✓'));
-          cInline.appendChild(cliInp);
-          cInline.appendChild(btnCopyCli);
-          cliRow.appendChild(cLbl);
-          cliRow.appendChild(cInline);
-          pane.appendChild(cliRow);
-
+          const secHint = document.createElement('div');
+          secHint.className = 'bp-onl-hint';
+          secHint.textContent = 'Rotate the 32-hex pairing secret if you need to invalidate a previously shared token.';
           const secRow = document.createElement('div');
-          secRow.style.cssText = 'display:flex;justify-content:flex-end;';
+          secRow.className = 'bp-onl-actions-row';
           const btnRegenIroh = document.createElement('button');
           btnRegenIroh.type = 'button';
           btnRegenIroh.className = 'btn compact';
-          btnRegenIroh.textContent = 'Regenerate Secret';
+          btnRegenIroh.textContent = 'Regenerate Token';
           btnRegenIroh.addEventListener('click', () => {
             bridgeRunner.regenerateSecret();
             renderModePane();
           });
           secRow.appendChild(btnRegenIroh);
-          pane.appendChild(secRow);
+          advBody.appendChild(secHint);
+          advBody.appendChild(secRow);
         }
+        advDet.appendChild(advSum);
+        advDet.appendChild(advBody);
+        pane.appendChild(advDet);
+
         syncLiveStatus();
       };
 
@@ -9236,7 +9249,7 @@
             const bEl = activeDialog.querySelector('[data-invite-bridge-badge]');
             if (bEl) {
               bEl.className = st.connected ? 'bp-onl-badge-ok' : 'bp-onl-badge-warn';
-              bEl.textContent = st.connected ? `Bridge Ready: ${st.engineName} ✓` : 'Waiting for External Bridge…';
+              bEl.textContent = st.connected ? `⚡ Bridge Ready: ${st.engineName} ✓` : 'Waiting for External Bridge…';
             }
           }
           if (st.status === 'disconnected') {
@@ -9252,6 +9265,17 @@
             aiTurnLockKey = '';
           }
           syncShellOnlineState();
+          const modalAction = decideBridgeReadyModalAction({
+            modalOpen: Boolean(activeDialog && activeDialog.dataset?.bpModal === 'bridge'),
+            autoAdvanceOnReady: Boolean(activeDialog && activeDialog.dataset?.autoAdvanceOnReady === '1'),
+            isHost: Boolean(hostEngine),
+            hasGuest: Boolean(hostEngine && hostEngine.guestProfile),
+          });
+          if (modalAction === 'open_invite') {
+            openInviteModal();
+          } else if (modalAction === 'close') {
+            closeActiveDialog();
+          }
         },
         onError: (err) => {
           const code = err?.code || 'BRIDGE_ERROR';
@@ -9415,6 +9439,7 @@
           false
         );
       }
+      hostApi.openChatTab?.({ silent: true });
     }
 
     async function startClientJoin(decodedTicket, opts) {
@@ -9485,6 +9510,7 @@
       renderChatChannelBar();
       renderChatMessages();
       syncShellOnlineState();
+      hostApi.openChatTab?.({ silent: true });
       if (localController === 'bridge_bot') {
         hostApi.setStatus('Waiting for External Bridge… (open Bridge Pairing to connect)', false);
       } else if (isMatchAwaitingStart()) {
@@ -9965,6 +9991,9 @@
     decodeTicket,
     suggestBridgeProtocol,
     shouldAutoDeclineOffer,
+    getBridgeEngineHint,
+    decideBridgeReadyModalAction,
+    shouldHideBuiltinEngineUi,
     validateLocalBridgeWsUrl,
     parseLocalBridgeInput,
     encodeLocalBridgeToken,
