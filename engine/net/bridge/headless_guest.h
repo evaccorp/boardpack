@@ -65,9 +65,16 @@ class HeadlessGuestRunner
   }
   size_t moves_sent_count() const noexcept { return moves_sent_count_; }
   const std::string& session_token() const noexcept { return session_token_; }
+  const std::vector<nlohmann::json>& match_chat() const noexcept {
+    return match_chat_;
+  }
+  const std::vector<nlohmann::json>& spectator_chat() const noexcept {
+    return spectator_chat_;
+  }
 
-  // Sends a chat message on the Guest connection (used by integration tests).
+  // Sends a chat or rematch offer message on the Guest connection.
   bool SendChat(std::string_view channel, std::string_view text);
+  bool SendRematchOffer(bool swap_sides = false);
 
  private:
   struct PendingMove {
@@ -94,6 +101,9 @@ class HeadlessGuestRunner
   void SendFrame(const nlohmann::json& msg);
   void HandleDisconnect(uint64_t gen, std::string_view reason);
   void ScheduleReconnect();
+  static void MergeChatEntries(std::vector<nlohmann::json>& dst,
+                               const nlohmann::json& arr,
+                               bool force_revealed = false);
   std::vector<int32_t> CurrentHistoryIds() const;
   EngineConfig MakeCurrentEngineConfig() const;
 
@@ -138,6 +148,8 @@ class HeadlessGuestRunner
   uint64_t next_req_id_ = 1;
   std::optional<PendingMove> pending_move_;
   size_t moves_sent_count_ = 0;
+  std::vector<nlohmann::json> match_chat_;
+  std::vector<nlohmann::json> spectator_chat_;
 
   size_t pending_write_ops_ = 0;
   size_t pending_write_bytes_ = 0;

@@ -601,15 +601,28 @@ await runTest('8. Fair Play chat hides spectatorChat from live/reconnecting Play
   assert.equal(guestReloaded.spectatorChat[0].text, 'Play column 4!');
   assert.equal(guestReloaded.spectatorChat[1].text, 'Engine says +1.8 in column 4');
 
-  // Rematch starts -> spectatorChat clears and re-locks immediately!
+  // Rematch starts -> Game 1 matchChat & revealed spectatorChat STAY visible,
+  // while NEW Game 2 spectator messages stay hidden from live players until Game 2 ends!
   host.offerRematchFromHost(false);
   guestReloaded.sendRematchOffer(false); // Crossing identical offer auto-starts!
   await waitUntil(() => host.matchId === 2 && !guestReloaded.matchEnded);
-  assert.equal(guestReloaded.spectatorChat.length, 0);
+  assert.equal(guestReloaded.spectatorChat.length, 2, 'Previously revealed Game 1 spectator chat must stay visible during Game 2');
+  assert.equal(guestReloaded.spectatorChat[0].revealed, true);
+  assert.equal(guestReloaded.spectatorChat[1].revealed, true);
   spec.sendChat('spectator', 'Game 2 secret evaluation');
-  await waitUntil(() => spec.spectatorChat.length === 1);
+  await waitUntil(() => spec.spectatorChat.length === 3);
   await new Promise((r) => setTimeout(r, 30));
-  assert.equal(guestReloaded.spectatorChat.length, 0);
+  assert.equal(guestReloaded.spectatorChat.length, 2, 'New Game 2 spectator message must stay hidden from players while live');
+  const midGame2Snap = host.buildRoomSnapshot('player', host.guestSeat, false);
+  assert.equal(midGame2Snap.spectatorChat.length, 2, 'Mid-Game-2 snapshot must include revealed Game 1 chat but exclude hidden Game 2 chat');
+
+  // Game 2 ends -> ONLY the new Game 2 spectator message reveals without losing Game 1 messages!
+  host.resignHost();
+  await waitUntil(() => guestReloaded.matchEnded && guestReloaded.spectatorChat.length === 3);
+  assert.equal(guestReloaded.spectatorChat[0].text, 'Play column 4!');
+  assert.equal(guestReloaded.spectatorChat[1].text, 'Engine says +1.8 in column 4');
+  assert.equal(guestReloaded.spectatorChat[2].text, 'Game 2 secret evaluation');
+  assert.equal(guestReloaded.spectatorChat[2].revealed, true);
 
   // Close Host first while Spectator is still connected (regression check for spectators.keys() cleanup!)
   await host.close();
@@ -2496,6 +2509,296 @@ await runTest('29. Bridge Ready modal auto-advances Host to Invite, auto-closes 
   assert.equal(Online.shouldHideBuiltinEngineUi({ active: true, role: 'player', localController: 'worker_bot' }), false);
   assert.equal(Online.shouldHideBuiltinEngineUi({ active: true, role: 'player', localController: 'bridge_bot' }), true);
   assert.equal(Online.shouldHideBuiltinEngineUi({ active: true, role: 'spectator', localController: 'human' }), true);
+});
+
+// -----------------------------------------------------------------------------
+// 30. Bot-vs-Bot Live Spectator Chat Unlock + Human Fair Play Isolation
+// -----------------------------------------------------------------------------
+await runTest('30. Bot-vs-Bot unlocks spectator chat live for both players (including pre-join backlog) while Human vs Bot stays isolated', async () => {
+  const transport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+
+  // Case A: Bot Host + Spectator joins first (chat hidden while Guest seat empty) -> Bot Guest joins -> unlocks live!
+  const hBoard = makeFakeBoardDriver('connect4');
+  const hostEvents = [];
+  const host = new Online.MatchRoomHost({
+    transport, gameId: 'connect4', R: 6, C: 7, boardDriver: hBoard,
+    hostName: 'BotHost', hostSeat: 1, hostSeatType: 'native_bot', policy: 'fair', allowAiSeats: true,
+    onEvent: (ev) => hostEvents.push(ev),
+  });
+  const info = await host.start();
+  const ticketObj = Online.decodeTicket(info.ticket).ticket;
+
+  const spec = new Online.MatchPeerClient({
+    transport, ticket: ticketObj, role: 'spectator', displayName: 'Watcher',
+    boardDriver: makeFakeBoardDriver('connect4'), autoReconnect: false,
+  });
+  await spec.connect();
+  await waitUntil(() => host.spectators.size === 1);
+
+  // Before Guest joins, Host is alone -> bothSeatsAreBots() is false -> spectator chat stays hidden!
+  assert.equal(host.bothSeatsAreBots(), false);
+  spec.sendChat('spectator', 'Pre-join spectator note');
+  await waitUntil(() => spec.spectatorChat.length === 1);
+  assert.equal(hostEvents.some((e) => e.type === 'CHAT_EVENT'), false, 'Pre-join spectator chat must not leak before 2nd bot joins');
+  assert.equal(host.chat.spectatorChat[0].revealed, false);
+
+  // Guest joins as builtin_ai -> now BOTH seats are bots! Pre-join spectator message unlocks immediately for BOTH players!
+  const guestBot = new Online.MatchPeerClient({
+    transport, ticket: ticketObj, role: 'player', seatType: 'builtin_ai', displayName: 'BotGuest',
+    boardDriver: makeFakeBoardDriver('connect4'), autoReconnect: false,
+  });
+  await guestBot.connect();
+  await waitUntil(() => host.guestPeer !== null);
+  assert.equal(host.bothSeatsAreBots(), true);
+  assert.equal(guestBot.bothSeatsAreBots(), true);
+  assert.equal(guestBot.spectatorChat.length, 1, 'Joining 2nd bot must receive unlocked pre-join spectator chat in snapshot');
+  assert.equal(guestBot.spectatorChat[0].text, 'Pre-join spectator note');
+  assert.equal(guestBot.spectatorChat[0].revealed, true);
+  assert.ok(hostEvents.some((e) => e.type === 'SPECTATOR_CHAT_UNLOCK' && e.spectatorChat.length === 1), 'Host must receive SPECTATOR_CHAT_UNLOCK for pre-join backlog');
+
+  // Live spectator message during Bot-vs-Bot match is delivered immediately to BOTH players!
+  host.startMatchFromHost();
+  await waitUntil(() => guestBot.matchStarted === true);
+  spec.sendChat('spectator', 'Live Bot vs Bot commentary!');
+  await waitUntil(() => guestBot.spectatorChat.length === 2, 1500, 'Guest bot received live spectator chat');
+  assert.equal(guestBot.spectatorChat[1].text, 'Live Bot vs Bot commentary!');
+  assert.equal(guestBot.spectatorChat[1].revealed, true);
+  assert.ok(hostEvents.some((e) => e.type === 'CHAT_EVENT' && e.entry?.text === 'Live Bot vs Bot commentary!'));
+
+  // Rematch in Bot-vs-Bot keeps all chat & keeps spectator chat live
+  host.resignHost();
+  await waitUntil(() => guestBot.matchEnded);
+  host.offerRematchFromHost(false);
+  guestBot.sendRematchOffer(false);
+  await waitUntil(() => host.matchId === 2 && !guestBot.matchEnded);
+  assert.equal(guestBot.spectatorChat.length, 2);
+  spec.sendChat('spectator', 'Game 2 live Bot vs Bot!');
+  await waitUntil(() => guestBot.spectatorChat.length === 3, 1500, 'Game 2 live Bot vs Bot chat delivered immediately');
+
+  await guestBot.close();
+  await spec.close();
+  await host.close();
+
+  // Case B: Bot Host + Human Guest in Fair Play mode MUST still keep live spectator chat hidden!
+  const host2 = new Online.MatchRoomHost({
+    transport, gameId: 'connect4', R: 6, C: 7, boardDriver: makeFakeBoardDriver('connect4'),
+    hostName: 'BotHost2', hostSeat: 1, hostSeatType: 'native_bot', policy: 'fair', allowAiSeats: true,
+  });
+  const info2 = await host2.start();
+  const ticket2 = Online.decodeTicket(info2.ticket).ticket;
+  const humanGuest = new Online.MatchPeerClient({
+    transport, ticket: ticket2, role: 'player', seatType: 'human', displayName: 'HumanGuest',
+    boardDriver: makeFakeBoardDriver('connect4'), autoReconnect: false,
+  });
+  await humanGuest.connect();
+  const spec2 = new Online.MatchPeerClient({
+    transport, ticket: ticket2, role: 'spectator', displayName: 'Watcher2',
+    boardDriver: makeFakeBoardDriver('connect4'), autoReconnect: false,
+  });
+  await spec2.connect();
+  await waitUntil(() => host2.spectators.size === 1 && host2.guestPeer !== null);
+  assert.equal(host2.bothSeatsAreBots(), false);
+  assert.equal(humanGuest.bothSeatsAreBots(), false);
+  spec2.sendChat('spectator', 'Secret hint vs Human');
+  await waitUntil(() => spec2.spectatorChat.length === 1);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(humanGuest.spectatorChat.length, 0, 'Bot vs Human must keep Fair Play spectator chat hidden while live');
+
+  await humanGuest.close();
+  await spec2.close();
+  await host2.close();
+});
+
+// -----------------------------------------------------------------------------
+// 31. Host Reload Chat Continuity (_nextMsgId Collision Fix + Revealed Persistence)
+// -----------------------------------------------------------------------------
+await runTest('31. Host reload preserves chat _nextMsgId (zero ID collisions), spectator messages, and per-entry revealed flags across rematches', async () => {
+  const transport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+  const hBoard1 = makeFakeBoardDriver('connect4');
+  const host1 = new Online.MatchRoomHost({
+    transport, gameId: 'connect4', R: 6, C: 7, boardDriver: hBoard1,
+    hostName: 'Host', hostSeat: 1, policy: 'fair',
+  });
+  const info1 = await host1.start();
+  const ticketObj = Online.decodeTicket(info1.ticket).ticket;
+
+  const guest = new Online.MatchPeerClient({
+    transport, ticket: ticketObj, role: 'player', displayName: 'Guest',
+    boardDriver: makeFakeBoardDriver('connect4'),
+  });
+  await guest.connect();
+  const spec = new Online.MatchPeerClient({
+    transport, ticket: ticketObj, role: 'spectator', displayName: 'Spec',
+    boardDriver: makeFakeBoardDriver('connect4'),
+  });
+  await spec.connect();
+  await waitUntil(() => host1.guestPeer !== null && host1.spectators.size === 1);
+
+  // Game 1: match chat + spectator chat -> match ends (reveals Game 1 spectator chat) -> rematch to Game 2!
+  host1.sendChatFromHost('match', 'Game 1 GLHF');
+  spec.sendChat('spectator', 'Game 1 spectator analysis');
+  await waitUntil(() => guest.matchChat.length === 1 && spec.spectatorChat.length === 1);
+  host1.resignHost();
+  await waitUntil(() => guest.matchEnded && guest.spectatorChat.length === 1);
+
+  host1.offerRematchFromHost(false);
+  guest.sendRematchOffer(false);
+  await waitUntil(() => host1.matchId === 2 && !guest.matchEnded);
+
+  // Game 2: spectator sends a NEW unrevealed message, then Host reloads!
+  spec.sendChat('spectator', 'Game 2 hidden analysis');
+  await waitUntil(() => host1.chat.spectatorChat.length === 2);
+  const savedHost = host1.exportPersistedState();
+  const maxIdBeforeReload = Math.max(
+    ...savedHost.matchChat.map((m) => m.id),
+    ...savedHost.spectatorChat.map((m) => m.id)
+  );
+  await host1.close();
+
+  // Restore Host2 from savedHost
+  const hBoard2 = makeFakeBoardDriver('connect4');
+  hBoard2.applySnapshot({ moveHistory: savedHost.moveHistory });
+  const host2 = new Online.MatchRoomHost({
+    transport, gameId: 'connect4', R: 6, C: 7, boardDriver: hBoard2,
+    hostName: savedHost.hostName, hostSeat: savedHost.hostSeat, policy: savedHost.policy,
+  });
+  host2.restorePersistedState(savedHost);
+  assert.ok(host2.chat._nextMsgId > maxIdBeforeReload, '_nextMsgId must advance past restored max ID to prevent collisions');
+  assert.equal(host2.chat.spectatorChat.length, 2);
+  assert.equal(host2.chat.spectatorChat[0].revealed, true, 'Game 1 spectator entry must stay revealed after Host reload');
+  assert.equal(host2.chat.spectatorChat[1].revealed, false, 'Game 2 spectator entry must stay hidden after Host reload');
+
+  await host2.start({ secretKeyHex: savedHost.secretKeyHex });
+  await waitUntil(() => host2.guestPeer !== null && host2.spectators.size === 1, 3500, 'Guest and Spec reconnected to reloaded Host2');
+
+  // Guest after reconnecting to Host2 MUST see Game 1 match chat + Game 1 revealed spectator chat, NOT Game 2 hidden chat!
+  assert.equal(guest.matchChat.length, 1);
+  assert.equal(guest.spectatorChat.length, 1);
+  assert.equal(guest.spectatorChat[0].text, 'Game 1 spectator analysis');
+
+  // Post-reload message MUST get a strictly greater unique ID (never colliding with id=1!)
+  const newChatRes = host2.sendChatFromHost('match', 'Back after reload!');
+  assert.equal(newChatRes.ok, true);
+  assert.ok(newChatRes.entry.id > maxIdBeforeReload, 'Post-reload chat entry must have a strictly higher unique ID');
+  await waitUntil(() => guest.matchChat.length === 2, 1500, 'Guest received post-reload match chat without ID collision');
+  assert.equal(guest.matchChat[1].text, 'Back after reload!');
+
+  // Game 2 ends -> Game 2 hidden spectator message reveals cleanly alongside Game 1 revealed message!
+  host2.resignHost();
+  await waitUntil(() => guest.matchEnded && guest.spectatorChat.length === 2, 1500, 'Game 2 spectator chat unlocked after Host reload');
+  assert.equal(guest.spectatorChat[0].text, 'Game 1 spectator analysis');
+  assert.equal(guest.spectatorChat[1].text, 'Game 2 hidden analysis');
+
+  await guest.close();
+  await spec.close();
+  await host2.close();
+});
+
+// -----------------------------------------------------------------------------
+// 32. Bot Choice Reload Persistence + Reconnect SeatType Preservation & Ephemeral Key
+// -----------------------------------------------------------------------------
+await runTest('32. Bot controller reload resolver preserves Host & Guest bots (bridge_bot/builtin_ai/worker_bot) and Host preserves bot seatType across reconnect', async () => {
+  const sec32 = 'a'.repeat(32);
+  const key64 = 'b'.repeat(64);
+
+  // 1) Host bridge_bot (Local WS) restores exact mode, port, secret, engineName
+  const hostBridge = Online.resolveRestoredSessionController({
+    role: 'host',
+    hostSeatType: 'native_bot',
+    localController: 'bridge_bot',
+    bridgeConfig: { mode: 'local_ws', port: 45123, secret: sec32, engineName: 'Stockfish' },
+  }, false);
+  assert.equal(hostBridge.localController, 'bridge_bot');
+  assert.equal(hostBridge.wireSeatType, 'native_bot');
+  assert.deepEqual(hostBridge.bridgeConfig, { mode: 'local_ws', port: 45123, secret: sec32, engineName: 'Stockfish' });
+
+  // 2) Guest bridge_bot (Local WS) preserves config AND mints fresh ephemeral key (avoids relay collision!)
+  const guestWsBridge = Online.resolveRestoredSessionController({
+    role: 'player',
+    seatType: 'native_bot',
+    localController: 'bridge_bot',
+    secretKeyHex: key64,
+    bridgeConfig: { mode: 'local_ws', port: 45999, secret: sec32, engineName: 'KataGo' },
+  }, false);
+  assert.equal(guestWsBridge.localController, 'bridge_bot');
+  assert.equal(guestWsBridge.wireSeatType, 'native_bot');
+  assert.equal(guestWsBridge.bridgeConfig.port, 45999);
+  assert.equal(guestWsBridge.shouldReuseGuestSecretKey, false, 'Local WS Guest should use fresh ephemeral key on reload');
+
+  // 3) Guest bridge_bot (iroh mode) reuses secretKeyHex so bpbot1_ EndpointId stays stable!
+  const guestIrohBridge = Online.resolveRestoredSessionController({
+    role: 'player',
+    seatType: 'native_bot',
+    localController: 'bridge_bot',
+    secretKeyHex: key64,
+    bridgeConfig: { mode: 'iroh', secret: sec32, engineName: 'RemoteBot' },
+  }, false);
+  assert.equal(guestIrohBridge.localController, 'bridge_bot');
+  assert.equal(guestIrohBridge.bridgeConfig.mode, 'iroh');
+  assert.equal(guestIrohBridge.shouldReuseGuestSecretKey, true, 'iroh bridge Guest must keep EndpointId key on reload');
+
+  // 4) Built-in AI preserves engine ID; Worker Bot restores when script available and warns cleanly when missing
+  const builtin = Online.resolveRestoredSessionController({
+    role: 'player', seatType: 'builtin_ai', localController: 'builtin_ai', localAiEngineId: 'alphazero', secretKeyHex: key64,
+  }, false);
+  assert.equal(builtin.localController, 'builtin_ai');
+  assert.equal(builtin.localAiEngineId, 'alphazero');
+  assert.equal(builtin.shouldReuseGuestSecretKey, false);
+
+  const workerOk = Online.resolveRestoredSessionController({
+    role: 'host', hostSeatType: 'worker_bot', localController: 'worker_bot',
+  }, true);
+  assert.equal(workerOk.localController, 'worker_bot');
+  assert.equal(workerOk.workerScriptMissing, false);
+
+  const workerMissing = Online.resolveRestoredSessionController({
+    role: 'host', hostSeatType: 'worker_bot', localController: 'worker_bot',
+  }, false);
+  assert.equal(workerMissing.localController, 'human');
+  assert.equal(workerMissing.workerScriptMissing, true);
+
+  // 5) Protocol test: Guest bot reconnects with a FRESH ephemeral EndpointId (new secretKeyHex) + resumeToken
+  //    Host MUST preserve guest's bot seatType (even at ply 0 if matchStarted or seatType omitted) & update guestEndpointId!
+  const transport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+  const host = new Online.MatchRoomHost({
+    transport, gameId: 'connect4', R: 6, C: 7, boardDriver: makeFakeBoardDriver('connect4'),
+    hostName: 'Host', hostSeat: 1, hostSeatType: 'human', allowAiSeats: true,
+  });
+  const info = await host.start();
+  const ticketObj = Online.decodeTicket(info.ticket).ticket;
+
+  const guest1 = new Online.MatchPeerClient({
+    transport, ticket: ticketObj, role: 'player', seatType: 'native_bot', displayName: 'BridgeGuest',
+    boardDriver: makeFakeBoardDriver('connect4'), autoReconnect: false,
+  });
+  await guest1.connect();
+  await waitUntil(() => host.guestPeer !== null);
+  assert.equal(host.guestProfile.seatType, 'native_bot');
+  const firstGuestEpId = host.guestEndpointId;
+  const savedGuest = guest1.exportPersistedState();
+
+  // Start match (still ply 0!) then close guest1 and reconnect with fresh ephemeral key & resumeToken
+  host.startMatchFromHost();
+  await waitUntil(() => guest1.matchStarted === true);
+  await guest1.close();
+  await waitUntil(() => host.guestPeer === null);
+
+  // Even if a reconnecting client sends seatType='human' after matchStarted at ply 0, Host locks and preserves 'native_bot'!
+  const guest2 = new Online.MatchPeerClient({
+    transport, ticket: ticketObj, role: 'player', seatType: 'human', displayName: savedGuest.displayName,
+    resumeToken: savedGuest.sessionToken, secretKeyHex: '', // Fresh ephemeral key!
+    boardDriver: makeFakeBoardDriver('connect4'), autoReconnect: false,
+  });
+  await guest2.connect();
+  await waitUntil(() => host.guestPeer !== null);
+  assert.equal(host.guestProfile.seatType, 'native_bot', 'Host must preserve Guest bot seatType on reconnect after match started');
+  assert.notEqual(host.guestEndpointId, firstGuestEpId, 'Host must update guestEndpointId to reconnected ephemeral EndpointId');
+  assert.equal(guest2.seats[2].connected, true);
+  assert.equal(guest2.seats[2].seatType, 'native_bot');
+  assert.equal(guest2.roomClosedByHost, false);
+
+  await guest2.close();
+  await host.close();
 });
 
 console.log(`\nAll ${passed} online security, privacy & protocol test suites PASSED.`);

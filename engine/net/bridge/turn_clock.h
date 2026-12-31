@@ -126,7 +126,15 @@ class FairPlayChatStore {
                              std::function<int64_t()> now_wall_ms = nullptr);
 
   const std::string& policy() const noexcept { return policy_; }
+
+  // Chat persists across rematches; previously revealed spectator entries stay
+  // permanently visible to players in subsequent games.
   void ResetForRematch();
+
+  // Restores persisted chat buffers and advances next_msg_id_ past the maximum
+  // existing message ID so post-reload messages never collide with old IDs.
+  void LoadPersisted(const nlohmann::json& match_chat,
+                     const nlohmann::json& spectator_chat);
 
   struct PeerMeta {
     std::string rate_key;
@@ -147,15 +155,23 @@ class FairPlayChatStore {
   AcceptResult AcceptIncomingChat(const PeerMeta& peer,
                                   std::string_view raw_channel,
                                   std::string_view raw_text, uint64_t match_id,
-                                  bool match_ended);
+                                  bool match_ended,
+                                  bool both_seats_are_bots = false);
 
   struct RoleChatSnapshot {
     nlohmann::json match_chat;
     nlohmann::json spectator_chat;
   };
 
-  RoleChatSnapshot BuildSnapshotForRole(std::string_view role,
-                                        bool match_ended) const;
+  RoleChatSnapshot BuildSnapshotForRole(
+      std::string_view role, bool match_ended,
+      bool both_seats_are_bots = false) const;
+
+  // Marks all currently unrevealed spectator chat entries as `revealed = true`
+  // and returns the newly-revealed entries (capped to fit SPECTATOR_CHAT_UNLOCK).
+  nlohmann::json RevealPendingSpectatorChat(uint64_t match_id);
+
+  // Const preview of currently unrevealed spectator entries for unlock payload.
   nlohmann::json BuildUnlockPayload(uint64_t match_id) const;
 
  private:

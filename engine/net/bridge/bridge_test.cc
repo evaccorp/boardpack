@@ -689,6 +689,121 @@ void TestTurnClocksAndFairPlayChat() {
                                           "flood", 1, false);
   CHECK(!rate_rej.ok);
   CHECK_EQ(rate_rej.error_code, "CHAT_RATE_LIMIT");
+
+  // Unlock Game 1 spectator chat at MATCH_END, then ResetForRematch():
+  // Game 1 match & revealed spectator chat MUST persist into live Game 2, while
+  // NEW Game 2 live spectator chat stays hidden until Game 2 ends!
+  auto unlocked_g1 = chat.RevealPendingSpectatorChat(1);
+  CHECK_EQ(unlocked_g1.size(), 1U);
+  CHECK(JsonGetBool(unlocked_g1[0], "revealed", false));
+
+  fake_now_ms += 11000;
+  chat.ResetForRematch();
+  auto g2_live_snap_before =
+      chat.BuildSnapshotForRole("player", /*match_ended=*/false,
+                                /*both_seats_are_bots=*/false);
+  CHECK_EQ(g2_live_snap_before.match_chat.size(), 5U);
+  CHECK_EQ(g2_live_snap_before.spectator_chat.size(), 1U);
+  CHECK_EQ(JsonGetString(g2_live_snap_before.spectator_chat[0], "text", ""),
+           "Secret engine eval +3.2");
+
+  auto s2_res = chat.AcceptIncomingChat(
+      {"spec:1", "spectator", 0, "Watcher"}, "spectator",
+      "Game 2 hidden eval -1.8", /*match_id=*/2, /*match_ended=*/false,
+      /*both_seats_are_bots=*/false);
+  CHECK(s2_res.ok);
+  CHECK(!s2_res.forward_to_players);
+  CHECK(s2_res.forward_to_spectators);
+  CHECK(!JsonGetBool(s2_res.entry, "revealed", true));
+
+  auto g2_live_player_snap =
+      chat.BuildSnapshotForRole("player", /*match_ended=*/false,
+                                /*both_seats_are_bots=*/false);
+  CHECK_EQ(g2_live_player_snap.spectator_chat.size(), 1U);
+  CHECK_EQ(JsonGetString(g2_live_player_snap.spectator_chat[0], "text", ""),
+           "Secret engine eval +3.2");
+
+  auto g2_live_spec_snap =
+      chat.BuildSnapshotForRole("spectator", /*match_ended=*/false,
+                                /*both_seats_are_bots=*/false);
+  CHECK_EQ(g2_live_spec_snap.spectator_chat.size(), 2U);
+
+  auto unlocked_g2 = chat.RevealPendingSpectatorChat(2);
+  CHECK_EQ(unlocked_g2.size(), 1U);
+  CHECK_EQ(JsonGetString(unlocked_g2[0], "text", ""),
+           "Game 2 hidden eval -1.8");
+  CHECK_EQ(chat.BuildSnapshotForRole("player", /*match_ended=*/true).spectator_chat.size(),
+           2U);
+
+  // Bot-vs-Bot Fair Play rule: lobby spectator chat unlocks on bot-guest join,
+  // and live spectator chat forwards immediately to both bot players!
+  FairPlayChatStore bot_chat("fair", [&]() { return fake_now_ms; });
+  auto lobby_spec = bot_chat.AcceptIncomingChat(
+      {"spec:1", "spectator", 0, "Kibitzer"}, "spectator",
+      "Waiting for second bot...", /*match_id=*/1, /*match_ended=*/false,
+      /*both_seats_are_bots=*/false);
+  CHECK(lobby_spec.ok);
+  CHECK(!lobby_spec.forward_to_players);
+  CHECK(!JsonGetBool(lobby_spec.entry, "revealed", true));
+
+  auto joined_unlock = bot_chat.RevealPendingSpectatorChat(1);
+  CHECK_EQ(joined_unlock.size(), 1U);
+
+  auto live_bot_spec = bot_chat.AcceptIncomingChat(
+      {"spec:1", "spectator", 0, "Kibitzer"}, "match",
+      "Both bots playing live!", /*match_id=*/1, /*match_ended=*/false,
+      /*both_seats_are_bots=*/true);
+  CHECK(live_bot_spec.ok);
+  CHECK(live_bot_spec.forward_to_players);
+  CHECK(live_bot_spec.forward_to_spectators);
+  CHECK(JsonGetBool(live_bot_spec.entry, "revealed", false));
+  CHECK_EQ(bot_chat
+               .BuildSnapshotForRole("player", /*match_ended=*/false,
+                                     /*both_seats_are_bots=*/true)
+               .spectator_chat.size(),
+           2U);
+  CHECK(bot_chat.RevealPendingSpectatorChat(1).empty());
+
+  // LoadPersisted restores revealed flags and advances next_msg_id_ past max ID
+  FairPlayChatStore restored_chat("fair", [&]() { return fake_now_ms; });
+  restored_chat.LoadPersisted(
+      nlohmann::json::array({
+          {{"id", 42},
+           {"matchId", 1},
+           {"channel", "match"},
+           {"role", "player"},
+           {"seat", 1},
+           {"name", "Host"},
+           {"text", "Persisted hello"},
+           {"revealed", true}},
+      }),
+      nlohmann::json::array({
+          {{"id", 10},
+           {"matchId", 1},
+           {"channel", "spectator"},
+           {"role", "spectator"},
+           {"seat", 0},
+           {"name", "Spec"},
+           {"text", "Old revealed"},
+           {"revealed", true}},
+          {{"id", 55},
+           {"matchId", 2},
+           {"channel", "spectator"},
+           {"role", "spectator"},
+           {"seat", 0},
+           {"name", "Spec"},
+           {"text", "Current unrevealed"},
+           {"revealed", false}},
+      }));
+  auto restored_p_snap = restored_chat.BuildSnapshotForRole(
+      "player", /*match_ended=*/false, /*both_seats_are_bots=*/false);
+  CHECK_EQ(restored_p_snap.match_chat.size(), 1U);
+  CHECK_EQ(restored_p_snap.spectator_chat.size(), 1U);
+  CHECK_EQ(JsonGetInt(restored_p_snap.spectator_chat[0], "id", 0), 10);
+  auto post_reload_msg = restored_chat.AcceptIncomingChat(
+      {"p1", "player", 1, "Host"}, "match", "After reload", 2, false, false);
+  CHECK(post_reload_msg.ok);
+  CHECK_EQ(JsonGetUint64(post_reload_msg.entry, "id", 0), 56ULL);
 }
 
 // ============================================================================
@@ -1810,6 +1925,710 @@ void TestHeadlessHostAndGuestIntegration(
   host2_worker.Stop();
 }
 
+// ============================================================================
+// Test 7: Bot-vs-Bot Live Spectator Chat, Persistent Rematch Chat Isolation,
+//         and Guest Reconnect SeatType / Chat Continuity
+// ============================================================================
+void TestBotVsBotChatRematchAndReconnect(
+    const std::vector<std::string>& py_prefix) {
+  std::cout << "[TEST] TestBotVsBotChatRematchAndReconnect...\n";
+  iroh::io::NativeEventLoop loop;
+  iroh::io::NativeHttpClient http(&loop);
+  iroh::io::NativeWebSocketClient ws(&loop);
+  auto test_net = std::make_shared<iroh::net::TestNetwork>();
+  std::string err;
+
+  // --- 7A: Bot-vs-Bot lobby spectator chat unlock on bot-guest join, live
+  //         spectator chat forwarding, and persistent chat across REMATCH_START ---
+  {
+    EngineConfig host_cfg;
+    host_cfg.protocol = EngineProtocol::kNdjson;
+    host_cfg.cmd_argv = BuildBotArgv(py_prefix, "mock_ndjson_bot.py");
+    host_cfg.game_id = "connect4";
+    host_cfg.rows = 6;
+    host_cfg.cols = 7;
+    host_cfg.side = 2;
+
+    EngineConfig guest_cfg = host_cfg;
+    guest_cfg.side = 1;
+
+    EngineWorker host_worker;
+    EngineWorker guest_worker;
+    CHECK(host_worker.Start(loop, host_cfg, err));
+    CHECK(guest_worker.Start(loop, guest_cfg, err));
+
+    uint64_t host_ended_mid = 0;
+    uint64_t guest_ended_mid = 0;
+    HeadlessHostRunner::Options hopts;
+    hopts.game_id = "connect4";
+    hopts.host_seat = 2;
+    hopts.host_seat_type = "native_bot";
+    hopts.host_name = "BotHost";
+    hopts.policy = "fair";
+    hopts.wait_start = true;
+    hopts.auto_rematch = true;
+    hopts.print_ticket = false;
+    hopts.test_network = test_net;
+    hopts.on_match_end = [&](const nlohmann::json& end_msg) {
+      host_ended_mid = JsonGetUint64(end_msg, "matchId", 0);
+    };
+
+    auto host = std::make_shared<HeadlessHostRunner>(
+        loop, http, ws, host_worker, std::move(hopts));
+    CHECK(host->Start(err));
+    CHECK(!host->both_seats_are_bots());
+
+    auto ticket_opt = DecodeMatchTicket(host->ticket(), err);
+    CHECK(ticket_opt.has_value());
+    const auto target_id =
+        iroh::base::EndpointId::from_str(ticket_opt->endpoint_id_hex).value();
+    iroh::base::EndpointAddr target(target_id);
+    target.with_custom_addr(iroh::net::to_test_custom_addr(target_id));
+
+    // Spectator joins BEFORE Guest bot joins and sends a lobby spectator message
+    struct BotRoomSpecState {
+      bool got_snap = false;
+      int spec_chat_events = 0;
+      std::optional<iroh::endpoint::Connection> conn;
+      std::optional<iroh::endpoint::SendStream> send;
+      std::shared_ptr<iroh::endpoint::RecvStream> recv;
+      std::function<void()> read_loop;
+    };
+    auto spec_st = std::make_shared<BotRoomSpecState>();
+    std::weak_ptr<BotRoomSpecState> weak_spec = spec_st;
+    spec_st->read_loop = [weak_spec]() {
+      auto st = weak_spec.lock();
+      if (!st || !st->recv) return;
+      st->recv->read_exact(4, [weak_spec](auto hres) {
+        auto st2 = weak_spec.lock();
+        if (!st2 || hres.is_err()) return;
+        auto len_opt = ValidateQuicFrameLength(hres.value());
+        if (!len_opt.has_value()) return;
+        st2->recv->read_exact(*len_opt, [weak_spec](auto bres) {
+          auto st3 = weak_spec.lock();
+          if (!st3 || bres.is_err()) return;
+          const auto& b = bres.value();
+          auto m = nlohmann::json::parse(
+              std::string(reinterpret_cast<const char*>(b.data()), b.size()),
+              nullptr, false);
+          if (!m.is_discarded()) {
+            const std::string t = JsonGetString(m, "type", "");
+            if (t == "ROOM_SNAPSHOT") st3->got_snap = true;
+            if (t == "CHAT_EVENT" &&
+                JsonGetString(m["entry"], "channel", "") == "spectator") {
+              ++st3->spec_chat_events;
+            }
+          }
+          st3->read_loop();
+        });
+      });
+    };
+
+    const auto spec_sk = iroh::base::SecretKey::generate();
+    auto spec_tr = test_net->create_transport(spec_sk.public_key());
+    auto spec_ep =
+        iroh::endpoint::Endpoint::builder(iroh::endpoint::Preset::Empty)
+            .secret_key(spec_sk)
+            .relay_mode(iroh::endpoint::RelayMode::disabled())
+            .net_report_config(
+                iroh::net::net_report::NetReportConfig::minimal())
+            .add_custom_transport(spec_tr.value())
+            .address_lookup(test_net->address_lookup())
+            .bind(loop, http, ws)
+            .value();
+
+    spec_ep.connect(target, kMatchAlpn, [spec_st](auto cres) {
+      CHECK(cres.is_ok());
+      if (cres.is_err()) return;
+      spec_st->conn = std::move(cres.value());
+      auto [s, r] = std::move(spec_st->conn->open_bi().value());
+      spec_st->send = std::move(s);
+      spec_st->recv =
+          std::make_shared<iroh::endpoint::RecvStream>(std::move(r));
+      std::vector<uint8_t> f;
+      CHECK(EncodeQuicFrame(
+          {
+              {"type", "HELLO"},
+              {"proto", 1},
+              {"gameId", "connect4"},
+              {"R", 6},
+              {"C", 7},
+              {"role", "spectator"},
+              {"name", "LobbySpec"},
+          },
+          f));
+      spec_st->send->write_all(std::move(f), [](auto) {});
+      spec_st->read_loop();
+    });
+    CHECK(RunLoopUntil(loop, [&]() { return spec_st->got_snap; }, 4000));
+
+    {
+      std::vector<uint8_t> cf;
+      CHECK(EncodeQuicFrame(
+          {{"type", "CHAT"},
+           {"channel", "spectator"},
+           {"text", "Lobby kibitz before bot guest"}},
+          cf));
+      spec_st->send->write_all(std::move(cf), [](auto) {});
+    }
+    CHECK(RunLoopUntil(
+        loop, [&]() { return spec_st->spec_chat_events == 1; }, 3000));
+
+    // Now HeadlessGuestRunner (native_bot) joins -> bothSeatsAreBots becomes true,
+    // unlocking the lobby spectator chat immediately in ROOM_SNAPSHOT!
+    HeadlessGuestRunner::Options gopts;
+    gopts.ticket = *ticket_opt;
+    gopts.bot_name = "BotGuest";
+    gopts.auto_rematch = true;
+    gopts.test_network = test_net;
+    gopts.on_match_end = [&](const nlohmann::json& end_msg) {
+      guest_ended_mid = JsonGetUint64(end_msg, "matchId", 0);
+    };
+
+    auto guest = std::make_shared<HeadlessGuestRunner>(
+        loop, http, ws, guest_worker, std::move(gopts));
+    CHECK(guest->Start(err));
+    CHECK(RunLoopUntil(
+        loop, [&]() { return guest->assigned_seat() == 1; }, 4000));
+    CHECK(host->both_seats_are_bots());
+    CHECK_EQ(guest->spectator_chat().size(), 1U);
+    CHECK_EQ(JsonGetString(guest->spectator_chat()[0], "text", ""),
+             "Lobby kibitz before bot guest");
+
+    // Live spectator chat while both seats are bots forwards immediately to Guest!
+    {
+      std::vector<uint8_t> cf;
+      CHECK(EncodeQuicFrame(
+          {{"type", "CHAT"},
+           {"channel", "match"},
+           {"text", "Live bot-vs-bot kibitz"}},
+          cf));
+      spec_st->send->write_all(std::move(cf), [](auto) {});
+    }
+    CHECK(guest->SendChat("match", "GLHF Game 1"));
+    CHECK(RunLoopUntil(
+        loop,
+        [&]() {
+          return guest->spectator_chat().size() == 2U &&
+                 guest->match_chat().size() == 1U;
+        },
+        3000));
+    CHECK_EQ(JsonGetString(guest->spectator_chat()[1], "text", ""),
+             "Live bot-vs-bot kibitz");
+    CHECK(JsonGetBool(guest->spectator_chat()[1], "revealed", false));
+
+    // Start Game 1 -> play to terminal MATCH_END
+    CHECK(host->StartMatch());
+    CHECK(RunLoopUntil(
+        loop,
+        [&]() { return host_ended_mid == 1ULL && guest_ended_mid == 1ULL; },
+        10000));
+
+    // Trigger rematch (Game 2) -> verify chat history is NOT cleared on rematch!
+    CHECK(guest->SendRematchOffer(/*swap_sides=*/false));
+    CHECK(RunLoopUntil(
+        loop,
+        [&]() { return host_ended_mid == 2ULL && guest_ended_mid == 2ULL; },
+        10000));
+    CHECK_EQ(host->match_id(), 2ULL);
+    CHECK_EQ(guest->match_id(), 2ULL);
+    CHECK_EQ(guest->match_chat().size(), 1U);
+    CHECK_EQ(JsonGetString(guest->match_chat()[0], "text", ""), "GLHF Game 1");
+    CHECK_EQ(guest->spectator_chat().size(), 2U);
+
+    spec_ep.close();
+    guest->Stop();
+    host->Stop();
+    RunLoopFor(loop, 30);
+    guest_worker.Stop();
+    host_worker.Stop();
+  }
+
+  // --- 7B: Human-vs-Bot Fair Play Rematch Isolation (Game 1 spectator chat stays
+  //         revealed during live Game 2 + reconnect, while Game 2 live spectator
+  //         chat stays hidden until Game 2 ends) ---
+  {
+    EngineConfig host_cfg;
+    host_cfg.protocol = EngineProtocol::kNdjson;
+    host_cfg.cmd_argv = BuildBotArgv(py_prefix, "mock_ndjson_bot.py");
+    host_cfg.game_id = "connect4";
+    host_cfg.rows = 6;
+    host_cfg.cols = 7;
+    host_cfg.side = 2;  // Seat 1 is Human Guest (moves first)
+
+    EngineWorker host_worker;
+    CHECK(host_worker.Start(loop, host_cfg, err));
+
+    HeadlessHostRunner::Options hopts;
+    hopts.game_id = "connect4";
+    hopts.host_seat = 2;
+    hopts.host_seat_type = "native_bot";
+    hopts.policy = "fair";
+    hopts.auto_rematch = true;
+    hopts.print_ticket = false;
+    hopts.test_network = test_net;
+
+    auto host = std::make_shared<HeadlessHostRunner>(
+        loop, http, ws, host_worker, std::move(hopts));
+    CHECK(host->Start(err));
+    auto ticket_opt = DecodeMatchTicket(host->ticket(), err);
+    CHECK(ticket_opt.has_value());
+    const auto target_id =
+        iroh::base::EndpointId::from_str(ticket_opt->endpoint_id_hex).value();
+    iroh::base::EndpointAddr target(target_id);
+    target.with_custom_addr(iroh::net::to_test_custom_addr(target_id));
+
+    struct RawPeerState {
+      bool got_snap = false;
+      nlohmann::json last_snap;
+      int spec_chat_events = 0;
+      int match_chat_events = 0;
+      uint64_t last_rematch_mid = 0;
+      uint64_t last_ended_mid = 0;
+      nlohmann::json last_unlock;
+      int unlock_count = 0;
+      std::optional<iroh::endpoint::Connection> conn;
+      std::optional<iroh::endpoint::SendStream> send;
+      std::shared_ptr<iroh::endpoint::RecvStream> recv;
+      std::function<void()> read_loop;
+    };
+    auto attach_reader = [](const std::shared_ptr<RawPeerState>& st) {
+      std::weak_ptr<RawPeerState> weak_st = st;
+      st->read_loop = [weak_st]() {
+        auto s = weak_st.lock();
+        if (!s || !s->recv) return;
+        s->recv->read_exact(4, [weak_st](auto hres) {
+          auto s2 = weak_st.lock();
+          if (!s2 || hres.is_err()) return;
+          auto len_opt = ValidateQuicFrameLength(hres.value());
+          if (!len_opt.has_value()) return;
+          s2->recv->read_exact(*len_opt, [weak_st](auto bres) {
+            auto s3 = weak_st.lock();
+            if (!s3 || bres.is_err()) return;
+            const auto& b = bres.value();
+            auto m = nlohmann::json::parse(
+                std::string(reinterpret_cast<const char*>(b.data()), b.size()),
+                nullptr, false);
+            if (!m.is_discarded()) {
+              const std::string t = JsonGetString(m, "type", "");
+              if (t == "ROOM_SNAPSHOT") {
+                s3->last_snap = m;
+                s3->got_snap = true;
+              } else if (t == "CHAT_EVENT") {
+                if (JsonGetString(m["entry"], "channel", "") == "spectator") {
+                  ++s3->spec_chat_events;
+                } else {
+                  ++s3->match_chat_events;
+                }
+              } else if (t == "REMATCH_START") {
+                s3->last_rematch_mid = JsonGetUint64(m, "matchId", 0);
+              } else if (t == "MATCH_END") {
+                s3->last_ended_mid = JsonGetUint64(m, "matchId", 0);
+              } else if (t == "SPECTATOR_CHAT_UNLOCK") {
+                s3->last_unlock = m["spectatorChat"];
+                ++s3->unlock_count;
+              }
+            }
+            s3->read_loop();
+          });
+        });
+      };
+    };
+
+    // Connect Spectator
+    auto spec_st = std::make_shared<RawPeerState>();
+    attach_reader(spec_st);
+    const auto spec_sk = iroh::base::SecretKey::generate();
+    auto spec_ep =
+        iroh::endpoint::Endpoint::builder(iroh::endpoint::Preset::Empty)
+            .secret_key(spec_sk)
+            .relay_mode(iroh::endpoint::RelayMode::disabled())
+            .net_report_config(
+                iroh::net::net_report::NetReportConfig::minimal())
+            .add_custom_transport(
+                test_net->create_transport(spec_sk.public_key()).value())
+            .address_lookup(test_net->address_lookup())
+            .bind(loop, http, ws)
+            .value();
+    spec_ep.connect(target, kMatchAlpn, [spec_st](auto cres) {
+      CHECK(cres.is_ok());
+      if (cres.is_err()) return;
+      spec_st->conn = std::move(cres.value());
+      auto [s, r] = std::move(spec_st->conn->open_bi().value());
+      spec_st->send = std::move(s);
+      spec_st->recv =
+          std::make_shared<iroh::endpoint::RecvStream>(std::move(r));
+      std::vector<uint8_t> f;
+      CHECK(EncodeQuicFrame(
+          {{"type", "HELLO"},
+           {"proto", 1},
+           {"gameId", "connect4"},
+           {"R", 6},
+           {"C", 7},
+           {"role", "spectator"},
+           {"name", "FairSpec"}},
+          f));
+      spec_st->send->write_all(std::move(f), [](auto) {});
+      spec_st->read_loop();
+    });
+    CHECK(RunLoopUntil(loop, [&]() { return spec_st->got_snap; }, 4000));
+
+    // Connect Human Guest (Seat 1)
+    auto human_st = std::make_shared<RawPeerState>();
+    attach_reader(human_st);
+    const auto human_sk = iroh::base::SecretKey::generate();
+    auto human_ep =
+        iroh::endpoint::Endpoint::builder(iroh::endpoint::Preset::Empty)
+            .secret_key(human_sk)
+            .relay_mode(iroh::endpoint::RelayMode::disabled())
+            .net_report_config(
+                iroh::net::net_report::NetReportConfig::minimal())
+            .add_custom_transport(
+                test_net->create_transport(human_sk.public_key()).value())
+            .address_lookup(test_net->address_lookup())
+            .bind(loop, http, ws)
+            .value();
+    human_ep.connect(target, kMatchAlpn, [human_st](auto cres) {
+      CHECK(cres.is_ok());
+      if (cres.is_err()) return;
+      human_st->conn = std::move(cres.value());
+      auto [s, r] = std::move(human_st->conn->open_bi().value());
+      human_st->send = std::move(s);
+      human_st->recv =
+          std::make_shared<iroh::endpoint::RecvStream>(std::move(r));
+      std::vector<uint8_t> f;
+      CHECK(EncodeQuicFrame(
+          {{"type", "HELLO"},
+           {"proto", 1},
+           {"gameId", "connect4"},
+           {"R", 6},
+           {"C", 7},
+           {"role", "player"},
+           {"seatType", "human"},
+           {"name", "HumanChallenger"}},
+          f));
+      human_st->send->write_all(std::move(f), [](auto) {});
+      human_st->read_loop();
+    });
+    CHECK(RunLoopUntil(loop, [&]() { return human_st->got_snap; }, 4000));
+    CHECK(!host->both_seats_are_bots());
+    const std::string resume_tok =
+        JsonGetString(human_st->last_snap, "sessionToken", "");
+    CHECK(!resume_tok.empty());
+
+    // Live Game 1 spectator chat MUST be hidden from Human Guest
+    {
+      std::vector<uint8_t> cf;
+      CHECK(EncodeQuicFrame(
+          {{"type", "CHAT"},
+           {"channel", "spectator"},
+           {"text", "Game1 secret eval"}},
+          cf));
+      spec_st->send->write_all(std::move(cf), [](auto) {});
+    }
+    CHECK(RunLoopUntil(
+        loop, [&]() { return spec_st->spec_chat_events == 1; }, 3000));
+    RunLoopFor(loop, 40);
+    CHECK_EQ(human_st->spec_chat_events, 0);
+
+    // Human Guest resigns Game 1 -> receives SPECTATOR_CHAT_UNLOCK for Game 1
+    {
+      std::vector<uint8_t> rf;
+      CHECK(EncodeQuicFrame({{"type", "RESIGN"}, {"matchId", 1}}, rf));
+      human_st->send->write_all(std::move(rf), [](auto) {});
+    }
+    CHECK(RunLoopUntil(
+        loop,
+        [&]() {
+          return human_st->last_ended_mid == 1ULL &&
+                 human_st->unlock_count == 1;
+        },
+        3000));
+    CHECK_EQ(human_st->last_unlock.size(), 1U);
+    CHECK_EQ(JsonGetString(human_st->last_unlock[0], "text", ""),
+             "Game1 secret eval");
+
+    // Human Guest sends match chat + REMATCH_OFFER -> Game 2 starts!
+    {
+      std::vector<uint8_t> cf;
+      CHECK(EncodeQuicFrame(
+          {{"type", "CHAT"}, {"channel", "match"}, {"text", "Rematch time!"}},
+          cf));
+      human_st->send->write_all(std::move(cf), [](auto) {});
+      std::vector<uint8_t> rof;
+      CHECK(EncodeQuicFrame(
+          {{"type", "REMATCH_OFFER"}, {"matchId", 1}, {"swapSides", false}},
+          rof));
+      human_st->send->write_all(std::move(rof), [](auto) {});
+    }
+    CHECK(RunLoopUntil(
+        loop, [&]() { return human_st->last_rematch_mid == 2ULL; }, 3000));
+
+    // Live Game 2 spectator chat MUST stay hidden from Human Guest
+    {
+      std::vector<uint8_t> cf;
+      CHECK(EncodeQuicFrame(
+          {{"type", "CHAT"},
+           {"channel", "spectator"},
+           {"text", "Game2 secret eval"}},
+          cf));
+      spec_st->send->write_all(std::move(cf), [](auto) {});
+    }
+    CHECK(RunLoopUntil(
+        loop, [&]() { return spec_st->spec_chat_events == 2; }, 3000));
+    RunLoopFor(loop, 40);
+    CHECK_EQ(human_st->spec_chat_events, 0);
+
+    // Simulate Guest tab refresh / reconnect during live Game 2 with a fresh
+    // SecretKey + resumeToken: ROOM_SNAPSHOT must preserve "Rematch time!" AND
+    // revealed "Game1 secret eval", while keeping "Game2 secret eval" hidden!
+    auto resumed_st = std::make_shared<RawPeerState>();
+    attach_reader(resumed_st);
+    const auto resumed_sk = iroh::base::SecretKey::generate();
+    auto resumed_ep =
+        iroh::endpoint::Endpoint::builder(iroh::endpoint::Preset::Empty)
+            .secret_key(resumed_sk)
+            .relay_mode(iroh::endpoint::RelayMode::disabled())
+            .net_report_config(
+                iroh::net::net_report::NetReportConfig::minimal())
+            .add_custom_transport(
+                test_net->create_transport(resumed_sk.public_key()).value())
+            .address_lookup(test_net->address_lookup())
+            .bind(loop, http, ws)
+            .value();
+    resumed_ep.connect(target, kMatchAlpn, [resumed_st, resume_tok](auto cres) {
+      CHECK(cres.is_ok());
+      if (cres.is_err()) return;
+      resumed_st->conn = std::move(cres.value());
+      auto [s, r] = std::move(resumed_st->conn->open_bi().value());
+      resumed_st->send = std::move(s);
+      resumed_st->recv =
+          std::make_shared<iroh::endpoint::RecvStream>(std::move(r));
+      std::vector<uint8_t> f;
+      CHECK(EncodeQuicFrame(
+          {{"type", "HELLO"},
+           {"proto", 1},
+           {"gameId", "connect4"},
+           {"R", 6},
+           {"C", 7},
+           {"role", "player"},
+           {"seatType", "human"},
+           {"name", "HumanChallenger"},
+           {"resumeToken", resume_tok}},
+          f));
+      resumed_st->send->write_all(std::move(f), [](auto) {});
+      resumed_st->read_loop();
+    });
+    CHECK(RunLoopUntil(loop, [&]() { return resumed_st->got_snap; }, 4000));
+    CHECK_EQ(JsonGetUint64(resumed_st->last_snap, "matchId", 0), 2ULL);
+    CHECK(JsonGetBool(resumed_st->last_snap, "matchStarted", false));
+    CHECK(!JsonGetBool(resumed_st->last_snap, "matchEnded", true));
+    CHECK_EQ(resumed_st->last_snap["matchChat"].size(), 1U);
+    CHECK_EQ(JsonGetString(resumed_st->last_snap["matchChat"][0], "text", ""),
+             "Rematch time!");
+    CHECK_EQ(resumed_st->last_snap["spectatorChat"].size(), 1U);
+    CHECK_EQ(
+        JsonGetString(resumed_st->last_snap["spectatorChat"][0], "text", ""),
+        "Game1 secret eval");
+
+    // End Game 2 -> SPECTATOR_CHAT_UNLOCK contains ONLY newly revealed Game 2 msg!
+    {
+      std::vector<uint8_t> rf;
+      CHECK(EncodeQuicFrame({{"type", "RESIGN"}, {"matchId", 2}}, rf));
+      resumed_st->send->write_all(std::move(rf), [](auto) {});
+    }
+    CHECK(RunLoopUntil(
+        loop,
+        [&]() {
+          return resumed_st->last_ended_mid == 2ULL &&
+                 resumed_st->unlock_count == 1;
+        },
+        3000));
+    CHECK_EQ(resumed_st->last_unlock.size(), 1U);
+    CHECK_EQ(JsonGetString(resumed_st->last_unlock[0], "text", ""),
+             "Game2 secret eval");
+
+    resumed_ep.close();
+    human_ep.close();
+    spec_ep.close();
+    host->Stop();
+    RunLoopFor(loop, 30);
+    host_worker.Stop();
+  }
+
+  // --- 7C: Bot Guest Reconnect at ply > 0 with fresh ephemeral SecretKey and
+  //         omitted seatType preserves worker_bot seatType & bothSeatsAreBots ---
+  {
+    EngineConfig host_cfg;
+    host_cfg.protocol = EngineProtocol::kNdjson;
+    host_cfg.cmd_argv = BuildBotArgv(py_prefix, "mock_ndjson_bot.py");
+    host_cfg.game_id = "connect4";
+    host_cfg.rows = 6;
+    host_cfg.cols = 7;
+    host_cfg.side = 2;
+
+    EngineWorker host_worker;
+    CHECK(host_worker.Start(loop, host_cfg, err));
+
+    HeadlessHostRunner::Options hopts;
+    hopts.game_id = "connect4";
+    hopts.host_seat = 2;
+    hopts.host_seat_type = "native_bot";
+    hopts.policy = "fair";
+    hopts.print_ticket = false;
+    hopts.test_network = test_net;
+
+    auto host = std::make_shared<HeadlessHostRunner>(
+        loop, http, ws, host_worker, std::move(hopts));
+    CHECK(host->Start(err));
+    auto ticket_opt = DecodeMatchTicket(host->ticket(), err);
+    CHECK(ticket_opt.has_value());
+    const auto target_id =
+        iroh::base::EndpointId::from_str(ticket_opt->endpoint_id_hex).value();
+    iroh::base::EndpointAddr target(target_id);
+    target.with_custom_addr(iroh::net::to_test_custom_addr(target_id));
+
+    struct BotGuestState {
+      bool got_snap = false;
+      nlohmann::json snap;
+      std::optional<iroh::endpoint::Connection> conn;
+      std::optional<iroh::endpoint::SendStream> send;
+      std::shared_ptr<iroh::endpoint::RecvStream> recv;
+      std::function<void()> read_loop;
+    };
+    auto make_bot_reader = [](const std::shared_ptr<BotGuestState>& st) {
+      std::weak_ptr<BotGuestState> weak_st = st;
+      st->read_loop = [weak_st]() {
+        auto s = weak_st.lock();
+        if (!s || !s->recv) return;
+        s->recv->read_exact(4, [weak_st](auto hres) {
+          auto s2 = weak_st.lock();
+          if (!s2 || hres.is_err()) return;
+          auto len_opt = ValidateQuicFrameLength(hres.value());
+          if (!len_opt.has_value()) return;
+          s2->recv->read_exact(*len_opt, [weak_st](auto bres) {
+            auto s3 = weak_st.lock();
+            if (!s3 || bres.is_err()) return;
+            const auto& b = bres.value();
+            auto m = nlohmann::json::parse(
+                std::string(reinterpret_cast<const char*>(b.data()), b.size()),
+                nullptr, false);
+            if (!m.is_discarded() &&
+                JsonGetString(m, "type", "") == "ROOM_SNAPSHOT") {
+              s3->snap = m;
+              s3->got_snap = true;
+            }
+            s3->read_loop();
+          });
+        });
+      };
+    };
+
+    auto g1_st = std::make_shared<BotGuestState>();
+    make_bot_reader(g1_st);
+    const auto g1_sk = iroh::base::SecretKey::generate();
+    auto g1_ep =
+        iroh::endpoint::Endpoint::builder(iroh::endpoint::Preset::Empty)
+            .secret_key(g1_sk)
+            .relay_mode(iroh::endpoint::RelayMode::disabled())
+            .net_report_config(
+                iroh::net::net_report::NetReportConfig::minimal())
+            .add_custom_transport(
+                test_net->create_transport(g1_sk.public_key()).value())
+            .address_lookup(test_net->address_lookup())
+            .bind(loop, http, ws)
+            .value();
+    g1_ep.connect(target, kMatchAlpn, [g1_st](auto cres) {
+      CHECK(cres.is_ok());
+      if (cres.is_err()) return;
+      g1_st->conn = std::move(cres.value());
+      auto [s, r] = std::move(g1_st->conn->open_bi().value());
+      g1_st->send = std::move(s);
+      g1_st->recv = std::make_shared<iroh::endpoint::RecvStream>(std::move(r));
+      std::vector<uint8_t> f;
+      CHECK(EncodeQuicFrame(
+          {{"type", "HELLO"},
+           {"proto", 1},
+           {"gameId", "connect4"},
+           {"R", 6},
+           {"C", 7},
+           {"role", "player"},
+           {"seatType", "worker_bot"},
+           {"name", "BrowserWorkerBot"}},
+          f));
+      g1_st->send->write_all(std::move(f), [](auto) {});
+      g1_st->read_loop();
+    });
+    CHECK(RunLoopUntil(loop, [&]() { return g1_st->got_snap; }, 4000));
+    CHECK(host->both_seats_are_bots());
+    const std::string tok = JsonGetString(g1_st->snap, "sessionToken", "");
+    CHECK(!tok.empty());
+
+    // Play 1 move from Seat 1 (ply 1) and wait for Host bot reply (ply 2)
+    {
+      std::vector<uint8_t> mf;
+      CHECK(EncodeQuicFrame(
+          {{"type", "MOVE"},
+           {"matchId", 1},
+           {"stateEpoch", 0},
+           {"ply", 1},
+           {"moveId", 3}},
+          mf));
+      g1_st->send->write_all(std::move(mf), [](auto) {});
+    }
+    CHECK(RunLoopUntil(loop, [&]() { return host->current_ply() == 2; }, 5000));
+
+    // Reconnect from a brand-new SecretKey with resumeToken and NO seatType field!
+    auto g2_st = std::make_shared<BotGuestState>();
+    make_bot_reader(g2_st);
+    const auto g2_sk = iroh::base::SecretKey::generate();
+    auto g2_ep =
+        iroh::endpoint::Endpoint::builder(iroh::endpoint::Preset::Empty)
+            .secret_key(g2_sk)
+            .relay_mode(iroh::endpoint::RelayMode::disabled())
+            .net_report_config(
+                iroh::net::net_report::NetReportConfig::minimal())
+            .add_custom_transport(
+                test_net->create_transport(g2_sk.public_key()).value())
+            .address_lookup(test_net->address_lookup())
+            .bind(loop, http, ws)
+            .value();
+    g2_ep.connect(target, kMatchAlpn, [g2_st, tok](auto cres) {
+      CHECK(cres.is_ok());
+      if (cres.is_err()) return;
+      g2_st->conn = std::move(cres.value());
+      auto [s, r] = std::move(g2_st->conn->open_bi().value());
+      g2_st->send = std::move(s);
+      g2_st->recv = std::make_shared<iroh::endpoint::RecvStream>(std::move(r));
+      std::vector<uint8_t> f;
+      CHECK(EncodeQuicFrame(
+          {{"type", "HELLO"},
+           {"proto", 1},
+           {"gameId", "connect4"},
+           {"R", 6},
+           {"C", 7},
+           {"role", "player"},
+           {"name", "BrowserWorkerBot"},
+           {"resumeToken", tok}},
+          f));
+      g2_st->send->write_all(std::move(f), [](auto) {});
+      g2_st->read_loop();
+    });
+    CHECK(RunLoopUntil(loop, [&]() { return g2_st->got_snap; }, 4000));
+    CHECK_EQ(JsonGetInt(g2_st->snap, "ply", 0), 2);
+    CHECK_EQ(JsonGetString(g2_st->snap["seats"]["1"], "seatType", ""),
+             "worker_bot");
+    CHECK(JsonGetBool(g2_st->snap["seats"]["1"], "connected", false));
+    CHECK(host->both_seats_are_bots());
+
+    g2_ep.close();
+    g1_ep.close();
+    host->Stop();
+    RunLoopFor(loop, 30);
+    host_worker.Stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1826,6 +2645,7 @@ int main() {
   TestLocalWebSocketPairingAndStrictFailures(py_prefix);
   TestIrohQuicPairingAndReconnect(py_prefix);
   TestHeadlessHostAndGuestIntegration(py_prefix);
+  TestBotVsBotChatRematchAndReconnect(py_prefix);
 
   if (g_failures > 0) {
     std::cerr << "[FAILED] " << g_failures << " check(s) failed in bridge_test\n";

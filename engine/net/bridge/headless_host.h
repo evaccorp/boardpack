@@ -43,6 +43,7 @@ class HeadlessHostRunner
   struct Options {
     std::string game_id;
     int host_seat = 1;  // 1 or 2
+    std::string host_seat_type = "native_bot";
     std::string host_name = "BoardPack Host Bot";
     ClockConfig clock_cfg;
     std::string go_rules;         // "chinese"/"japanese" for Go, "" otherwise
@@ -99,6 +100,7 @@ class HeadlessHostRunner
   }
   size_t spectator_count() const noexcept { return spectators_.size(); }
   bool has_connected_guest() const noexcept { return guest_peer_ != nullptr; }
+  bool both_seats_are_bots() const noexcept { return BothSeatsAreBots(); }
 
  private:
   struct PeerSession;
@@ -167,6 +169,7 @@ class HeadlessHostRunner
   void ClearTurnTimers();
   void RescheduleTimers();
   void CheckAuthoritativeClockNow();
+  bool BothSeatsAreBots(const GuestProfile* override_guest = nullptr) const noexcept;
   std::vector<int32_t> CurrentHistoryIds() const;
   EngineConfig MakeHostEngineConfig() const;
 

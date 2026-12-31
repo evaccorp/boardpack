@@ -203,6 +203,42 @@ void HeadlessGuestRunner::CancelInFlightThink() {
   worker_.CancelActiveThink();
 }
 
+void HeadlessGuestRunner::MergeChatEntries(std::vector<nlohmann::json>& dst,
+                                           const nlohmann::json& arr,
+                                           bool force_revealed) {
+  if (!arr.is_array()) return;
+  for (const auto& item : arr) {
+    if (!item.is_object()) continue;
+    nlohmann::json entry = item;
+    if (force_revealed) {
+      entry["revealed"] = true;
+    }
+    uint64_t id = 0;
+    const bool has_id = JsonHasUint64(entry, "id", id);
+    bool updated = false;
+    if (has_id) {
+      for (auto& existing : dst) {
+        uint64_t ex_id = 0;
+        if (JsonHasUint64(existing, "id", ex_id) && ex_id == id) {
+          if (JsonGetBool(entry, "revealed", false)) {
+            existing["revealed"] = true;
+          }
+          updated = true;
+          break;
+        }
+      }
+    }
+    if (!updated) {
+      dst.push_back(std::move(entry));
+    }
+  }
+  if (dst.size() > kChatRingCap) {
+    dst.erase(dst.begin(),
+              dst.begin() +
+                  static_cast<std::ptrdiff_t>(dst.size() - kChatRingCap));
+  }
+}
+
 bool HeadlessGuestRunner::SendChat(std::string_view channel,
                                    std::string_view text) {
   if (stopped_ || !welcomed_) return false;
@@ -212,6 +248,16 @@ bool HeadlessGuestRunner::SendChat(std::string_view channel,
       {"type", "CHAT"},
       {"channel", std::string(channel)},
       {"text", cleaned},
+  });
+  return true;
+}
+
+bool HeadlessGuestRunner::SendRematchOffer(bool swap_sides) {
+  if (stopped_ || !welcomed_ || !match_ended_) return false;
+  SendFrame({
+      {"type", "REMATCH_OFFER"},
+      {"matchId", match_id_},
+      {"swapSides", swap_sides},
   });
   return true;
 }
@@ -448,6 +494,13 @@ bool HeadlessGuestRunner::ApplySnapshot(const nlohmann::json& snap,
   match_ended_ = JsonGetBool(snap, "matchEnded", false);
   if (snap.contains("sessionToken") && snap["sessionToken"].is_string()) {
     session_token_ = snap["sessionToken"].get<std::string>();
+  }
+  if (snap.contains("matchChat")) {
+    MergeChatEntries(match_chat_, snap["matchChat"], /*force_revealed=*/true);
+  }
+  if (snap.contains("spectatorChat")) {
+    MergeChatEntries(spectator_chat_, snap["spectatorChat"],
+                     /*force_revealed=*/false);
   }
 
   std::vector<int32_t> history_ids;
@@ -821,6 +874,28 @@ void HeadlessGuestRunner::HandleFrame(uint64_t gen,
     }
     if (!opts_.auto_rematch) {
       Stop(true, "match_ended");
+    }
+    return;
+  }
+
+  if (type == "CHAT_EVENT") {
+    if (msg.contains("entry") && msg["entry"].is_object()) {
+      const auto& entry = msg["entry"];
+      nlohmann::json arr = nlohmann::json::array({entry});
+      if (JsonGetString(entry, "channel", "") == "spectator") {
+        MergeChatEntries(spectator_chat_, arr, /*force_revealed=*/false);
+      } else {
+        MergeChatEntries(match_chat_, arr, /*force_revealed=*/true);
+      }
+    }
+    return;
+  }
+
+  if (type == "SPECTATOR_CHAT_UNLOCK") {
+    if (JsonGetUint64(msg, "matchId", 0) != match_id_) return;
+    if (msg.contains("spectatorChat")) {
+      MergeChatEntries(spectator_chat_, msg["spectatorChat"],
+                       /*force_revealed=*/true);
     }
     return;
   }

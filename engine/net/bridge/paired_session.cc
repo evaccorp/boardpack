@@ -806,8 +806,16 @@ void IrohPairedRunner::HandleInboundFrame(uint64_t gen,
       welcome_timer_ = iroh::io::kInvalidTimerId;
     }
     if (type == "ERROR" || type == "BRIDGE_ERROR") {
-      FailFatal("Browser rejected pairing (" + JsonGetString(msg, "code", "") +
-                "): " + JsonGetString(msg, "message", ""));
+      const std::string code = JsonGetString(msg, "code", "");
+      const std::string err_msg = JsonGetString(msg, "message", "");
+      // Transient rejection while browser tab is reloading / restoring Encrypted
+      // iroh pairing mode: retry with backoff instead of exiting permanently.
+      if (opts_.auto_reconnect &&
+          (code == "BRIDGE_MODE_INACTIVE" || code == "BAD_HELLO")) {
+        HandleStreamDrop(gen, code + ": " + err_msg);
+        return;
+      }
+      FailFatal("Browser rejected pairing (" + code + "): " + err_msg);
       return;
     }
     if (type != "BRIDGE_WELCOME" || JsonGetInt(msg, "proto", 0) != 1) {

@@ -293,7 +293,41 @@ int64_t FairPlayChatStore::NowMs() const {
   return now_fn_ ? now_fn_() : DefaultWallMs();
 }
 
-void FairPlayChatStore::ResetForRematch() { spectator_chat_.clear(); }
+void FairPlayChatStore::ResetForRematch() {
+  // Intentionally preserve match_chat_ and spectator_chat_ across rematches!
+  // Previously revealed spectator messages (revealed == true) remain visible
+  // during subsequent games; only new unrevealed spectator messages stay hidden.
+}
+
+void FairPlayChatStore::LoadPersisted(const nlohmann::json& match_chat,
+                                      const nlohmann::json& spectator_chat) {
+  match_chat_.clear();
+  spectator_chat_.clear();
+  uint64_t max_id = 0;
+
+  auto ingest = [&](const nlohmann::json& src, std::deque<nlohmann::json>& dst,
+                    bool default_revealed) {
+    if (!src.is_array()) return;
+    const size_t start =
+        src.size() > kChatRingCap ? (src.size() - kChatRingCap) : 0;
+    for (size_t i = start; i < src.size(); ++i) {
+      if (!src[i].is_object()) continue;
+      nlohmann::json item = src[i];
+      uint64_t id = 0;
+      if (JsonHasUint64(item, "id", id) && id > max_id) {
+        max_id = id;
+      }
+      item["revealed"] = JsonGetBool(item, "revealed", default_revealed);
+      dst.push_back(std::move(item));
+    }
+  };
+
+  ingest(match_chat, match_chat_, /*default_revealed=*/true);
+  ingest(spectator_chat, spectator_chat_, /*default_revealed=*/false);
+  if (max_id >= next_msg_id_) {
+    next_msg_id_ = max_id + 1;
+  }
+}
 
 bool FairPlayChatStore::CheckRateLimit(const std::string& peer_key) {
   const int64_t now = NowMs();
@@ -308,7 +342,8 @@ bool FairPlayChatStore::CheckRateLimit(const std::string& peer_key) {
 
 FairPlayChatStore::AcceptResult FairPlayChatStore::AcceptIncomingChat(
     const PeerMeta& peer, std::string_view /*raw_channel*/,
-    std::string_view raw_text, uint64_t match_id, bool match_ended) {
+    std::string_view raw_text, uint64_t match_id, bool match_ended,
+    bool both_seats_are_bots) {
   if (!CheckRateLimit(peer.rate_key)) {
     return AcceptResult{
         false,
@@ -327,6 +362,8 @@ FairPlayChatStore::AcceptResult FairPlayChatStore::AcceptIncomingChat(
   }
 
   const bool is_spec = (peer.role == "spectator");
+  const bool revealed =
+      !is_spec || (policy_ == "open") || match_ended || both_seats_are_bots;
   std::string channel = "match";
   if (policy_ == "fair" && is_spec && !match_ended) {
     channel = "spectator";
@@ -341,6 +378,7 @@ FairPlayChatStore::AcceptResult FairPlayChatStore::AcceptIncomingChat(
       {"seat", peer.seat},
       {"text", text},
       {"ts", NowMs()},
+      {"revealed", revealed},
   };
 
   auto& target_buf =
@@ -350,30 +388,43 @@ FairPlayChatStore::AcceptResult FairPlayChatStore::AcceptIncomingChat(
     target_buf.pop_front();
   }
 
-  const bool forward_to_players =
-      !(policy_ == "fair" && !match_ended && channel == "spectator");
+  const bool forward_to_players = revealed;
   return AcceptResult{true, {}, {}, std::move(entry), forward_to_players, true};
 }
 
 FairPlayChatStore::RoleChatSnapshot FairPlayChatStore::BuildSnapshotForRole(
-    std::string_view role, bool match_ended) const {
+    std::string_view role, bool match_ended, bool both_seats_are_bots) const {
   nlohmann::json m_chat = SliceRecentDeque(match_chat_, kSnapshotChatCap);
-  const bool can_see_spec =
-      (policy_ == "open") || match_ended || (role == "spectator");
-  nlohmann::json s_chat = can_see_spec
-                              ? SliceRecentDeque(spectator_chat_, kSnapshotChatCap)
-                              : nlohmann::json::array();
-  return RoleChatSnapshot{std::move(m_chat), std::move(s_chat)};
+  const bool can_see_all_spec = (policy_ == "open") || match_ended ||
+                                both_seats_are_bots || (role == "spectator");
+  if (can_see_all_spec) {
+    return RoleChatSnapshot{
+        std::move(m_chat),
+        SliceRecentDeque(spectator_chat_, kSnapshotChatCap),
+    };
+  }
+
+  // Live Fair Play player with at least one human/unfilled seat: keep
+  // previously revealed spectator messages (e.g. from Game 1) visible while
+  // filtering out unrevealed live spectator messages from the current game!
+  std::deque<nlohmann::json> revealed_only;
+  for (const auto& e : spectator_chat_) {
+    if (JsonGetBool(e, "revealed", false)) {
+      revealed_only.push_back(e);
+    }
+  }
+  return RoleChatSnapshot{
+      std::move(m_chat),
+      SliceRecentDeque(revealed_only, kSnapshotChatCap),
+  };
 }
 
-nlohmann::json FairPlayChatStore::BuildUnlockPayload(uint64_t match_id) const {
-  std::deque<nlohmann::json> entries;
-  const size_t start =
-      spectator_chat_.size() > kSnapshotChatCap
-          ? (spectator_chat_.size() - kSnapshotChatCap)
-          : 0;
-  for (size_t i = start; i < spectator_chat_.size(); ++i) {
-    entries.push_back(spectator_chat_[i]);
+namespace {
+
+nlohmann::json FitUnlockEntriesToBudget(uint64_t match_id,
+                                        std::deque<nlohmann::json> entries) {
+  while (entries.size() > kSnapshotChatCap) {
+    entries.pop_front();
   }
   while (!entries.empty()) {
     nlohmann::json arr = nlohmann::json::array();
@@ -389,6 +440,32 @@ nlohmann::json FairPlayChatStore::BuildUnlockPayload(uint64_t match_id) const {
     entries.pop_front();
   }
   return nlohmann::json::array();
+}
+
+}  // namespace
+
+nlohmann::json FairPlayChatStore::RevealPendingSpectatorChat(
+    uint64_t match_id) {
+  std::deque<nlohmann::json> newly_revealed;
+  for (auto& e : spectator_chat_) {
+    if (!JsonGetBool(e, "revealed", false)) {
+      e["revealed"] = true;
+      newly_revealed.push_back(e);
+    }
+  }
+  return FitUnlockEntriesToBudget(match_id, std::move(newly_revealed));
+}
+
+nlohmann::json FairPlayChatStore::BuildUnlockPayload(uint64_t match_id) const {
+  std::deque<nlohmann::json> unrevealed;
+  for (const auto& e : spectator_chat_) {
+    if (!JsonGetBool(e, "revealed", false)) {
+      nlohmann::json copy = e;
+      copy["revealed"] = true;
+      unrevealed.push_back(std::move(copy));
+    }
+  }
+  return FitUnlockEntriesToBudget(match_id, std::move(unrevealed));
 }
 
 }  // namespace bp::bridge

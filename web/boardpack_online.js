@@ -278,6 +278,91 @@
     return false;
   }
 
+  function isBotSeatType(seatType) {
+    return seatType === 'builtin_ai' || seatType === 'worker_bot' || seatType === 'native_bot' || seatType === 'bridge_bot';
+  }
+
+  function areBothSeatsBots(seats) {
+    if (!seats || !seats[1] || !seats[2]) return false;
+    return isBotSeatType(seats[1].seatType) && isBotSeatType(seats[2].seatType);
+  }
+
+  function normalizeSavedBridgeConfig(raw) {
+    if (!isPlainObject(raw)) return null;
+    const mode = raw.mode === 'iroh' ? 'iroh' : 'local_ws';
+    const port = (Number.isInteger(raw.port) && raw.port >= BRIDGE_PORT_MIN && raw.port <= BRIDGE_PORT_MAX)
+      ? raw.port
+      : null;
+    const secret = (typeof raw.secret === 'string' && /^[0-9a-f]{1,128}$/i.test(raw.secret.trim()))
+      ? raw.secret.trim().toLowerCase()
+      : null;
+    const engineName = typeof raw.engineName === 'string' ? sanitizeDisplayName(raw.engineName, '') : '';
+    if (!port && !secret && mode !== 'iroh') return null;
+    return { mode, port, secret, engineName };
+  }
+
+  function resolveRestoredSessionController(saved, hasWorkerScript = false) {
+    if (!isPlainObject(saved)) {
+      return {
+        localController: 'human',
+        wireSeatType: 'human',
+        localAiEngineId: null,
+        bridgeConfig: null,
+        shouldReuseGuestSecretKey: false,
+        workerScriptMissing: false,
+      };
+    }
+    const validCtrls = ['human', 'builtin_ai', 'worker_bot', 'bridge_bot'];
+    let ctrl = validCtrls.includes(saved.localController) ? saved.localController : null;
+    if (!ctrl) {
+      const rawWire = saved.role === 'host' ? saved.hostSeatType : saved.seatType;
+      if (rawWire === 'native_bot') ctrl = 'bridge_bot';
+      else if (rawWire === 'builtin_ai' || rawWire === 'worker_bot' || rawWire === 'bridge_bot') ctrl = rawWire;
+      else ctrl = 'human';
+    }
+    let workerScriptMissing = false;
+    if (ctrl === 'worker_bot' && !hasWorkerScript) {
+      ctrl = 'human';
+      workerScriptMissing = true;
+    }
+    const bridgeConfig = ctrl === 'bridge_bot' ? normalizeSavedBridgeConfig(saved.bridgeConfig) : null;
+    const wireSeatType = ctrl === 'bridge_bot' ? 'native_bot' : ctrl;
+    const localAiEngineId = (ctrl === 'builtin_ai' && typeof saved.localAiEngineId === 'string' && saved.localAiEngineId)
+      ? saved.localAiEngineId
+      : null;
+    const shouldReuseGuestSecretKey = Boolean(
+      saved.role === 'player' &&
+      ctrl === 'bridge_bot' &&
+      bridgeConfig &&
+      bridgeConfig.mode === 'iroh' &&
+      isValidHex64(saved.secretKeyHex)
+    );
+    return {
+      localController: ctrl,
+      wireSeatType,
+      localAiEngineId,
+      bridgeConfig,
+      shouldReuseGuestSecretKey,
+      workerScriptMissing,
+    };
+  }
+
+  function upsertChatEntry(buf, entry, cap = CHAT_RING_CAP) {
+    if (!Array.isArray(buf) || !entry) return false;
+    if (Number.isInteger(entry.id)) {
+      const idx = buf.findIndex((x) => x && x.id === entry.id);
+      if (idx >= 0) {
+        buf[idx] = { ...buf[idx], ...entry };
+        return false;
+      }
+    }
+    buf.push(entry);
+    if (buf.length > cap) {
+      buf.splice(0, buf.length - cap);
+    }
+    return true;
+  }
+
   function isValidStateHashHex(s) {
     return typeof s === 'string' && /^[0-9a-f]{16}$/.test(s);
   }
@@ -1330,13 +1415,31 @@
     }
 
     resetForRematch() {
-      // Clear spectator analysis lounge so Game 1 engine chatter doesn't carry into Game 2
-      this.spectatorChat = [];
+      // Preserve both matchChat and previously revealed spectatorChat across rematches;
+      // new Fair Play spectator messages during the next live game stay unrevealed until it ends.
     }
 
-    loadPersisted(matchChat, spectatorChat) {
-      this.matchChat = Array.isArray(matchChat) ? matchChat.slice(-CHAT_RING_CAP) : [];
-      this.spectatorChat = Array.isArray(spectatorChat) ? spectatorChat.slice(-CHAT_RING_CAP) : [];
+    loadPersisted(matchChat, spectatorChat, defaultRevealed = false) {
+      this.matchChat = Array.isArray(matchChat)
+        ? matchChat.slice(-CHAT_RING_CAP).map((e) => (e ? { ...e } : e)).filter(Boolean)
+        : [];
+      this.spectatorChat = Array.isArray(spectatorChat)
+        ? spectatorChat.slice(-CHAT_RING_CAP).map((e) => (e ? {
+            ...e,
+            revealed: typeof e.revealed === 'boolean' ? e.revealed : Boolean(defaultRevealed),
+          } : e)).filter(Boolean)
+        : [];
+      let maxId = 0;
+      for (const arr of [this.matchChat, this.spectatorChat]) {
+        for (const item of arr) {
+          if (item && Number.isInteger(item.id) && item.id > maxId) {
+            maxId = item.id;
+          }
+        }
+      }
+      if (maxId >= this._nextMsgId) {
+        this._nextMsgId = maxId + 1;
+      }
     }
 
     checkRateLimit(peerKey) {
@@ -1356,7 +1459,7 @@
       return true;
     }
 
-    acceptIncomingChat(peerMeta, rawChannel, rawText, matchId, matchEnded) {
+    acceptIncomingChat(peerMeta, rawChannel, rawText, matchId, matchEnded, bothSeatsAreBots = false) {
       if (!this.checkRateLimit(peerMeta.rateKey)) {
         return { ok: false, code: 'CHAT_RATE_LIMIT', error: 'Sending messages too quickly (max 5 per 10s).' };
       }
@@ -1365,12 +1468,13 @@
         return { ok: false, code: 'CHAT_EMPTY', error: 'Empty chat message.' };
       }
 
+      const liveSpectatorUnlocked = (this.policy === 'open') || Boolean(matchEnded) || Boolean(bothSeatsAreBots);
       let channel = 'match';
       if (this.policy === 'fair') {
         if (peerMeta.role === 'spectator') {
           // Unified chat with strict Fair Play isolation: live spectator messages are
-          // always routed to the isolated spectator buffer (never leaked to players)
-          // and unlock chronologically at game over; post-game messages join match chat.
+          // routed to the spectator buffer (hidden from human players until match end,
+          // or revealed live immediately when both players are bots); post-game messages join match chat.
           channel = matchEnded ? 'match' : 'spectator';
         } else {
           channel = 'match';
@@ -1388,6 +1492,7 @@
         seat: peerMeta.seat || 0,
         text,
         ts: this._now(),
+        ...(channel === 'spectator' ? { revealed: liveSpectatorUnlocked } : {}),
       };
 
       const targetBuf = channel === 'spectator' ? this.spectatorChat : this.matchChat;
@@ -1396,19 +1501,42 @@
         targetBuf.splice(0, targetBuf.length - CHAT_RING_CAP);
       }
 
-      const forwardToPlayers = !(this.policy === 'fair' && !matchEnded && channel === 'spectator');
+      const forwardToPlayers = (channel !== 'spectator') || Boolean(entry.revealed);
       return { ok: true, entry, forwardToPlayers, forwardToSpectators: true };
     }
 
-    buildSnapshotForRole(role, matchEnded) {
+    revealAllSpectatorChat() {
+      const newlyRevealed = [];
+      for (const entry of this.spectatorChat) {
+        if (entry && entry.revealed !== true) {
+          entry.revealed = true;
+          newlyRevealed.push(entry);
+        }
+      }
+      return newlyRevealed;
+    }
+
+    buildSnapshotForRole(role, matchEnded, bothSeatsAreBots = false) {
       const mChat = this.matchChat.slice(-SNAPSHOT_CHAT_CAP);
-      const canSeeSpectator = (this.policy === 'open') || Boolean(matchEnded) || (role === 'spectator');
-      const sChat = canSeeSpectator ? this.spectatorChat.slice(-SNAPSHOT_CHAT_CAP) : [];
+      const canSeeAllSpec = (this.policy === 'open') || Boolean(matchEnded) || (role === 'spectator') || Boolean(bothSeatsAreBots);
+      let sChat;
+      if (canSeeAllSpec) {
+        sChat = role === 'player'
+          ? this.spectatorChat.slice(-SNAPSHOT_CHAT_CAP).map((e) => (e ? { ...e, revealed: true } : e)).filter(Boolean)
+          : this.spectatorChat.slice(-SNAPSHOT_CHAT_CAP);
+      } else {
+        // Live Fair Play with at least one human player: keep previously revealed spectator
+        // messages from prior games visible while hiding unrevealed messages from the current game!
+        sChat = this.spectatorChat
+          .filter((e) => e && e.revealed === true)
+          .slice(-SNAPSHOT_CHAT_CAP);
+      }
       return { matchChat: mChat, spectatorChat: sChat };
     }
 
-    buildUnlockPayload(matchId = 0) {
-      const entries = this.spectatorChat.slice(-SNAPSHOT_CHAT_CAP);
+    buildUnlockPayload(matchId = 0, entriesOverride = null) {
+      const source = Array.isArray(entriesOverride) ? entriesOverride : this.spectatorChat;
+      const entries = source.slice(-SNAPSHOT_CHAT_CAP).map((e) => (e ? { ...e, revealed: true } : e)).filter(Boolean);
       while (entries.length > 0) {
         const frame = {
           type: 'SPECTATOR_CHAT_UNLOCK',
@@ -2426,7 +2554,16 @@
           this.boardDriver.applyGoRules(this.goRules);
         }
       }
-      this.chat.loadPersisted(saved.matchChat, saved.spectatorChat);
+      this.chat.loadPersisted(
+        saved.matchChat,
+        saved.spectatorChat,
+        Boolean(this.matchEnded || this.policy === 'open' || this.bothSeatsAreBots())
+      );
+    }
+
+    bothSeatsAreBots(guestProfileOverride = undefined) {
+      const gp = guestProfileOverride !== undefined ? guestProfileOverride : this.guestProfile;
+      return Boolean(gp && isBotSeatType(this.hostSeatType) && isBotSeatType(gp.seatType));
     }
 
     exportPersistedState() {
@@ -2504,7 +2641,10 @@
     buildRoomSnapshot(forRole, assignedSeat, includeSessionToken = false, overrides = null) {
       const st = this.boardDriver.getState();
       const hist = this.boardDriver.getMoveHistory();
-      const chatSnap = this.chat.buildSnapshotForRole(forRole, this.matchEnded);
+      const effBothBots = overrides && overrides.bothSeatsAreBots !== undefined
+        ? Boolean(overrides.bothSeatsAreBots)
+        : this.bothSeatsAreBots(overrides && overrides.guestProfile !== undefined ? overrides.guestProfile : undefined);
+      const chatSnap = this.chat.buildSnapshotForRole(forRole, this.matchEnded, effBothBots);
       const specCount = overrides && Number.isInteger(overrides.spectatorCount)
         ? overrides.spectatorCount
         : this.spectators.size;
@@ -2764,7 +2904,8 @@
 
     async _attachPlayer(conn, stream, hello) {
       const validSeatTypes = ['human', 'builtin_ai', 'worker_bot', 'native_bot'];
-      const reqSeatType = validSeatTypes.includes(hello.seatType) ? hello.seatType : 'human';
+      const hasExplicitSeatType = validSeatTypes.includes(hello.seatType);
+      const reqSeatType = hasExplicitSeatType ? hello.seatType : 'human';
       if (!this.allowAiSeats && reqSeatType !== 'human') {
         await this._sendFatalAndClose(conn, stream, 'AI_SEATS_DISABLED', 'Host disabled AI and Bot seats for this room.', ERR_CODES.SCHEMA_INVALID);
         return;
@@ -2782,7 +2923,8 @@
       }
 
       const nextToken = isReconnecting ? this.guestSessionToken : randomHex(16);
-      const nextEndpointId = isReconnecting ? this.guestEndpointId : conn.remoteId();
+      const nextEndpointId = conn.remoteId() || this.guestEndpointId;
+      const plyNow = this.boardDriver.getMoveHistory().length;
       let nextProfile;
       if (!isReconnecting) {
         nextProfile = {
@@ -2790,20 +2932,20 @@
           seatType: reqSeatType,
         };
       } else {
-        // Lock seatType mid-match; allow updating only at ply === 0
-        const plyNow = this.boardDriver.getMoveHistory().length;
+        // Always preserve existing bot/human seatType on reconnect unless explicitly changed before match starts at ply 0
         const curSeatType = this.guestProfile?.seatType || 'human';
         const curName = this.guestProfile?.name || 'Challenger';
+        const allowUpdateSeatType = hasExplicitSeatType && plyNow === 0 && !this.matchEnded && !this.matchStarted;
         nextProfile = {
           name: (typeof hello.name === 'string' && hello.name) ? sanitizeDisplayName(hello.name, curName) : curName,
-          seatType: (plyNow === 0 && !this.matchEnded) ? reqSeatType : curSeatType,
+          seatType: allowUpdateSeatType ? reqSeatType : curSeatType,
         };
       }
 
-      const plyNow = this.boardDriver.getMoveHistory().length;
       const nextMatchStarted = !isReconnecting
         ? (this.hostSeatType === 'human' && nextProfile.seatType === 'human')
         : (plyNow > 0 ? true : Boolean(this.matchStarted));
+      const nextBothBots = this.bothSeatsAreBots(nextProfile);
 
       // Build and pre-encode initial snapshot BEFORE mutating host seat state or evicting oldPeer
       const snap = this.buildRoomSnapshot('player', this.guestSeat, true, {
@@ -2811,6 +2953,7 @@
         guestProfile: nextProfile,
         guestConnected: true,
         matchStarted: nextMatchStarted,
+        bothSeatsAreBots: nextBothBots,
       });
       const snapFrame = encodeFrame(snap);
 
@@ -2829,6 +2972,19 @@
       this.guestLeftPermanently = false;
       this.matchStarted = nextMatchStarted;
 
+      // If both players are now bots, unlock any pre-join Fair Play spectator messages live!
+      let botUnlockFrame = null;
+      if (this.policy === 'fair' && nextBothBots) {
+        const newlyRevealed = this.chat.revealAllSpectatorChat();
+        if (newlyRevealed.length > 0) {
+          botUnlockFrame = {
+            type: 'SPECTATOR_CHAT_UNLOCK',
+            matchId: this.matchId,
+            spectatorChat: this.chat.buildUnlockPayload(this.matchId, newlyRevealed),
+          };
+        }
+      }
+
       const mySeq = ++this._connSeq;
       const out = new OutboundStreamQueue(stream, {
         maxFrames: MAX_PLAYER_QUEUE_FRAMES,
@@ -2840,6 +2996,9 @@
       const peer = { conn, stream, out, connSeq: mySeq, _lastSnapReqMs: 0 };
       this.guestPeer = peer;
       out.enqueueEncoded(snapFrame, 'snapshot');
+      if (botUnlockFrame) {
+        this.onEvent(botUnlockFrame);
+      }
 
       this._broadcastRoomMeta();
       this._rescheduleTimers();
@@ -2907,13 +3066,15 @@
           msg.channel,
           msg.text,
           this.matchId,
-          this.matchEnded
+          this.matchEnded,
+          this.bothSeatsAreBots()
         );
         if (!res.ok) {
           specPeer.out.enqueue({ type: 'ERROR', code: res.code, message: res.error, fatal: false });
           return;
         }
         this._fanOutChat(res);
+        this._emitPersist();
       } else if (msg.type === 'REQ_SNAPSHOT') {
         this._enqueueSnapshotForPeer('spectator', specPeer);
       } else {
@@ -3072,7 +3233,14 @@
     }
 
     sendChatFromSeat(peerMeta, channel, text, errTargetPeer) {
-      const res = this.chat.acceptIncomingChat(peerMeta, channel, text, this.matchId, this.matchEnded);
+      const res = this.chat.acceptIncomingChat(
+        peerMeta,
+        channel,
+        text,
+        this.matchId,
+        this.matchEnded,
+        this.bothSeatsAreBots()
+      );
       if (!res.ok) {
         if (errTargetPeer) {
           errTargetPeer.out.enqueue({ type: 'ERROR', code: res.code, message: res.error, fatal: false });
@@ -3610,12 +3778,13 @@
       if (this.guestPeer) this.guestPeer.out.enqueue(endPayload);
       for (const [, sp] of this.spectators) sp.out.enqueue(endPayload);
 
-      // Unlock Spectator Lounge backlog for Players in Fair Play mode once game ends!
+      // Unlock unrevealed Spectator Lounge backlog for Players in Fair Play mode once game ends!
       if (this.policy === 'fair') {
+        const newlyRevealed = this.chat.revealAllSpectatorChat();
         const unlockFrame = {
           type: 'SPECTATOR_CHAT_UNLOCK',
           matchId: this.matchId,
-          spectatorChat: this.chat.buildUnlockPayload(this.matchId),
+          spectatorChat: this.chat.buildUnlockPayload(this.matchId, newlyRevealed),
         };
         if (this.guestPeer) this.guestPeer.out.enqueue(unlockFrame);
         this.onEvent(unlockFrame);
@@ -3942,6 +4111,10 @@
       this._reconnectAttempts = 0;
       this._bridgeIncomingHandler = typeof cfg.onBridgeIncoming === 'function' ? cfg.onBridgeIncoming : null;
       this._bridgeAcceptLoopEp = null;
+    }
+
+    bothSeatsAreBots() {
+      return areBothSeatsBots(this.seats);
     }
 
     setBridgeIncomingHandler(fn) {
@@ -4274,6 +4447,8 @@
 
       this._hasInitialSnapshot = true;
       this._snapshotReqInFlight = false;
+      this.roomClosedByHost = false;
+      this.superseded = false;
       if (!isInitialOrReconnect) {
         this.pendingUnackedMove = null;
       }
@@ -4298,8 +4473,18 @@
       if (snap.sessionToken && this.role === 'player') {
         this.resumeToken = snap.sessionToken;
       }
-      if (Array.isArray(snap.matchChat)) this.matchChat = snap.matchChat.slice();
-      if (Array.isArray(snap.spectatorChat)) this.spectatorChat = snap.spectatorChat.slice();
+      if (Array.isArray(snap.matchChat)) {
+        this.matchChat = snap.matchChat.slice(-CHAT_RING_CAP).map((e) => (e ? { ...e } : e)).filter(Boolean);
+      }
+      if (Array.isArray(snap.spectatorChat)) {
+        this.spectatorChat = snap.spectatorChat
+          .slice(-CHAT_RING_CAP)
+          .map((e) => (e ? {
+            ...e,
+            revealed: this.role === 'player' ? (e.revealed !== false) : Boolean(e.revealed),
+          } : e))
+          .filter(Boolean);
+      }
       this.clocks.loadFromWireSnapshot(snap.clocks);
       if (this.matchEnded) this.clocks.stop();
 
@@ -4494,7 +4679,16 @@
         case 'SPECTATOR_CHAT_UNLOCK': {
           if (msg.matchId !== this.matchId) return;
           if (Array.isArray(msg.spectatorChat)) {
-            this.spectatorChat = msg.spectatorChat.slice();
+            for (const item of msg.spectatorChat) {
+              if (!item) continue;
+              upsertChatEntry(this.spectatorChat, { ...item, revealed: true }, CHAT_RING_CAP);
+            }
+            this.spectatorChat.sort((a, b) => {
+              const da = Number.isInteger(a.id) ? a.id : 0;
+              const db = Number.isInteger(b.id) ? b.id : 0;
+              if (da !== db) return da - db;
+              return (a.ts || 0) - (b.ts || 0);
+            });
           }
           this.onEvent(msg);
           break;
@@ -4530,7 +4724,7 @@
           } else {
             this.goRules = null;
           }
-          if (this.policy === 'fair') this.spectatorChat = [];
+          // Keep both matchChat and previously revealed spectatorChat intact across rematches!
           this.clocks.loadFromWireSnapshot(msg.clocks);
           this.boardDriver.resetForRematch();
           this.onEvent(msg);
@@ -4539,10 +4733,13 @@
         }
         case 'CHAT_EVENT': {
           if (msg.entry) {
-            const buf = msg.entry.channel === 'spectator' ? this.spectatorChat : this.matchChat;
-            buf.push(msg.entry);
-            if (buf.length > CHAT_RING_CAP) buf.splice(0, buf.length - CHAT_RING_CAP);
-            this.onEvent(msg);
+            const isSpec = msg.entry.channel === 'spectator';
+            const buf = isSpec ? this.spectatorChat : this.matchChat;
+            const entry = isSpec
+              ? { ...msg.entry, revealed: this.role === 'player' ? (msg.entry.revealed !== false) : Boolean(msg.entry.revealed) }
+              : { ...msg.entry };
+            upsertChatEntry(buf, entry, CHAT_RING_CAP);
+            this.onEvent({ ...msg, entry });
           }
           break;
         }
@@ -4732,7 +4929,7 @@
     }
 
     _scheduleReconnect() {
-      if (this.closed || this.superseded || this._reconnectTimer) return;
+      if (this.closed || this.superseded || this.roomClosedByHost || this._reconnectTimer) return;
       if (this._reconnectAttempts >= 18) {
         this.onEvent({ type: 'RECONNECT_EXHAUSTED' });
         return;
@@ -4740,12 +4937,12 @@
       const delay = Math.min(10000, 600 * Math.pow(1.45, this._reconnectAttempts++));
       this._reconnectTimer = setTimeout(async () => {
         this._reconnectTimer = null;
-        if (this.closed || this.superseded) return;
+        if (this.closed || this.superseded || this.roomClosedByHost) return;
         this.onEvent({ type: 'RECONNECTING', attempt: this._reconnectAttempts });
         try {
           await this._dialHost(this.ticket.relayUrl);
         } catch (err) {
-          if (this.closed || this.superseded || err?.stale) return;
+          if (this.closed || this.superseded || this.roomClosedByHost || err?.stale) return;
           if (err?.fatal) {
             this.onEvent({ type: 'RECONNECT_REJECTED', error: err.message, code: err.protocolCode });
             return;
@@ -6134,7 +6331,13 @@
     try { return typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(key) : null; } catch (_) { return null; }
   }
   function safeSessionSet(key, val) {
-    try { if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(key, val); } catch (_) {}
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(key, val);
+        return true;
+      }
+    } catch (_) {}
+    return false;
   }
   function safeSessionRemove(key) {
     try { if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(key); } catch (_) {}
@@ -6148,6 +6351,41 @@
     const R = hostApi.CFG?.R || GAME_HTML_MAP[GAME_ID]?.R || 8;
     const C = hostApi.CFG?.C || GAME_HTML_MAP[GAME_ID]?.C || 8;
     const SESSION_KEY = SESSION_KEY_PREFIX + GAME_ID;
+    const WORKER_BOT_SESSION_KEY = SESSION_KEY_PREFIX + 'worker_bot_' + GAME_ID;
+    const WORKER_BOT_SESSION_MAX_BYTES = 1536 * 1024;
+
+    function persistWorkerBotScript(botObj) {
+      if (!botObj || !(botObj.bytes instanceof Uint8Array) || botObj.bytes.length === 0) return false;
+      if (botObj.bytes.length > WORKER_BOT_SESSION_MAX_BYTES) return false;
+      try {
+        const payload = JSON.stringify({
+          name: botObj.name || 'CustomBot',
+          size: botObj.size || botObj.bytes.length,
+          b64: base64UrlEncodeBytes(botObj.bytes),
+        });
+        return safeSessionSet(WORKER_BOT_SESSION_KEY, payload);
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function restoreWorkerBotScript() {
+      const raw = safeSessionGet(WORKER_BOT_SESSION_KEY);
+      if (!raw) return null;
+      try {
+        const parsed = JSON.parse(raw);
+        if (!isPlainObject(parsed) || typeof parsed.b64 !== 'string' || !parsed.b64) return null;
+        const bytes = base64UrlDecodeBytes(parsed.b64);
+        if (!bytes || bytes.length === 0 || bytes.length > WORKER_BOT_MAX_BYTES) return null;
+        return {
+          name: sanitizeDisplayName(parsed.name, 'CustomBot'),
+          bytes,
+          size: Number.isInteger(parsed.size) && parsed.size > 0 ? parsed.size : bytes.length,
+        };
+      } catch (_) {
+        return null;
+      }
+    }
 
     const $ = (id) => (typeof document !== 'undefined' ? document.getElementById(id) : null);
     const dom = Object.assign({
@@ -6970,16 +7208,24 @@
     // -------------------------------------------------------------------------
     // Unified Plain-Text Chat UI (With Strict Wire-Level Fair Play Isolation)
     // -------------------------------------------------------------------------
+    function isBothSeatsBotsActive() {
+      if (hostEngine) return hostEngine.bothSeatsAreBots();
+      if (clientEngine) return clientEngine.bothSeatsAreBots();
+      return false;
+    }
+
     function getVisibleChatArrays() {
+      const bothBots = isBothSeatsBotsActive();
       if (hostEngine) {
-        const snap = hostEngine.chat.buildSnapshotForRole('player', hostEngine.matchEnded);
-        return snap;
+        return hostEngine.chat.buildSnapshotForRole('player', hostEngine.matchEnded, bothBots);
       }
       if (clientEngine) {
-        const canSeeSpec = clientEngine.policy === 'open' || clientEngine.matchEnded || clientEngine.role === 'spectator';
+        const canSeeAllSpec = clientEngine.policy === 'open' || clientEngine.matchEnded || clientEngine.role === 'spectator' || bothBots;
         return {
           matchChat: clientEngine.matchChat,
-          spectatorChat: canSeeSpec ? clientEngine.spectatorChat : [],
+          spectatorChat: canSeeAllSpec
+            ? clientEngine.spectatorChat
+            : clientEngine.spectatorChat.filter((e) => e && e.revealed === true),
         };
       }
       return { matchChat: [], spectatorChat: [] };
@@ -7027,13 +7273,14 @@
       const policy = hostEngine ? hostEngine.policy : clientEngine.policy;
       const role = getMyRole();
       const ended = isSessionEnded();
+      const bothBots = isBothSeatsBotsActive();
       const roomClosed = Boolean(clientEngine && clientEngine.roomClosedByHost);
 
       // Unified single-stream chat: keep legacy channel switcher hidden
       if (dom.chatChanBar) {
         dom.chatChanBar.style.display = 'none';
       }
-      activeChatChan = (policy === 'fair' && role === 'spectator' && !ended) ? 'spectator' : 'match';
+      activeChatChan = (policy === 'fair' && role === 'spectator' && !ended && !bothBots) ? 'spectator' : 'match';
 
       if (dom.chatModeNote) {
         let noteText = '💬 Unified room chat · E2E encrypted';
@@ -7044,6 +7291,9 @@
           noteText = '💬 Unified room chat · visible live to everyone';
         } else if (ended) {
           noteText = '🔓 Match over · spectator messages revealed';
+          isSpecTone = true;
+        } else if (bothBots) {
+          noteText = '🤖 Bot vs Bot · spectator chat visible live to everyone';
           isSpecTone = true;
         } else if (role === 'spectator') {
           noteText = '👁 Spectator chat · hidden from players until game over';
@@ -7061,6 +7311,8 @@
           dom.chatInput.placeholder = 'Room closed — host left';
         } else if (policy === 'open') {
           dom.chatInput.placeholder = 'Message room…';
+        } else if (bothBots && !ended) {
+          dom.chatInput.placeholder = 'Message players & spectators (live)…';
         } else if (role === 'spectator' && !ended) {
           dom.chatInput.placeholder = 'Chat with spectators (revealed to players after match)…';
         } else if (ended) {
@@ -7091,7 +7343,10 @@
         const policy = hostEngine ? hostEngine.policy : clientEngine?.policy;
         const role = getMyRole();
         const ended = isSessionEnded();
-        if (policy === 'fair' && !ended && role === 'spectator') {
+        const bothBots = isBothSeatsBotsActive();
+        if (policy === 'fair' && !ended && bothBots) {
+          empty.textContent = 'No messages yet. Spectator chat is visible live for Bot vs Bot matches!';
+        } else if (policy === 'fair' && !ended && role === 'spectator') {
           empty.textContent = 'No messages yet. Your spectator messages stay hidden from players until the match ends.';
         } else if (policy === 'fair' && !ended) {
           empty.textContent = 'No messages yet. Spectator messages will appear here once the match ends.';
@@ -7344,16 +7599,32 @@
     }
 
     function persistCurrentSession() {
+      const attachLocalControllerMeta = (data) => {
+        if (!data) return data;
+        data.localController = localController;
+        if (localAiEngineId) data.localAiEngineId = localAiEngineId;
+        if (localController === 'bridge_bot' && bridgeRunner) {
+          data.bridgeConfig = {
+            mode: bridgeRunner.mode,
+            port: bridgeRunner.port,
+            secret: bridgeRunner.secret,
+            engineName: bridgeRunner.engineName || '',
+          };
+        }
+        if (localController === 'worker_bot' && loadedBotScript) {
+          data.workerBotName = loadedBotScript.name || 'CustomBot';
+          data.workerBotPersisted = persistWorkerBotScript(loadedBotScript);
+        }
+        return data;
+      };
       if (hostEngine) {
-        const data = hostEngine.exportPersistedState();
+        const data = attachLocalControllerMeta(hostEngine.exportPersistedState());
         if (data) {
-          if (localAiEngineId) data.localAiEngineId = localAiEngineId;
           safeSessionSet(SESSION_KEY, JSON.stringify(data));
         }
       } else if (clientEngine) {
-        const data = clientEngine.exportPersistedState();
+        const data = attachLocalControllerMeta(clientEngine.exportPersistedState());
         if (data) {
-          if (localAiEngineId) data.localAiEngineId = localAiEngineId;
           safeSessionSet(SESSION_KEY, JSON.stringify(data));
         }
       }
@@ -7370,6 +7641,7 @@
           incomingRematchOffer = null;
           lastRematchNotice = null;
           opponentLeftInfo = null;
+          aiTurnLockKey = '';
           if (localController === 'bridge_bot' && bridgeRunner) {
             bridgeRunner.cancelThink('snapshot');
             bridgeRunner.updateSide(getMySeat());
@@ -7387,6 +7659,7 @@
           break;
         case 'GUEST_JOINED': {
           opponentLeftInfo = null;
+          aiTurnLockKey = '';
           hostApi.playSound?.('hint');
           if (isMatchAwaitingStart()) {
             const oppName = getOpponentDisplayName();
@@ -7408,11 +7681,14 @@
             }
             hostApi.setStatus('Opponent joined — match is live!', false);
           }
+          renderChatChannelBar();
+          renderChatMessages();
           syncShellOnlineState();
           break;
         }
         case 'MATCH_START': {
           hideOfferBanner();
+          aiTurnLockKey = '';
           if (activeDialog && activeDialog.dataset?.bpModal === 'invite' && activeDialog.dataset?.awaitingStart === '1') {
             closeActiveDialog();
           }
@@ -7431,8 +7707,11 @@
         }
         case 'GUEST_RECONNECTED':
           opponentLeftInfo = null;
+          aiTurnLockKey = '';
           hideOfferBanner();
           hostApi.setStatus('Opponent reconnected and resynced.', false);
+          renderChatChannelBar();
+          renderChatMessages();
           syncShellOnlineState();
           break;
         case 'GUEST_DISCONNECTED': {
@@ -7509,6 +7788,13 @@
         case 'SPECTATOR_JOINED':
         case 'SPECTATOR_LEFT':
         case 'ROOM_META':
+          if (ev.type === 'ROOM_META' && opponentLeftInfo && getMyRole() === 'player') {
+            const oppSeat = getMySeat() ? (3 - getMySeat()) : 0;
+            const oppDesc = ev.seats?.[oppSeat];
+            if (oppDesc && oppDesc.connected === true && !oppDesc.left) {
+              opponentLeftInfo = null;
+            }
+          }
           if (hostEngine && activeDialog && activeDialog.dataset?.bpModal === 'invite') {
             const noteEl = activeDialog.querySelector('[data-invite-status]');
             if (noteEl && hostEngine.guestProfile) {
@@ -7517,6 +7803,7 @@
                 : `Connected against ${hostEngine.guestProfile.name}. Spectators (${hostEngine.spectators.size}/${hostEngine.maxSpectators}) can still join with this link.`;
             }
           }
+          renderChatChannelBar();
           syncShellOnlineState();
           break;
         case 'MOVE_COMMITTED':
@@ -8248,11 +8535,12 @@
             displayName: chosenName,
             resumeToken: (isPlayerRole && typeof opts.resumeToken === 'string') ? opts.resumeToken : null,
             secretKeyHex: (isPlayerRole && isValidHex64(opts.secretKeyHex)) ? opts.secretKeyHex : '',
+            bridgeConfig: (isPlayerRole && seatChoice.seatType === 'bridge_bot') ? (opts.bridgeConfig || null) : null,
           });
           inFlightJoin = false;
           if (modalClosed) return;
           closeActiveDialog();
-          if (isPlayerRole && seatChoice.seatType === 'bridge_bot') {
+          if (isPlayerRole && seatChoice.seatType === 'bridge_bot' && (!bridgeRunner || !bridgeRunner.connected)) {
             openBridgePairingModal();
           }
         } catch (err) {
@@ -8607,6 +8895,7 @@
               return;
             }
             pasteInp.value = '';
+            persistCurrentSession();
             renderModePane();
           });
           paInline.appendChild(pasteInp);
@@ -8647,6 +8936,7 @@
             formErr.textContent = '';
             const res = bridgeRunner.configureLocalWs({ port: Number(portInp.value) });
             if (!res.ok) { formErr.textContent = res.error; return; }
+            persistCurrentSession();
             renderModePane();
           });
           const btnRegen = document.createElement('button');
@@ -8655,6 +8945,7 @@
           btnRegen.textContent = 'New Token';
           btnRegen.addEventListener('click', () => {
             bridgeRunner.regenerateSecret();
+            persistCurrentSession();
             renderModePane();
           });
           pInline.appendChild(portInp);
@@ -8674,6 +8965,7 @@
           btnRegenIroh.textContent = 'Regenerate Token';
           btnRegenIroh.addEventListener('click', () => {
             bridgeRunner.regenerateSecret();
+            persistCurrentSession();
             renderModePane();
           });
           secRow.appendChild(btnRegenIroh);
@@ -8689,10 +8981,12 @@
 
       tabWs.addEventListener('click', () => {
         bridgeRunner.setMode('local_ws');
+        persistCurrentSession();
         renderModePane();
       });
       tabIroh.addEventListener('click', () => {
         bridgeRunner.setMode('iroh');
+        persistCurrentSession();
         renderModePane();
       });
 
@@ -9221,12 +9515,13 @@
       });
     }
 
-    function setupExternalBridgeForSession(roleLabel, side, irohInfo, engineObj) {
+    function setupExternalBridgeForSession(roleLabel, side, irohInfo, engineObj, savedBridgeConfig = null) {
       if (bridgeRunner) {
         bridgeRunner.destroy();
         bridgeRunner = null;
       }
       const goRules = hostEngine ? hostEngine.goRules : clientEngine?.goRules;
+      const cfg = normalizeSavedBridgeConfig(savedBridgeConfig);
       bridgeRunner = new ExternalBridgeBotRunner({
         gameId: GAME_ID,
         R,
@@ -9234,7 +9529,9 @@
         role: roleLabel,
         side,
         goRules,
-        mode: 'local_ws',
+        mode: cfg ? cfg.mode : 'local_ws',
+        ...(cfg && cfg.port ? { port: cfg.port } : {}),
+        ...(cfg && cfg.secret ? { secret: cfg.secret } : {}),
         irohEndpointId: irohInfo?.endpointId || '',
         irohRelayUrl: irohInfo?.relayUrl || '',
         irohEnablePkarr: Boolean(irohInfo?.enablePkarr),
@@ -9259,6 +9556,7 @@
         },
         onReady: (info) => {
           hostApi.setStatus(`Bridge Ready: ${info.engineName}${info.protocol ? ' (' + info.protocol + ')' : ''}`, false);
+          persistCurrentSession();
           if (bridgeModalRefresh) bridgeModalRefresh();
           // Only clear aiTurnLockKey when there isn't an in-flight think already being replayed by bridgeRunner
           if (!bridgeRunner || !bridgeRunner._pendingThink) {
@@ -9305,6 +9603,7 @@
       }
       sendBridgeInit();
       bridgeRunner.start();
+      persistCurrentSession();
     }
 
     async function startHostingRoom(hostParams, validatedCustom, savedRestore = null) {
@@ -9415,7 +9714,9 @@
           endpointId: hostEngine.endpoint?.id() || '',
           relayUrl: hostEngine.relayInfo?.canonicalUrl || '',
           enablePkarr: hostEngine.enablePkarr,
-        }, hostEngine);
+        }, hostEngine, hostParams.bridgeConfig || savedRestore?.bridgeConfig || null);
+      } else {
+        persistCurrentSession();
       }
 
       startHostPersistHeartbeat();
@@ -9482,7 +9783,9 @@
             endpointId: myClient.endpoint?.id() || '',
             relayUrl: guestRelay,
             enablePkarr: false,
-          }, myClient);
+          }, myClient, opts.bridgeConfig || null);
+        } else {
+          persistCurrentSession();
         }
       } catch (err) {
         if (clientEngine === myClient) {
@@ -9536,7 +9839,10 @@
       syncUnreadBadges();
       aiTurnLockKey = '';
       localController = 'human';
-      if (!opts.keepPersisted) safeSessionRemove(SESSION_KEY);
+      if (!opts.keepPersisted) {
+        safeSessionRemove(SESSION_KEY);
+        safeSessionRemove(WORKER_BOT_SESSION_KEY);
+      }
       if (localBotRunner) {
         localBotRunner.destroy();
         localBotRunner = null;
@@ -9804,7 +10110,7 @@
           if (!r.ok && r.error) hostApi.setStatus(r.error, false);
           else dom.chatInput.value = '';
         } else if (clientEngine) {
-          const sendChan = (clientEngine.role === 'spectator' && clientEngine.policy === 'fair' && !clientEngine.matchEnded)
+          const sendChan = (clientEngine.role === 'spectator' && clientEngine.policy === 'fair' && !clientEngine.matchEnded && !clientEngine.bothSeatsAreBots())
             ? 'spectator'
             : 'match';
           if (clientEngine.sendChat(sendChan, txt)) dom.chatInput.value = '';
@@ -9850,18 +10156,25 @@
         const ageMs = Date.now() - (saved.lastCheckpointWallMs || 0);
         if (ageMs > HOST_RELOAD_WINDOW_MS) {
           safeSessionRemove(SESSION_KEY);
+          safeSessionRemove(WORKER_BOT_SESSION_KEY);
           return;
         }
         showOfferBanner(
           'Previous hosted room found in this tab — restore room & EndpointId?',
           () => {
+            if (!loadedBotScript) {
+              const restoredScript = restoreWorkerBotScript();
+              if (restoredScript) loadedBotScript = restoredScript;
+            }
+            const restored = resolveRestoredSessionController(saved, Boolean(loadedBotScript));
             const rv = saved.relayUrl ? validateRelayUrl(saved.relayUrl) : null;
             startHostingRoom(
               {
                 hostName: saved.hostName || 'Host',
                 hostSeat: saved.hostSeat || 1,
-                hostSeatType: (saved.hostSeatType === 'worker_bot' || saved.hostSeatType === 'native_bot') ? 'human' : (saved.hostSeatType || 'human'),
-                hostAiEngineId: saved.localAiEngineId || null,
+                hostSeatType: restored.localController,
+                hostAiEngineId: restored.localAiEngineId,
+                bridgeConfig: restored.bridgeConfig,
                 policy: saved.policy || 'fair',
                 allowSpectators: saved.allowSpectators !== false,
                 maxSpectators: saved.maxSpectators,
@@ -9873,41 +10186,66 @@
               },
               rv && rv.ok ? rv : null,
               saved
-            ).catch((e) => hostApi.setStatus('Room restore failed: ' + e.message, false));
+            ).then(() => {
+              if (restored.workerScriptMissing) {
+                hostApi.setStatus('Room restored — Worker Bot script could not be reloaded after refresh; continuing as Human.', false);
+              }
+            }).catch((e) => hostApi.setStatus('Room restore failed: ' + e.message, false));
           },
-          () => safeSessionRemove(SESSION_KEY),
+          () => {
+            safeSessionRemove(SESSION_KEY);
+            safeSessionRemove(WORKER_BOT_SESSION_KEY);
+          },
           'Restore Hosted Room',
           'Discard'
         );
       } else if ((saved.role === 'player' || saved.role === 'spectator') && saved.ticket) {
         const dec = decodeTicket(saved.ticket);
-        if (!dec.ok) { safeSessionRemove(SESSION_KEY); return; }
+        if (!dec.ok) {
+          safeSessionRemove(SESSION_KEY);
+          safeSessionRemove(WORKER_BOT_SESSION_KEY);
+          return;
+        }
         // Never auto-connect custom relays without explicit click; show 1-click Reconnect banner!
         showOfferBanner(
           `Disconnected from ${dec.ticket.hostName}'s room — reconnect & resync?`,
           () => {
-            const restoredSeatType = (saved.seatType === 'worker_bot' || saved.seatType === 'native_bot') ? 'human' : (saved.seatType || 'human');
+            if (!loadedBotScript) {
+              const restoredScript = restoreWorkerBotScript();
+              if (restoredScript) loadedBotScript = restoredScript;
+            }
+            const restored = resolveRestoredSessionController(saved, Boolean(loadedBotScript));
+            const guestSecretHex = restored.shouldReuseGuestSecretKey ? (saved.secretKeyHex || '') : '';
             if (!dec.ticket.isOfficialN0) {
               openGuestJoinGate(dec.ticket, {
                 defaultRole: saved.role,
                 defaultName: saved.displayName || (saved.role === 'spectator' ? 'Anonymous' : 'Player'),
-                defaultSeatType: encodeSeatChoice(restoredSeatType, saved.localAiEngineId || null),
-                defaultAiEngineId: saved.localAiEngineId || null,
+                defaultSeatType: encodeSeatChoice(restored.localController, restored.localAiEngineId),
+                defaultAiEngineId: restored.localAiEngineId,
+                bridgeConfig: restored.bridgeConfig,
                 resumeToken: saved.sessionToken || null,
-                secretKeyHex: saved.secretKeyHex || '',
+                secretKeyHex: guestSecretHex,
               });
               return;
             }
             startClientJoin(dec.ticket, {
               role: saved.role,
-              seatType: restoredSeatType,
-              aiEngineId: saved.localAiEngineId || null,
+              seatType: restored.localController,
+              aiEngineId: restored.localAiEngineId,
+              bridgeConfig: restored.bridgeConfig,
               displayName: saved.displayName || (saved.role === 'spectator' ? 'Anonymous' : 'Player'),
               resumeToken: saved.sessionToken || null,
-              secretKeyHex: saved.secretKeyHex || '',
+              secretKeyHex: guestSecretHex,
+            }).then(() => {
+              if (restored.workerScriptMissing) {
+                hostApi.setStatus('Reconnected — Worker Bot script could not be reloaded after refresh; continuing as Human.', false);
+              }
             }).catch((e) => hostApi.setStatus('Reconnect failed: ' + e.message, false));
           },
-          () => safeSessionRemove(SESSION_KEY),
+          () => {
+            safeSessionRemove(SESSION_KEY);
+            safeSessionRemove(WORKER_BOT_SESSION_KEY);
+          },
           'Reconnect',
           'Dismiss'
         );
@@ -9915,11 +10253,13 @@
     }
 
     if (typeof window !== 'undefined') {
-      const onHostUnloadCheckpoint = () => {
-        if (hostEngine && !hostEngine.closed) persistCurrentSession();
+      const onSessionUnloadCheckpoint = () => {
+        if ((hostEngine && !hostEngine.closed) || (clientEngine && !clientEngine.closed)) {
+          persistCurrentSession();
+        }
       };
-      window.addEventListener('pagehide', onHostUnloadCheckpoint);
-      window.addEventListener('beforeunload', onHostUnloadCheckpoint);
+      window.addEventListener('pagehide', onSessionUnloadCheckpoint);
+      window.addEventListener('beforeunload', onSessionUnloadCheckpoint);
       window.addEventListener('hashchange', () => {
         if (location.hash && location.hash.startsWith('#join=')) {
           checkUrlHashAndSessionBoot();
@@ -9994,6 +10334,10 @@
     getBridgeEngineHint,
     decideBridgeReadyModalAction,
     shouldHideBuiltinEngineUi,
+    isBotSeatType,
+    areBothSeatsBots,
+    normalizeSavedBridgeConfig,
+    resolveRestoredSessionController,
     validateLocalBridgeWsUrl,
     parseLocalBridgeInput,
     encodeLocalBridgeToken,

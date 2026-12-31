@@ -83,10 +83,23 @@ HeadlessHostRunner::HeadlessHostRunner(iroh::io::NativeEventLoop& loop,
       chat_(opts_.policy,
             [&loop]() { return loop.now_unix_us() / 1000; }) {
   opts_.host_name = SanitizeDisplayName(opts_.host_name, "BoardPack Host Bot");
+  opts_.host_seat_type =
+      IsValidWireSeatType(opts_.host_seat_type) ? opts_.host_seat_type
+                                                : "native_bot";
   opts_.policy = (opts_.policy == "open") ? "open" : "fair";
 }
 
 HeadlessHostRunner::~HeadlessHostRunner() { Stop(false); }
+
+bool HeadlessHostRunner::BothSeatsAreBots(
+    const GuestProfile* override_guest) const noexcept {
+  if (opts_.host_seat_type == "human") return false;
+  const GuestProfile* gp =
+      override_guest ? override_guest
+                     : (guest_profile_.has_value() ? &(*guest_profile_)
+                                                   : nullptr);
+  return gp != nullptr && gp->seat_type != "human";
+}
 
 std::string HeadlessHostRunner::endpoint_id_hex() const {
   if (!endpoint_.valid()) return {};
@@ -689,15 +702,11 @@ void HeadlessHostRunner::RemoveSpectator(uint64_t spec_id, uint64_t app_code,
 
 void HeadlessHostRunner::AttachPlayer(const std::shared_ptr<PeerSession>& peer,
                                       const nlohmann::json& hello) {
+  const bool has_wire_seat_type =
+      hello.contains("seatType") && hello["seatType"].is_string();
   const std::string raw_seat_type = JsonGetString(hello, "seatType", "human");
   const std::string req_seat_type =
       IsValidWireSeatType(raw_seat_type) ? raw_seat_type : "human";
-  if (!opts_.allow_ai_seats && req_seat_type != "human") {
-    SendFatalAndClose(peer, "AI_SEATS_DISABLED",
-                      "Host disabled AI and Bot seats for this room.",
-                      err_codes::kSchemaInvalid);
-    return;
-  }
 
   const std::string resume_tok = JsonGetString(hello, "resumeToken", "");
   const bool is_reconnecting =
@@ -714,9 +723,7 @@ void HeadlessHostRunner::AttachPlayer(const std::shared_ptr<PeerSession>& peer,
 
   const std::string next_token =
       is_reconnecting ? guest_session_token_ : GenerateRandomHex(16);
-  const std::string next_ep_id = is_reconnecting
-                                     ? guest_endpoint_id_
-                                     : peer->conn.remote_id().to_string();
+  const std::string next_ep_id = peer->conn.remote_id().to_string();
 
   GuestProfile next_profile;
   if (!is_reconnecting) {
@@ -724,6 +731,8 @@ void HeadlessHostRunner::AttachPlayer(const std::shared_ptr<PeerSession>& peer,
         SanitizeDisplayName(JsonGetString(hello, "name", ""), "Challenger");
     next_profile.seat_type = req_seat_type;
   } else {
+    // Preserve Guest's bot seatType across reconnects (never reset to "human"
+    // if HELLO omits seatType, and lock seatType once ply > 0).
     const int ply_now = rules_->Status().ply;
     const std::string cur_type =
         guest_profile_.has_value() ? guest_profile_->seat_type : "human";
@@ -733,7 +742,23 @@ void HeadlessHostRunner::AttachPlayer(const std::shared_ptr<PeerSession>& peer,
     next_profile.name =
         raw_name.empty() ? cur_name : SanitizeDisplayName(raw_name, cur_name);
     next_profile.seat_type =
-        (ply_now == 0 && !match_ended_) ? req_seat_type : cur_type;
+        (!match_started_ && ply_now == 0 && !match_ended_ &&
+         has_wire_seat_type && IsValidWireSeatType(raw_seat_type))
+            ? raw_seat_type
+            : cur_type;
+  }
+
+  if (!opts_.allow_ai_seats && next_profile.seat_type != "human") {
+    SendFatalAndClose(peer, "AI_SEATS_DISABLED",
+                      "Host disabled AI and Bot seats for this room.",
+                      err_codes::kSchemaInvalid);
+    return;
+  }
+
+  // If both seats are now filled by bots, reveal any lobby spectator chat
+  // immediately so the joining/reconnecting bot Guest receives it in ROOM_SNAPSHOT.
+  if (BothSeatsAreBots(&next_profile)) {
+    (void)chat_.RevealPendingSpectatorChat(match_id_);
   }
 
   const int ply_now = rules_->Status().ply;
@@ -1027,7 +1052,7 @@ void HeadlessHostRunner::HandleSpectatorFrame(
             spec->name,
         },
         JsonGetString(msg, "channel", ""), JsonGetString(msg, "text", ""),
-        match_id_, match_ended_);
+        match_id_, match_ended_, BothSeatsAreBots());
     if (!res.ok) {
       EnqueueToPeer(spec, {
                               {"type", "ERROR"},
@@ -1116,7 +1141,7 @@ void HeadlessHostRunner::HandleGuestFrame(
             guest_profile_.has_value() ? guest_profile_->name : "Guest",
         },
         JsonGetString(msg, "channel", ""), JsonGetString(msg, "text", ""),
-        match_id_, match_ended_);
+        match_id_, match_ended_, BothSeatsAreBots());
     if (!res.ok) {
       EnqueueToPeer(guest, {
                                {"type", "ERROR"},
@@ -1151,8 +1176,8 @@ nlohmann::json HeadlessHostRunner::BuildSeatsDescriptor(
   const nlohmann::json host_desc = {
       {"seat", host_seat_},
       {"name", opts_.host_name},
-      {"seatType", "native_bot"},
-      {"badge", BadgeForSeatType("native_bot")},
+      {"seatType", opts_.host_seat_type},
+      {"badge", BadgeForSeatType(opts_.host_seat_type)},
       {"connected", true},
   };
 
@@ -1198,7 +1223,8 @@ nlohmann::json HeadlessHostRunner::BuildRoomSnapshot(
     std::string_view override_session_token) const {
   const GameStatus st = rules_->Status();
   const auto& hist = rules_->History();
-  auto chat_snap = chat_.BuildSnapshotForRole(for_role, match_ended_);
+  auto chat_snap = chat_.BuildSnapshotForRole(for_role, match_ended_,
+                                              BothSeatsAreBots(override_guest));
 
   nlohmann::json hist_json = nlohmann::json::array();
   for (const auto& h : hist) {
@@ -1597,11 +1623,13 @@ void HeadlessHostRunner::CommitMatchEnd(std::string_view reason, int winner,
   if (guest_peer_) EnqueueToPeer(guest_peer_, end_info_);
   for (const auto& [_, sp] : spectators_) EnqueueToPeer(sp, end_info_);
 
+  const nlohmann::json newly_unlocked =
+      chat_.RevealPendingSpectatorChat(match_id_);
   if (opts_.policy == "fair" && guest_peer_) {
     const nlohmann::json unlock = {
         {"type", "SPECTATOR_CHAT_UNLOCK"},
         {"matchId", match_id_},
-        {"spectatorChat", chat_.BuildUnlockPayload(match_id_)},
+        {"spectatorChat", newly_unlocked},
     };
     EnqueueToPeer(guest_peer_, unlock);
   }
@@ -1672,6 +1700,7 @@ void HeadlessHostRunner::StartRematch(bool swap_sides) {
 
 void HeadlessHostRunner::MaybePlayHostBotTurn() {
   if (closed_ || !match_started_ || match_ended_ ||
+      opts_.host_seat_type == "human" ||
       !guest_profile_.has_value() || host_think_in_flight_ ||
       host_engine_halted_ || !rules_) {
     return;
