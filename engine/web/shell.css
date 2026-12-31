@@ -2604,6 +2604,7 @@ dialog.bp-import-dialog[open] {
 }
 
 /* Fair Play Engine Tab Lock */
+.app-shell.online-hide-difficulty .sidebar-card-difficulty,
 .app-shell.online-hide-builtin-engine .sidebar-card-difficulty,
 .app-shell.online-hide-builtin-engine .tab-btn[data-tab="engine"],
 .app-shell.online-hide-builtin-engine #tab-engine,

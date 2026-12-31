@@ -454,6 +454,12 @@
     if (onlineState.role === 'player' && seats[onlineState.mySeat]?.kind === 'bridge_bot') return true;
     return false;
   }
+  function shouldHideDifficultyCardUI() {
+    if (!onlineState.active) return false;
+    if (shouldHideBuiltinEngineUI()) return true;
+    if (onlineState.role === 'player' && seats[onlineState.mySeat]?.kind === 'human') return true;
+    return false;
+  }
   function getEffectiveShowMind() {
     return !!(showMind && !isFairPlayLocked());
   }
@@ -2279,7 +2285,11 @@
       if (elSidebar) elSidebar.classList.remove('online-active');
     }
     const hideBuiltinEngine = shouldHideBuiltinEngineUI();
-    if (elAppShell) elAppShell.classList.toggle('online-hide-builtin-engine', hideBuiltinEngine);
+    const hideDifficultyCard = shouldHideDifficultyCardUI();
+    if (elAppShell) {
+      elAppShell.classList.toggle('online-hide-builtin-engine', hideBuiltinEngine);
+      elAppShell.classList.toggle('online-hide-difficulty', hideDifficultyCard);
+    }
     if (hideBuiltinEngine && elTabEngine && elTabEngine.classList.contains('active')) {
       const chatTabVisible = Boolean(elTabBtnChat && elTabBtnChat.style.display !== 'none');
       activateSidebarTab(chatTabVisible ? 'chat' : 'moves');
@@ -4784,7 +4794,10 @@
     setElVisible(elTabBtnChat, false);
     setElVisible(elChatUnreadBadge, false);
     setElVisible(elOnlineChatUnreadBadge, false);
-    if (elAppShell) elAppShell.classList.remove('online-hide-builtin-engine');
+    if (elAppShell) {
+      elAppShell.classList.remove('online-hide-builtin-engine');
+      elAppShell.classList.remove('online-hide-difficulty');
+    }
 
     if (elTabChat && elTabChat.classList.contains('active')) {
       activateSidebarTab('engine');

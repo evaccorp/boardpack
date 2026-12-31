@@ -278,6 +278,13 @@
     return false;
   }
 
+  function shouldHideDifficultyCardUi({ active, role, localController } = {}) {
+    if (!active) return false;
+    if (shouldHideBuiltinEngineUi({ active, role, localController })) return true;
+    if (role === 'player' && localController === 'human') return true;
+    return false;
+  }
+
   function isBotSeatType(seatType) {
     return seatType === 'builtin_ai' || seatType === 'worker_bot' || seatType === 'native_bot' || seatType === 'bridge_bot';
   }
@@ -10422,6 +10429,7 @@
     getBridgeEngineHint,
     decideBridgeReadyModalAction,
     shouldHideBuiltinEngineUi,
+    shouldHideDifficultyCardUi,
     isBotSeatType,
     areBothSeatsBots,
     normalizeSavedBridgeConfig,

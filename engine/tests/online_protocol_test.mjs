@@ -2509,6 +2509,14 @@ await runTest('29. Bridge Ready modal auto-advances Host to Invite, auto-closes 
   assert.equal(Online.shouldHideBuiltinEngineUi({ active: true, role: 'player', localController: 'worker_bot' }), false);
   assert.equal(Online.shouldHideBuiltinEngineUi({ active: true, role: 'player', localController: 'bridge_bot' }), true);
   assert.equal(Online.shouldHideBuiltinEngineUi({ active: true, role: 'spectator', localController: 'human' }), true);
+
+  // Difficulty card visibility policy (also hides Difficulty card for online human players, while keeping Engine tab & Backend pill available)
+  assert.equal(Online.shouldHideDifficultyCardUi({ active: false, role: 'offline', localController: 'human' }), false);
+  assert.equal(Online.shouldHideDifficultyCardUi({ active: true, role: 'player', localController: 'human' }), true);
+  assert.equal(Online.shouldHideDifficultyCardUi({ active: true, role: 'player', localController: 'builtin_ai' }), false);
+  assert.equal(Online.shouldHideDifficultyCardUi({ active: true, role: 'player', localController: 'worker_bot' }), false);
+  assert.equal(Online.shouldHideDifficultyCardUi({ active: true, role: 'player', localController: 'bridge_bot' }), true);
+  assert.equal(Online.shouldHideDifficultyCardUi({ active: true, role: 'spectator', localController: 'human' }), true);
 });
 
 // -----------------------------------------------------------------------------
