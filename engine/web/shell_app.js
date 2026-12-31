@@ -294,14 +294,14 @@
   // --- Unified SeatController & Online Match State ---
   function makeSeat(kind, opts = {}) {
     const k = kind || 'human';
-    const isAi = (k === 'builtin_ai' || k === 'worker_bot' || !!opts.isAi);
+    const isAi = (k === 'builtin_ai' || k === 'worker_bot' || k === 'bridge_bot' || !!opts.isAi);
     const isLocal = (opts.isLocal !== undefined) ? !!opts.isLocal : (k !== 'remote');
     const defaultLabel = k === 'builtin_ai'
       ? CFG.modelDisplay
-      : (k === 'worker_bot' ? 'Custom Bot' : (k === 'remote' ? 'Opponent' : 'You'));
+      : (k === 'worker_bot' ? 'Custom Bot' : (k === 'bridge_bot' ? 'External Bridge Bot' : (k === 'remote' ? 'Opponent' : 'You')));
     const defaultBadge = k === 'builtin_ai'
       ? '🤖 BoardPack AI'
-      : (k === 'worker_bot' ? '⚙ Worker Bot' : '');
+      : (k === 'worker_bot' ? '⚙ Worker Bot' : (k === 'bridge_bot' ? '⚡ Bridge Bot' : ''));
     return {
       kind: k,
       isLocal,
@@ -395,18 +395,20 @@
       kind = 'builtin_ai';
     } else if (rawKind === 'worker_bot' || rawKind === 'bot') {
       kind = 'worker_bot';
+    } else if (rawKind === 'bridge_bot' || rawKind === 'native_bot') {
+      kind = 'bridge_bot';
     }
-    const remoteIsAi = (rawKind === 'builtin_ai' || rawKind === 'worker_bot' || rawKind === 'native_bot' || !!raw.isAi);
+    const remoteIsAi = (rawKind === 'builtin_ai' || rawKind === 'worker_bot' || rawKind === 'bridge_bot' || rawKind === 'native_bot' || !!raw.isAi);
     const autoBadge = rawKind === 'builtin_ai'
       ? '🤖 BoardPack AI'
-      : (rawKind === 'worker_bot' ? '⚙ Worker Bot' : (rawKind === 'native_bot' ? '⚡ Native Bot' : ''));
+      : (rawKind === 'worker_bot' ? '⚙ Worker Bot' : (rawKind === 'bridge_bot' ? '⚡ Bridge Bot' : (rawKind === 'native_bot' ? '⚡ Native Bot' : '')));
     const badge = (raw.badge !== undefined) ? String(raw.badge || '') : autoBadge;
     const fallbackLbl = isMine ? 'You' : (raw.connected === false ? 'Waiting…' : `Player ${side}`);
     const label = String(raw.label || raw.name || fallbackLbl);
     return {
       kind,
       isLocal: isMine,
-      isAi: (kind === 'builtin_ai' || kind === 'worker_bot' || remoteIsAi),
+      isAi: (kind === 'builtin_ai' || kind === 'worker_bot' || kind === 'bridge_bot' || remoteIsAi),
       label,
       badge,
     };

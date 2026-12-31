@@ -80,6 +80,17 @@ iroh_cc_binary(
     ],
 )
 
+iroh_cc_binary(
+    name = "bp_bot_bridge",
+    srcs = ["//engine/net/bridge:bp_bot_bridge.cc"],
+    deps = [
+        "//engine/net/bridge:bridge_lib",
+        "//engine/net/bridge_protocols:bridge_protocols",
+        "//engine/net/bridge_rules:bridge_rules",
+        "@iroh_cpp//:iroh",
+    ],
+)
+
 boardpack_net_audit_test(
     name = "boardpack_net_audit_test",
     srcs = [

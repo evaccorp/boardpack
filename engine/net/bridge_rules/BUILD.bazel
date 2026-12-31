@@ -1,0 +1,62 @@
+load("@iroh_cpp//bazel:cc_defs.bzl", "iroh_cc_library", "iroh_cc_test")
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "c_game_shims",
+    srcs = [
+        "rules_chess.c",
+        "rules_connect4.c",
+        "rules_go13.c",
+        "rules_go19.c",
+        "rules_go9.c",
+        "rules_hex11.c",
+        "rules_hex9.c",
+        "rules_othello.c",
+        "rules_santorini.c",
+        "rules_tak.c",
+    ],
+    hdrs = [
+        "rules_c_common.h",
+        "rules_shims.h",
+    ],
+    copts = select({
+        "@rules_cc//cc/compiler:msvc-cl": [
+            "/utf-8",
+            "/W3",
+        ],
+        "//conditions:default": [
+            "-Wall",
+            "-Wextra",
+        ],
+    }),
+    textual_hdrs = [
+        "rules_go_impl.inc",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+iroh_cc_library(
+    name = "bridge_rules",
+    srcs = [
+        "bridge_rules.cc",
+    ],
+    hdrs = [
+        "bridge_rules.h",
+    ],
+    deps = [
+        ":c_game_shims",
+        "@iroh_cpp//include/iroh/base:headers",
+    ],
+)
+
+iroh_cc_test(
+    name = "bridge_rules_test",
+    srcs = [
+        "bridge_rules_test.cc",
+    ],
+    deps = [
+        ":bridge_rules",
+    ],
+)

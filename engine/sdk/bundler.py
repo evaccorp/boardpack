@@ -391,6 +391,10 @@ def audit_pii(text: str, wasm_bytes: bytes = b"") -> List[str]:
 
 
 _N0_DOMAIN_RE = re.compile(r"^([a-z0-9-]+\.)*iroh\.link\.?$", re.IGNORECASE)
+_LOOPBACK_WS_RE = re.compile(
+    r"^ws://127\.0\.0\.1(?::(?:\d{1,5}|\$\{[A-Za-z0-9_.]+\}?))?(?:/[^?#\s]*)?(?:#[A-Za-z0-9_=.&%-]*)?$",
+    re.IGNORECASE,
+)
 _NET_URL_SCAN_RE = re.compile(r"(?:https?|wss?)://[^\s\"'<>`)\]}\\]+", re.IGNORECASE)
 
 
@@ -432,8 +436,19 @@ def audit_wasm_no_custom_sections(wasm_bytes: bytes) -> List[str]:
 def _is_allowed_n0_companion_url(raw_url: str, *, allow_js_template: bool) -> bool:
     u = raw_url.rstrip(".,;:")
     low = u.lower()
-    if low.startswith(("http://", "ws://")):
+    if low.startswith("http://"):
         return False
+    if low.startswith("ws://"):
+        if not allow_js_template:
+            return False
+        if not _LOOPBACK_WS_RE.match(u):
+            return False
+        port_m = re.match(r"^ws://127\.0\.0\.1:(\d{1,5})(?:[/?#]|$)", low)
+        if port_m:
+            port_num = int(port_m.group(1))
+            if port_num < 1024 or port_num > 65535:
+                return False
+        return True
     if allow_js_template and (u.startswith("https://${") or u.startswith("wss://${")):
         return True
     try:

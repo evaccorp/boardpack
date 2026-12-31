@@ -152,3 +152,73 @@ Across all 8 games, wire `moveId` fits in a **signed 32-bit integer (`int32_t`, 
 > - **Tak (`games/tak/game.c:518`):** Clear bit 29 (`mv = raw & ~0x20000000u`).
 > - **Santorini (`games/santorini/game.c:398`):** Mask to 16 bits (`mv = raw & 0xFFFFu`).
 > - **Hex 9×9 / 11×11 (`games/hex9/game.c`):** If `raw >= CELLS`, subtract `CELLS` (`mv = raw >= CELLS ? raw - CELLS : raw`).
+
+---
+
+## 7. External Bot Bridge (`bp_bot_bridge`) & Browser Pairing (`bplocal1_` / `bpbot1_`)
+
+The standalone C++20 companion binary `bp_bot_bridge` (`//engine/net:bp_bot_bridge`) connects local engine subprocesses (UCI, GTP, Hex GTP, TEI, Othello GTP, or BoardPack NDJSON) to BoardPack matches on `/boardpack/match/1`.
+
+### 7.1 Browser External Bridge Bot Seat (Host & Guest)
+Both Host (`Create Room`) and Guest (`Join`) can select **External Bridge Bot** as their seat controller:
+- **Wire Representation:** Advertises `seatType: "native_bot"` on `/boardpack/match/1` while keeping `localController: "bridge_bot"` locally (`isLocal: true`, `isAi: true`, UI badge `⚡ <engineName>`) so manual board clicks stay locked during bot turns while browser controls remain active.
+- **Dual-Transport Pairing (default Local WS, optional Encrypted iroh QUIC):**
+  - **Mode A — Local Loopback WebSocket (`bplocal1_` / `ws://127.0.0.1:<port>#token=<hex>`, default):** Binds strictly to `127.0.0.1` (`SO_EXCLUSIVEADDRUSE` on Windows), rejects non-loopback `Host` headers (`403`), requires RFC 6455 §5.1 masked client frames (`1002` otherwise), enforces a 5s `BRIDGE_AUTH` deadline with constant-time secret verification, and accepts ephemeral ports `1024..65535` (UI default range `42000..59999`). Note: `engine/sdk/bundler.py` permits only literal/template `ws://127.0.0.1` URLs in JS and blocks all `ws://` inside `.wasm` and all `http://` or non-loopback `ws://` hosts.
+  - **Mode B — Encrypted iroh QUIC (`bpbot1_`, for Safari/HTTPS/remote):** Uses `/boardpack/match/1` with `BRIDGE_HELLO` → `BRIDGE_WELCOME`, constant-time secret verification, `gameId` matching, and the same SSRF / official-`n0` relay validation rules as `bp1_` tickets. Both Host and Guest reject any incoming connection that does not start with a valid `BRIDGE_HELLO v1`.
+- **Pairing Token Schemas (`MAX_TICKET_CHARS = 512`, `base64url` unpadded UTF-8 JSON):**
+  - **`bplocal1_<base64url>`:** `{ "v": 1, "g": "<gameId>", "p": 42000, "t": "<32-char lowercase hex secret>" }` (equivalent URL form: `ws://127.0.0.1:<port>#token=<hex>`).
+  - **`bpbot1_<base64url>`:** `{ "v": 1, "g": "<gameId>", "id": "<64-hex EndpointId>", "r": "<canonical https:// relay URL/>", "t": "<32-char lowercase hex secret>", "pk": 0|1 }` (`pk: 1` only for official `n0` relays with Pkarr enabled).
+- **Bridge Session Messages:** `BRIDGE_AUTH` / `BRIDGE_READY` (Local WS), `BRIDGE_HELLO` / `BRIDGE_WELCOME` (iroh), `BRIDGE_INIT`, `BRIDGE_THINK`, `BRIDGE_MOVE`, `BRIDGE_SYNC`, `BRIDGE_CANCEL`, `BRIDGE_GAME_OVER`, `BRIDGE_ERROR`, `BRIDGE_RESIGN`, `BRIDGE_PING` / `BRIDGE_PONG`.
+- **UX & Gating:** Host `▶ Start Match` blocks until the bridge connects. Mid-turn disconnects preserve the seat and replay `BRIDGE_INIT` + `BRIDGE_THINK` on reconnect; `BRIDGE_RESIGN` runs normal resignation. Draw and Takeback offers are forwarded to the **browser UI** for `bridge_bot` seats (`shouldAutoDeclineOffer('bridge_bot') === false`), whereas headless native bots auto-decline them.
+- **Strict Zero-Fallback Failure Policy:** Unlike sandboxed Web Worker bots (Section 5), `bp_bot_bridge`, `bridge_protocols`, and `ExternalBridgeBotRunner` **NEVER** auto-play `legalMoves[0]`. Engine crashes, timeouts, malformed output, or illegal moves emit `BRIDGE_ERROR` (e.g., `ILLEGAL_MOVE`) and halt cleanly.
+
+### 7.2 `bp_bot_bridge` Modes & CLI Reference
+
+Specify **exactly one** connection mode:
+
+| Mode | Invocation | Behavior |
+|---|---|---|
+| **1. Browser-Paired** | `--pair <bplocal1_...\|bpbot1_...\|ws://127.0.0.1:<port>#token=<hex>>` or `--listen [--port N] [--token 32HEX] --game <id>` | Connects to (or listens on `127.0.0.1` for) a browser `bridge_bot` seat via Local WS or encrypted iroh QUIC. `--listen` prints both `ws://127.0.0.1:<port>#token=<hex>` and `bplocal1_...` for pasting into the browser pairing modal. |
+| **2. Direct Headless Guest** | `--join <bp1_...\|#join=bp1_...>` (or positional `<bp1_...>`) or `--peer <64hex> --relay <https://...> --game <id>` | Joins an existing `/boardpack/match/1` room directly as `seatType: "native_bot"`. Gates moves strictly on `matchStarted` / `MATCH_START`, resyncs on `TAKEBACK_APPLIED`, auto-declines Draw/Takeback offers, and stops reconnecting on `4005 ERR_SESSION_SUPERSEDED`. |
+| **3. Direct Headless Host** | `--host --game <id> [...]` | Hosts an authoritative `/boardpack/match/1` room (prints `bp1_...` and `#join=bp1_...`), handles concurrent `PROBE` → `ROOM_STATUS`, Guest + Spectator slots, Fair Play chat isolation, `4005`/`4006`/`4007` enforcement, and Othello 380 ms `-1` auto-pass. |
+
+**Common Flags:**
+- `--protocol <ndjson|uci|gtp|hex-gtp|tei|othello-gtp|auto>` (`auto` maps `chess→uci`, `go*→gtp`, `hex*→hex-gtp`, `tak→tei`, `othello→othello-gtp`, others→`ndjson`)
+- `--cmd "<command...>"`, `--arg <arg>` (or `-- <args...>`), `--name <displayName>`
+- `--uci-opt KEY=VALUE` (repeatable), `--timeout-ms <N>` (`>= 0`)
+
+**Mode-Specific Flags:**
+- Paired (`--listen`): `--port <0|1024..65535>`, `--token <32-hex>`, `--game <id>` (also required when `--pair` uses a `ws://` URL)
+- Headless Guest: `--auto-rematch`
+- Headless Host: `--side <1|2>`, `--clock <untimed|mins+inc_sec>` (e.g. `3+2`), `--go-rules <chinese|japanese>`, `--policy <fair|open>`, `--relay <auto|use1-1|usw1-1|euc1-1|aps1-1|use1-1-staging|euc1-1-staging|https://...>`, `--allow-spectators <1|0>`, `--max-spectators <1..N>`, `--allow-ai <1|0>`, `--pkarr <1|0>`, `--wait-start`, `--exit-after-match`
+
+**Examples:**
+```sh
+# 1a. Browser-paired via Local WS token (copy bplocal1_... from browser pairing modal)
+bp_bot_bridge --pair bplocal1_... --protocol uci --cmd stockfish --uci-opt Threads=2
+
+# 1b. Browser-paired listener (paste printed ws:// URL or bplocal1_... into browser)
+bp_bot_bridge --listen --port 42100 --game go9 --protocol gtp --cmd katago --arg gtp
+
+# 1c. Browser-paired via encrypted iroh QUIC (Safari / HTTPS / remote)
+bp_bot_bridge --pair bpbot1_... --protocol tei --cmd ./tak_engine
+
+# 2. Direct headless Guest joining a match ticket
+bp_bot_bridge --join bp1_... --protocol gtp --cmd katago --arg gtp --auto-rematch
+
+# 3. Direct headless Host publishing a bp1_ invite ticket
+bp_bot_bridge --host --game chess --protocol uci --cmd stockfish --side 1 --clock 3+2 --policy fair --relay use1-1
+```
+
+### 7.3 Supported Engine Protocols & Games
+
+All 10 games recognized by `bp_bot_bridge` (`othello`, `chess`, `go9`, `go13`, `go19`, `hex9`, `hex11`, `connect4`, `tak`, `santorini`) are supported via the 6 adapters in `engine/net/bridge_protocols/`:
+
+| Protocol Flag | Adapter | Supported Games | Key Protocol / Encoding Notes |
+|---|---|---|---|
+| `ndjson` | `kNdjson` | All 10 games (`othello`, `chess`, `go9`, `go13`, `go19`, `hex9`, `hex11`, `connect4`, `tak`, `santorini`) | Line-delimited JSON mirroring BoardPack Bot Protocol v1 (`init`, `think`, `sync`, `game_over`, `error`, `quit` → `move` / `resign`); stale `reqId` filtering. |
+| `uci` | `kUci` | `chess` | `uci`/`uciok`, `setoption`, `isready`/`readyok`, `ucinewgame`, `position startpos moves ...`, `go wtime/btime/winc/binc` (or `movetime`), `stop`, `bestmove`. Matches `bestmove` against legal moves to restore exact `uint16` `fl` flags (castling, EP, double pawn, promotions). |
+| `gtp` | `kGtp` | `go9`, `go13`, `go19` | `name`, `boardsize N`, `clear_board`, `komi` (`7.5` Chinese / `6.5` Japanese), best-effort `kgs-rules`, `time_settings`/`time_left`, incremental `play` + `clear_board` replay on takeback/desync, `genmove` (`A..H, J..T`, `pass`, `resign`). |
+| `hex-gtp` | `kHexGtp` | `hex9`, `hex11` | `name`, `boardsize 9\|11`, `clear_board`, `play`/`genmove` over `a1..k11` (includes `i`), mapping `swap-pieces`/`swap` ↔ `moveId = -2` on ply 1; incremental `play` + replay on takeback. |
+| `tei` | `kTei` | `tak` | `tei`/`teiok`, `isready`/`readyok`, `teinewgame 5`, `position startpos moves <PTN...>`, `go`, `stop`, `bestmove <PTN>`. Bidirectional PTN ↔ 25-bit Place/Slide `moveId` including ply 0–1 opening swap. |
+| `othello-gtp` | `kOthelloGtp` | `othello` | `name`, best-effort `boardsize 8`, `clear_board`, `play`/`genmove` over `a1..h8`, mapping `pass`/`ps` ↔ `moveId = -1` when forced auto-pass applies. |

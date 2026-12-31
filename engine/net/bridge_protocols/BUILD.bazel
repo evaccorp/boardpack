@@ -1,0 +1,37 @@
+load("@iroh_cpp//bazel:cc_defs.bzl", "iroh_cc_library", "iroh_cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+iroh_cc_library(
+    name = "subprocess",
+    srcs = ["subprocess.cc"],
+    hdrs = ["subprocess.h"],
+)
+
+iroh_cc_library(
+    name = "bridge_protocols",
+    srcs = [
+        "move_translation.cc",
+        "protocol_adapter.cc",
+    ],
+    hdrs = ["protocol_adapter.h"],
+    deps = [
+        ":subprocess",
+        "//engine/net/bridge_rules:bridge_rules",
+        "@iroh_cpp//include/iroh/base:headers",
+    ],
+)
+
+iroh_cc_test(
+    name = "protocol_adapters_test",
+    srcs = ["protocol_adapters_test.cc"],
+    data = [
+        "//engine/net/bridge_fixtures:fixtures",
+    ],
+    deps = [
+        ":bridge_protocols",
+        ":subprocess",
+        "//engine/net/bridge_rules:bridge_rules",
+        "@iroh_cpp//include/iroh/base:headers",
+    ],
+)

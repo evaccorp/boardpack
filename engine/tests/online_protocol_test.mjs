@@ -174,7 +174,16 @@ await runTest('1. boardpack_online.js & greedy_demo_bot.js pass strict PII & n0 
     assert.equal(/(?:[A-Za-z]:\\[A-Za-z0-9_.\-\\]{2,})/.test(text), false, `${rel} contains Windows path`);
     assert.equal(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(text), false, `${rel} matched email regex`);
     const urlHits = text.match(/(?:https?|wss?):\/\/[^\s"'<>`)]+/gi) || [];
-    for (const raw of urlHits) {
+    for (const rawHit of urlHits) {
+      const raw = rawHit.replace(/[.,;:]+$/, '');
+      if (rel === 'engine/net/boardpack_online.js' && /^ws:\/\/127\.0\.0\.1(?::\d{1,5})?(?:\/)?(?:#[a-z0-9_=.&%-]*)?$/i.test(raw)) {
+        const portMatch = raw.match(/^ws:\/\/127\.0\.0\.1:(\d{1,5})(?:[/?#]|$)/i);
+        if (portMatch) {
+          const pNum = Number(portMatch[1]);
+          assert.ok(pNum >= 1024 && pNum <= 65535, `Invalid loopback port in ${rel}: ${raw}`);
+        }
+        continue;
+      }
       const u = new URL(raw);
       assert.ok(u.protocol === 'https:' || u.protocol === 'wss:', `Non-TLS URL in ${rel}: ${raw}`);
       assert.match(u.hostname, /^([a-z0-9-]+\.)*iroh\.link\.?$/i, `Disallowed external domain in ${rel}: ${raw}`);
@@ -1986,6 +1995,459 @@ await runTest('24. Worker Bot first-turn cold-start timeout, 64 MiB max script c
   assert.equal(clockCapped.moveId, 1);
   assert.ok(thinkCall >= 4);
   coldStartRunner.destroy();
+});
+
+// -----------------------------------------------------------------------------
+// 25. External Bridge Pairing Codecs (bplocal1_ & bpbot1_) & Strict WS URL Check
+// -----------------------------------------------------------------------------
+await runTest('25. External Bridge codecs (bplocal1_, bpbot1_), ws://127.0.0.1 strict validator & protocol suggestions', () => {
+  const sec32 = '0123456789abcdef0123456789abcdef';
+  const ep64 = 'a'.repeat(64);
+
+  // bplocal1_ round-trip across games
+  for (const [g, p, expectedProto] of [
+    ['chess', 42123, 'uci'],
+    ['go9', 43001, 'gtp'],
+    ['go13', 43002, 'gtp'],
+    ['go19', 43003, 'gtp'],
+    ['hex9', 44001, 'hex-gtp'],
+    ['hex11', 44002, 'hex-gtp'],
+    ['tak', 45001, 'tei'],
+    ['othello', 46001, 'othello-gtp'],
+    ['connect4', 47001, 'ndjson'],
+    ['santorini', 48001, 'ndjson'],
+  ]) {
+    assert.equal(Online.suggestBridgeProtocol(g), expectedProto);
+    const tok = Online.encodeLocalBridgeToken({ g, p, t: sec32 });
+    assert.ok(tok.startsWith('bplocal1_'));
+    const dec = Online.decodeLocalBridgeToken(tok);
+    assert.equal(dec.ok, true);
+    assert.equal(dec.v, 1);
+    assert.equal(dec.gameId, g);
+    assert.equal(dec.port, p);
+    assert.equal(dec.secret, sec32);
+    assert.equal(dec.wsUrl, `ws://127.0.0.1:${p}`);
+  }
+
+  // Reject malformed bplocal1_ tokens
+  assert.throws(() => Online.encodeLocalBridgeToken({ g: 'unknown_game', p: 42000, t: sec32 }));
+  assert.throws(() => Online.encodeLocalBridgeToken({ g: 'chess', p: 80, t: sec32 }));
+  assert.throws(() => Online.encodeLocalBridgeToken({ g: 'chess', p: 70000, t: sec32 }));
+  assert.throws(() => Online.encodeLocalBridgeToken({ g: 'chess', p: 42000, t: 'short' }));
+  assert.equal(Online.decodeLocalBridgeToken('bp1_wrongprefix').ok, false);
+  assert.equal(Online.decodeLocalBridgeToken('bplocal1_' + 'A'.repeat(600)).ok, false);
+  const badPortTok = 'bplocal1_' + Buffer.from(JSON.stringify({ v: 1, g: 'chess', p: 80, t: sec32 })).toString('base64url');
+  assert.equal(Online.decodeLocalBridgeToken(badPortTok).ok, false);
+  const badVerTok = 'bplocal1_' + Buffer.from(JSON.stringify({ v: 2, g: 'chess', p: 42000, t: sec32 })).toString('base64url');
+  assert.equal(Online.decodeLocalBridgeToken(badVerTok).ok, false);
+
+  // bpbot1_ round-trip (official n0 with pk=1 & custom HTTPS relay forcing pk=0)
+  const irohN0 = Online.encodeIrohBridgeToken({
+    g: 'chess', id: ep64, r: 'https://euc1-1.relay.n0.iroh.link/', t: sec32, pk: 1,
+  });
+  assert.ok(irohN0.startsWith('bpbot1_'));
+  const decN0 = Online.decodeIrohBridgeToken(irohN0);
+  assert.equal(decN0.ok, true);
+  assert.equal(decN0.gameId, 'chess');
+  assert.equal(decN0.endpointId, ep64);
+  assert.equal(decN0.relayUrl, 'https://euc1-1.relay.n0.iroh.link/');
+  assert.equal(decN0.isOfficialN0, true);
+  assert.equal(decN0.enablePkarr, true);
+  assert.equal(decN0.pk, 1);
+  assert.equal(decN0.secret, sec32);
+
+  const irohCustom = Online.encodeIrohBridgeToken({
+    g: 'go19', id: ep64, r: 'https://relay.example.org/', t: sec32, pk: 1,
+  });
+  const decCustom = Online.decodeIrohBridgeToken(irohCustom);
+  assert.equal(decCustom.ok, true);
+  assert.equal(decCustom.isOfficialN0, false);
+  assert.equal(decCustom.enablePkarr, false);
+  assert.equal(decCustom.pk, 0);
+
+  // Reject bad bpbot1_ payloads
+  assert.throws(() => Online.encodeIrohBridgeToken({ g: 'chess', id: 'deadbeef', r: 'https://use1-1.relay.n0.iroh.link/', t: sec32 }));
+  assert.throws(() => Online.encodeIrohBridgeToken({ g: 'chess', id: ep64, r: 'http://use1-1.relay.n0.iroh.link/', t: sec32 }));
+  assert.throws(() => Online.encodeIrohBridgeToken({ g: 'chess', id: ep64, r: 'https://127.0.0.1/', t: sec32 }));
+  const badPkBot = 'bpbot1_' + Buffer.from(JSON.stringify({ v: 1, g: 'chess', id: ep64, r: 'https://use1-1.relay.n0.iroh.link/', t: sec32, pk: 2 })).toString('base64url');
+  assert.equal(Online.decodeIrohBridgeToken(badPkBot).ok, false);
+
+  // Strict ws://127.0.0.1 validator
+  const goodWs1 = Online.validateLocalBridgeWsUrl(`ws://127.0.0.1:42123#token=${sec32}`);
+  assert.equal(goodWs1.ok, true);
+  assert.equal(goodWs1.port, 42123);
+  assert.equal(goodWs1.wsUrl, 'ws://127.0.0.1:42123');
+  assert.equal(goodWs1.token, sec32);
+
+  const goodWs2 = Online.validateLocalBridgeWsUrl('ws://127.0.0.1:50000/#token=DEADBEEF1234');
+  assert.equal(goodWs2.ok, true);
+  assert.equal(goodWs2.port, 50000);
+  assert.equal(goodWs2.token, 'deadbeef1234');
+
+  for (const badWs of [
+    '',
+    `wss://127.0.0.1:42123#token=${sec32}`,
+    `http://127.0.0.1:42123#token=${sec32}`,
+    `https://127.0.0.1:42123#token=${sec32}`,
+    `ws://localhost:42123#token=${sec32}`,
+    `ws://[::1]:42123#token=${sec32}`,
+    `ws://127.0.0.2:42123#token=${sec32}`,
+    `ws://2130706433:42123#token=${sec32}`,
+    `ws://0x7f000001:42123#token=${sec32}`,
+    `ws://127.0.0.1.evil.com:42123#token=${sec32}`,
+    `ws://user@127.0.0.1:42123#token=${sec32}`,
+    `ws://127.0.0.1:80#token=${sec32}`,
+    `ws://127.0.0.1:1023#token=${sec32}`,
+    `ws://127.0.0.1:65536#token=${sec32}`,
+    'ws://127.0.0.1:42123',
+    'ws://127.0.0.1:42123#token=',
+    'ws://127.0.0.1:42123#token=not-hex!',
+    `ws://127.0.0.1:42123/sub#token=${sec32}`,
+    `ws://127.0.0.1:42123?a=1#token=${sec32}`,
+    `ws://127.0.0.1:42123\\@evil#token=${sec32}`,
+  ]) {
+    assert.equal(Online.validateLocalBridgeWsUrl(badWs).ok, false, `Expected strict rejection for ${badWs}`);
+  }
+
+  // parseLocalBridgeInput accepts both bplocal1_ (checking gameId) and ws://127.0.0.1:<port>#token=<hex>
+  const chessTok = Online.encodeLocalBridgeToken({ g: 'chess', p: 45555, t: sec32 });
+  assert.equal(Online.parseLocalBridgeInput(chessTok, 'chess').ok, true);
+  assert.equal(Online.parseLocalBridgeInput(chessTok, 'othello').ok, false, 'Game mismatch must reject bplocal1_ token');
+  const parsedWs = Online.parseLocalBridgeInput(`ws://127.0.0.1:45555#token=${sec32}`, 'chess');
+  assert.equal(parsedWs.ok, true);
+  assert.equal(parsedWs.port, 45555);
+  assert.equal(parsedWs.secret, sec32);
+});
+
+// -----------------------------------------------------------------------------
+// 26. External Bridge Mode A (Local WS): Auth, Strict Failure Policy, Disconnect+Reconnect Replay & Resign
+// -----------------------------------------------------------------------------
+await runTest('26. ExternalBridgeBotRunner Local WS: auth, strict illegal-move/error rejection (zero fallback), reconnect replay & resign', async () => {
+  const sec32 = 'fedcba9876543210fedcba9876543210';
+  const serverInbox = [];
+  let activeServerWs = null;
+  let connectCount = 0;
+
+  function makeMockWsFactory(onServerReceive) {
+    return (url) => {
+      connectCount++;
+      const listeners = { open: [], message: [], close: [], error: [] };
+      const emit = (type, ev = {}) => {
+        for (const fn of listeners[type]) fn(ev);
+      };
+      const ws = {
+        url,
+        readyState: 0,
+        addEventListener: (t, fn) => { if (listeners[t]) listeners[t].push(fn); },
+        send: (data) => {
+          const parsed = JSON.parse(String(data));
+          serverInbox.push(parsed);
+          onServerReceive(parsed, ws, serverHandle);
+        },
+        close: () => {
+          if (ws.readyState === 3) return;
+          ws.readyState = 3;
+          queueMicrotask(() => emit('close', {}));
+        },
+      };
+      const serverHandle = {
+        sendJson: (obj) => {
+          if (ws.readyState === 3) return;
+          queueMicrotask(() => emit('message', { data: JSON.stringify(obj) }));
+        },
+        drop: () => {
+          if (ws.readyState === 3) return;
+          ws.readyState = 3;
+          queueMicrotask(() => emit('close', {}));
+        },
+      };
+      activeServerWs = serverHandle;
+      queueMicrotask(() => {
+        if (ws.readyState === 3) return;
+        ws.readyState = 1;
+        emit('open', {});
+      });
+      return ws;
+    };
+  }
+
+  const errors = [];
+  let resignEvents = 0;
+  let modeBehavior = 'illegal';
+
+  const runner = new Online.ExternalBridgeBotRunner({
+    gameId: 'connect4',
+    R: 6,
+    C: 7,
+    role: 'host',
+    side: 1,
+    mode: 'local_ws',
+    port: 43210,
+    secret: sec32,
+    reconnectBaseMs: 30,
+    reconnectMaxMs: 60,
+    pingIntervalMs: 0,
+    onError: (e) => errors.push(e),
+    onResign: () => { resignEvents++; },
+    webSocketFactory: makeMockWsFactory((msg, _ws, srv) => {
+      if (msg.type === 'BRIDGE_AUTH') {
+        assert.equal(msg.proto, 1);
+        assert.equal(msg.token, sec32);
+        assert.equal(msg.gameId, 'connect4');
+        assert.equal(msg.strict, true);
+        srv.sendJson({ type: 'BRIDGE_READY', proto: 1, engineName: 'MockNDJSON', protocol: 'ndjson', gameId: 'connect4' });
+        return;
+      }
+      if (msg.type === 'BRIDGE_THINK') {
+        if (modeBehavior === 'illegal') {
+          srv.sendJson({ type: 'BRIDGE_MOVE', reqId: msg.reqId, moveId: 999999 });
+        } else if (modeBehavior === 'engine_error') {
+          srv.sendJson({ type: 'BRIDGE_ERROR', reqId: msg.reqId, code: 'ENGINE_CRASH', message: 'bot exited 1' });
+        } else if (modeBehavior === 'valid') {
+          srv.sendJson({ type: 'BRIDGE_MOVE', reqId: msg.reqId, moveId: 4, info: 'depth 8' });
+        } else if (modeBehavior === 'drop_then_play') {
+          modeBehavior = 'after_reconnect';
+          srv.drop();
+        } else if (modeBehavior === 'after_reconnect') {
+          srv.sendJson({ type: 'BRIDGE_MOVE', reqId: msg.reqId, moveId: 5, info: 'reconnected' });
+        }
+      }
+    }),
+  });
+
+  runner.sendInit({ matchId: 1, side: 1, moveHistory: [], stateHash: '0123456789abcdef' });
+  runner.start();
+  await waitUntil(() => runner.connected === true, 1500, 'WS bridge connected');
+  assert.equal(runner.engineName, 'MockNDJSON');
+  assert.equal(runner.protocol, 'ndjson');
+  assert.ok(serverInbox.some((m) => m.type === 'BRIDGE_INIT'));
+
+  // 1) STRICT FAILURE: Illegal moveId (999999) MUST NOT fall back to legalMoves[0] AND sends BRIDGE_ERROR back!
+  modeBehavior = 'illegal';
+  const rIllegal = await runner.think({
+    matchId: 1, stateEpoch: 0, ply: 0, turn: 1, moveHistory: [], legalMoves: [3, 4, 5], stateHash: '0123456789abcdef', clockMs: 60000, opponentClockMs: 60000, incMs: 2000, state: {},
+  });
+  assert.equal(rIllegal.ok, false);
+  assert.equal(rIllegal.errorCode, 'ILLEGAL_MOVE');
+  assert.equal(rIllegal.moveId, undefined, 'Strict policy must NEVER return legalMoves[0] fallback');
+  assert.ok(serverInbox.some((m) => m.type === 'BRIDGE_ERROR' && m.code === 'ILLEGAL_MOVE'), 'Browser must report ILLEGAL_MOVE back to bridge');
+
+  // 2) STRICT FAILURE: Bridge engine crash / error MUST NOT play fallback!
+  modeBehavior = 'engine_error';
+  const rErr = await runner.think({
+    matchId: 1, stateEpoch: 0, ply: 0, turn: 1, moveHistory: [], legalMoves: [3, 4, 5], stateHash: '0123456789abcdef', clockMs: 60000, opponentClockMs: 60000, incMs: 2000, state: {},
+  });
+  assert.equal(rErr.ok, false);
+  assert.equal(rErr.errorCode, 'ENGINE_CRASH');
+  assert.equal(rErr.moveId, undefined);
+  assert.ok(errors.some((e) => e.code === 'ENGINE_CRASH'));
+
+  // 3) Valid move succeeds with info
+  modeBehavior = 'valid';
+  const rOk = await runner.think({
+    matchId: 1, stateEpoch: 0, ply: 0, turn: 1, moveHistory: [], legalMoves: [3, 4, 5], stateHash: '0123456789abcdef', clockMs: 60000, opponentClockMs: 60000, incMs: 2000, state: {},
+  });
+  assert.equal(rOk.ok, true);
+  assert.equal(rOk.moveId, 4);
+  assert.equal(rOk.info, 'depth 8');
+
+  // 4) Mid-turn disconnect + auto-reconnect replays BRIDGE_INIT & BRIDGE_THINK and completes cleanly!
+  const initCountBefore = serverInbox.filter((m) => m.type === 'BRIDGE_INIT').length;
+  modeBehavior = 'drop_then_play';
+  const rReplayed = await runner.think({
+    matchId: 1, stateEpoch: 2, ply: 2, turn: 1, moveHistory: [{ moveId: 4, side: 1, notation: 'M4' }, { moveId: 3, side: 2, notation: 'M3' }],
+    legalMoves: [2, 5, 6], stateHash: 'abcdef0123456789', clockMs: 55000, opponentClockMs: 58000, incMs: 2000, state: {},
+  });
+  assert.equal(rReplayed.ok, true);
+  assert.equal(rReplayed.moveId, 5);
+  assert.ok(connectCount >= 2, 'WS bridge should have auto-reconnected');
+  assert.ok(serverInbox.filter((m) => m.type === 'BRIDGE_INIT').length > initCountBefore, 'Reconnect must re-send BRIDGE_INIT');
+
+  // 5) BRIDGE_RESIGN triggers onResign and cancels any active think cleanly
+  modeBehavior = 'hang';
+  const pResignThink = runner.think({
+    matchId: 1, stateEpoch: 4, ply: 4, turn: 1, moveHistory: [], legalMoves: [0, 1], stateHash: 'abcdef0123456789', clockMs: 50000, opponentClockMs: 50000, incMs: 0, state: {},
+  });
+  await waitUntil(() => runner._pendingThink !== null, 500, 'pending think armed');
+  activeServerWs.sendJson({ type: 'BRIDGE_RESIGN', matchId: 1, reason: 'forced mate' });
+  const rResign = await pResignThink;
+  assert.equal(rResign.ok, false);
+  assert.equal(rResign.resigned, true);
+  assert.equal(resignEvents, 1);
+
+  runner.destroy();
+});
+
+// -----------------------------------------------------------------------------
+// 27. External Bridge Mode B (Encrypted iroh QUIC): Host & Guest Pairing, Auth Guard & Reconnect
+// -----------------------------------------------------------------------------
+await runTest('27. Encrypted iroh QUIC bridge pairing (bpbot1_) for Host & Guest, bad-token/HELLO rejection & reconnect replay', async () => {
+  const transport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+  const hBoard = makeFakeBoardDriver('connect4');
+  const gBoard = makeFakeBoardDriver('connect4');
+
+  const host = new Online.MatchRoomHost({
+    transport, gameId: 'connect4', R: 6, C: 7, boardDriver: hBoard,
+    hostName: 'BridgeHost', hostSeat: 1, hostSeatType: 'native_bot', allowAiSeats: true,
+  });
+  const hInfo = await host.start();
+  const ticketObj = Online.decodeTicket(hInfo.ticket).ticket;
+
+  const guest = new Online.MatchPeerClient({
+    transport, ticket: ticketObj, role: 'player', seatType: 'native_bot', displayName: 'BridgeGuest',
+    boardDriver: gBoard, autoReconnect: false,
+  });
+  await guest.connect();
+  await waitUntil(() => host.guestPeer !== null, 1500, 'guest attached');
+  assert.equal(host.matchStarted, false, 'Bridge vs Bridge room waits for Host Start Match');
+
+  const hostBridge = new Online.ExternalBridgeBotRunner({
+    gameId: 'connect4', R: 6, C: 7, role: 'host', side: 1, mode: 'iroh',
+    irohEndpointId: host.endpoint.id(), irohRelayUrl: hInfo.relayUrl, irohEnablePkarr: host.enablePkarr,
+    pingIntervalMs: 0,
+  });
+  host.setBridgeIncomingHandler((conn, stream, hello) => hostBridge.handleIrohIncoming(conn, stream, hello));
+  hostBridge.start();
+
+  const guestBridge = new Online.ExternalBridgeBotRunner({
+    gameId: 'connect4', R: 6, C: 7, role: 'guest', side: 2, mode: 'iroh',
+    irohEndpointId: guest.endpoint.id(), irohRelayUrl: ticketObj.relayUrl, irohEnablePkarr: false,
+    pingIntervalMs: 0,
+  });
+  guest.setBridgeIncomingHandler((conn, stream, hello) => guestBridge.handleIrohIncoming(conn, stream, hello));
+  guestBridge.start();
+
+  const hostBotTok = hostBridge.getIrohPairingToken();
+  const guestBotTok = guestBridge.getIrohPairingToken();
+  const decHostBot = Online.decodeIrohBridgeToken(hostBotTok);
+  const decGuestBot = Online.decodeIrohBridgeToken(guestBotTok);
+  assert.equal(decHostBot.ok, true);
+  assert.equal(decGuestBot.ok, true);
+
+  // 1) Security check: Guest endpoint MUST reject non-BRIDGE_HELLO frames (e.g. HELLO or PROBE)
+  const rogueEp = await transport.bind({ relayMode: 'custom', customRelayUrl: ticketObj.relayUrl });
+  const rogueConn1 = await rogueEp.connect(decGuestBot.endpointId, decGuestBot.relayUrl, Online.ALPN);
+  const rogueStream1 = await rogueConn1.openBi();
+  await rogueStream1.writeAll(Online.encodeFrame({ type: 'HELLO', proto: 1, gameId: 'connect4', R: 6, C: 7, role: 'spectator' }));
+  const rogueReply1 = await Online.readNextFrame(rogueStream1);
+  assert.equal(rogueReply1.type, 'BRIDGE_ERROR');
+  assert.equal(rogueReply1.code, 'UNEXPECTED_FRAME');
+  assert.equal(guestBridge.connected, false);
+  rogueConn1.close(0, 'done');
+
+  // 2) Security check: Wrong bridge secret MUST be rejected with AUTH_FAILED (constant-time)
+  const rogueConn2 = await rogueEp.connect(decHostBot.endpointId, decHostBot.relayUrl, Online.ALPN);
+  const rogueStream2 = await rogueConn2.openBi();
+  await rogueStream2.writeAll(Online.encodeFrame({
+    type: 'BRIDGE_HELLO', proto: 1, token: '0'.repeat(32), gameId: 'connect4', engineName: 'EvilBot', protocol: 'ndjson',
+  }));
+  const rogueReply2 = await Online.readNextFrame(rogueStream2);
+  assert.equal(rogueReply2.type, 'BRIDGE_ERROR');
+  assert.equal(rogueReply2.code, 'AUTH_FAILED');
+  assert.equal(hostBridge.connected, false);
+  rogueConn2.close(0, 'done');
+  await rogueEp.close();
+
+  // Helper: dial a browser's iroh endpoint as an external bp_bot_bridge
+  async function dialIrohBridge(decTok, engineName) {
+    const ep = await transport.bind({ relayMode: 'custom', customRelayUrl: decTok.relayUrl });
+    const conn = await ep.connect(decTok.endpointId, decTok.relayUrl, Online.ALPN);
+    const stream = await conn.openBi();
+    await stream.writeAll(Online.encodeFrame({
+      type: 'BRIDGE_HELLO', proto: 1, token: decTok.secret, gameId: decTok.gameId, engineName, protocol: 'ndjson',
+    }));
+    const welcome = await Online.readNextFrame(stream);
+    return { ep, conn, stream, welcome };
+  }
+
+  // 3) Authenticated iroh pairing on BOTH Host & Guest
+  const hPeer = await dialIrohBridge(decHostBot, 'HostStockfish');
+  assert.equal(hPeer.welcome.type, 'BRIDGE_WELCOME');
+  assert.equal(hPeer.welcome.role, 'host');
+  assert.equal(hPeer.welcome.side, 1);
+  assert.equal(hPeer.welcome.strict, true);
+  await waitUntil(() => hostBridge.connected === true, 1000, 'hostBridge connected');
+  assert.equal(hostBridge.engineName, 'HostStockfish');
+
+  const gPeer = await dialIrohBridge(decGuestBot, 'GuestKataGo');
+  assert.equal(gPeer.welcome.type, 'BRIDGE_WELCOME');
+  assert.equal(gPeer.welcome.role, 'guest');
+  assert.equal(gPeer.welcome.side, 2);
+  assert.equal(gPeer.welcome.strict, true);
+  await waitUntil(() => guestBridge.connected === true, 1000, 'guestBridge connected');
+  assert.equal(guestBridge.engineName, 'GuestKataGo');
+
+  // Start match & play Host move -> Guest move (with mid-think iroh disconnect+reconnect on Guest!)
+  assert.equal(host.startMatchFromHost().ok, true);
+  await waitUntil(() => guest.matchStarted === true, 1000, 'guest received MATCH_START');
+
+  hostBridge.sendInit({ matchId: 1, side: 1, moveHistory: [], stateHash: hBoard.getStateHash() });
+  const hInitMsg = await Online.readNextFrame(hPeer.stream);
+  assert.equal(hInitMsg.type, 'BRIDGE_INIT');
+
+  const pHostThink = hostBridge.think({
+    matchId: 1, stateEpoch: host.stateEpoch, ply: 0, turn: 1, moveHistory: [], legalMoves: hBoard.getState().legalMoves, stateHash: hBoard.getStateHash(), state: {},
+  });
+  const hThinkMsg = await Online.readNextFrame(hPeer.stream);
+  assert.equal(hThinkMsg.type, 'BRIDGE_THINK');
+  await hPeer.stream.writeAll(Online.encodeFrame({ type: 'BRIDGE_MOVE', reqId: hThinkMsg.reqId, moveId: 3, info: 'host-iroh' }));
+  const hRes = await pHostThink;
+  assert.equal(hRes.ok, true);
+  assert.equal(hRes.moveId, 3);
+  assert.equal(host.submitHostMove(hRes.moveId).ok, true);
+  await waitUntil(() => gBoard.getMoveHistory().length === 1, 1500, 'guest received ply 1');
+
+  // Guest bridge starts thinking, then drops iroh stream mid-think -> reconnects with same bpbot1_ token -> replays BRIDGE_INIT + BRIDGE_THINK!
+  guestBridge.sendInit({ matchId: 1, side: 2, moveHistory: gBoard.getMoveHistory(), stateHash: gBoard.getStateHash() });
+  const gInit1 = await Online.readNextFrame(gPeer.stream);
+  assert.equal(gInit1.type, 'BRIDGE_INIT');
+
+  const pGuestThink = guestBridge.think({
+    matchId: 1, stateEpoch: guest.stateEpoch, ply: 1, turn: 2, moveHistory: gBoard.getMoveHistory(), legalMoves: gBoard.getState().legalMoves, stateHash: gBoard.getStateHash(), state: {},
+  });
+  const gThink1 = await Online.readNextFrame(gPeer.stream);
+  assert.equal(gThink1.type, 'BRIDGE_THINK');
+
+  // Drop Guest's iroh bridge mid-think!
+  gPeer.conn.close(0, 'network_drop');
+  await gPeer.ep.close();
+  await waitUntil(() => guestBridge.status === 'disconnected', 1000, 'guestBridge marked disconnected');
+
+  // Reconnect with identical bpbot1_ secret!
+  const gPeer2 = await dialIrohBridge(decGuestBot, 'GuestKataGo');
+  assert.equal(gPeer2.welcome.type, 'BRIDGE_WELCOME');
+  const gInit2 = await Online.readNextFrame(gPeer2.stream);
+  assert.equal(gInit2.type, 'BRIDGE_INIT');
+  const gThink2 = await Online.readNextFrame(gPeer2.stream);
+  assert.equal(gThink2.type, 'BRIDGE_THINK');
+  assert.equal(gThink2.ply, 1);
+  await gPeer2.stream.writeAll(Online.encodeFrame({ type: 'BRIDGE_MOVE', reqId: gThink2.reqId, moveId: 4, info: 'guest-iroh-reconnected' }));
+
+  const gRes = await pGuestThink;
+  assert.equal(gRes.ok, true);
+  assert.equal(gRes.moveId, 4);
+  assert.equal(guest.submitLocalMove(gRes.moveId).ok, true);
+  await waitUntil(() => hBoard.getMoveHistory().length === 2, 1500, 'host received guest move 4');
+  assert.equal(hBoard.getStateHash(), gBoard.getStateHash());
+
+  hPeer.conn.close(0, 'done');
+  await hPeer.ep.close();
+  gPeer2.conn.close(0, 'done');
+  await gPeer2.ep.close();
+  hostBridge.destroy();
+  guestBridge.destroy();
+  await guest.close();
+  await host.close();
+});
+
+// -----------------------------------------------------------------------------
+// 28. Draw/Takeback UI Forwarding Policy & Host/Guest Wire Compatibility
+// -----------------------------------------------------------------------------
+await runTest('28. External Bridge Bot forwards Draw/Takeback to human UI (no auto-decline) while builtin_ai/worker_bot auto-decline', () => {
+  assert.equal(Online.shouldAutoDeclineOffer('human'), false, 'Human seat must show Draw/Takeback offers');
+  assert.equal(Online.shouldAutoDeclineOffer('bridge_bot'), false, 'External Bridge Bot seat must forward Draw/Takeback to browser UI');
+  assert.equal(Online.shouldAutoDeclineOffer('builtin_ai'), true, 'Built-in AI seat must auto-decline Draw/Takeback');
+  assert.equal(Online.shouldAutoDeclineOffer('worker_bot'), true, 'Worker Bot seat must auto-decline Draw/Takeback');
 });
 
 console.log(`\nAll ${passed} online security, privacy & protocol test suites PASSED.`);

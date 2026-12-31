@@ -1,0 +1,24 @@
+exports_files(
+    [
+        "mock_gtp_bot.py",
+        "mock_hex_gtp_bot.py",
+        "mock_ndjson_bot.py",
+        "mock_othello_gtp_bot.py",
+        "mock_tei_bot.py",
+        "mock_uci_bot.py",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "fixtures",
+    srcs = [
+        "mock_gtp_bot.py",
+        "mock_hex_gtp_bot.py",
+        "mock_ndjson_bot.py",
+        "mock_othello_gtp_bot.py",
+        "mock_tei_bot.py",
+        "mock_uci_bot.py",
+    ],
+    visibility = ["//visibility:public"],
+)

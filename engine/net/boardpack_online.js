@@ -44,6 +44,13 @@
   const WORKER_BOT_DEFAULT_TIMEOUT_MS = 4000;
   const WORKER_BOT_FIRST_TURN_TIMEOUT_MS = 20000;
   const WORKER_BOT_SPAWN_TIMEOUT_MS = 10000;
+  const BRIDGE_PROTO_VERSION = 1;
+  const BRIDGE_PORT_MIN = 1024;
+  const BRIDGE_PORT_MAX = 65535;
+  const BRIDGE_EPHEMERAL_MIN = 42000;
+  const BRIDGE_EPHEMERAL_MAX = 59999;
+  const BRIDGE_AUTH_TIMEOUT_MS = 5000;
+  const BRIDGE_PING_INTERVAL_MS = 15000;
 
   const STORAGE_ACK_N0_HOST = 'bp_n0_host_ack_v1';
   const STORAGE_ACK_N0_GUEST = 'bp_n0_relay_ack_v1';
@@ -222,6 +229,30 @@
 
   function isValidHex64(s) {
     return typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
+  }
+
+  function isValidHex32(s) {
+    return typeof s === 'string' && /^[0-9a-f]{32}$/.test(s);
+  }
+
+  function randomEphemeralBridgePort() {
+    const span = BRIDGE_EPHEMERAL_MAX - BRIDGE_EPHEMERAL_MIN + 1;
+    const raw = parseInt(randomHex(4), 16) >>> 0;
+    return BRIDGE_EPHEMERAL_MIN + (raw % span);
+  }
+
+  function suggestBridgeProtocol(gameId) {
+    const g = String(gameId || '').toLowerCase();
+    if (g === 'chess') return 'uci';
+    if (g === 'go9' || g === 'go13' || g === 'go19') return 'gtp';
+    if (g === 'hex9' || g === 'hex11') return 'hex-gtp';
+    if (g === 'tak') return 'tei';
+    if (g === 'othello') return 'othello-gtp';
+    return 'ndjson';
+  }
+
+  function shouldAutoDeclineOffer(localController) {
+    return localController === 'builtin_ai' || localController === 'worker_bot';
   }
 
   function isValidStateHashHex(s) {
@@ -578,6 +609,273 @@
       goRules: goRulesCheck.goRules,
     };
     return { ok: true, ticket };
+  }
+
+  // ---------------------------------------------------------------------------
+  // External Bridge Bot Pairing Codecs (bplocal1_... & bpbot1_...) + WS URL Check
+  // ---------------------------------------------------------------------------
+  function validateLocalBridgeWsUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') {
+      return { ok: false, error: 'Bridge WebSocket URL must be a string.' };
+    }
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.length > 256) {
+      return { ok: false, error: 'Bridge WebSocket URL is empty or exceeds 256 chars.' };
+    }
+    for (let i = 0; i < trimmed.length; i++) {
+      const c = trimmed.charCodeAt(i);
+      if (c <= 0x20 || c === 0x7F || trimmed[i] === '\\') {
+        return { ok: false, error: 'Bridge WebSocket URL contains forbidden characters.' };
+      }
+    }
+    // Enforce literal loopback 127.0.0.1 authority BEFORE WHATWG URL normalization
+    // so integer/hex/octal IPv4 encodings (e.g. 2130706433, 0x7f000001) are rejected.
+    if (!/^ws:\/\/127\.0\.0\.1:(\d{1,5})(?:\/)?#token=([0-9a-f]{1,128})$/i.test(trimmed)) {
+      return {
+        ok: false,
+        error: 'Bridge URL must match ws://127.0.0.1:<port>#token=<hex> (loopback ws: only).',
+      };
+    }
+    let u;
+    try {
+      u = new URL(trimmed);
+    } catch (_) {
+      return { ok: false, error: 'Malformed local bridge WebSocket URL.' };
+    }
+    if (u.protocol !== 'ws:' || u.username !== '' || u.password !== '' || u.hostname !== '127.0.0.1') {
+      return { ok: false, error: 'Only ws://127.0.0.1 loopback URLs without credentials are allowed.' };
+    }
+    if (u.search !== '' || (u.pathname !== '' && u.pathname !== '/')) {
+      return { ok: false, error: 'Bridge WebSocket URL must not include path segments or query parameters.' };
+    }
+    const port = Number(u.port);
+    if (!Number.isInteger(port) || port < BRIDGE_PORT_MIN || port > BRIDGE_PORT_MAX) {
+      return { ok: false, error: `Bridge WebSocket port must be between ${BRIDGE_PORT_MIN} and ${BRIDGE_PORT_MAX}.` };
+    }
+    const hm = u.hash.match(/^#token=([0-9a-f]{1,128})$/i);
+    if (!hm) {
+      return { ok: false, error: 'Bridge WebSocket URL must include a non-empty hex #token=<hex>.' };
+    }
+    const token = hm[1].toLowerCase();
+    return {
+      ok: true,
+      port,
+      token,
+      secret: token,
+      wsUrl: 'ws://127.0.0.1:' + String(port),
+    };
+  }
+
+  function encodeLocalBridgeToken(spec) {
+    if (!isPlainObject(spec)) throw new Error('Local bridge token spec must be an object');
+    const g = String(spec.g !== undefined ? spec.g : (spec.gameId || '')).toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(GAME_HTML_MAP, g)) {
+      throw new Error('Unknown gameId in local bridge token: ' + g);
+    }
+    const rawPort = spec.p !== undefined ? spec.p : spec.port;
+    const p = Number(rawPort);
+    if (!Number.isInteger(p) || p < BRIDGE_PORT_MIN || p > BRIDGE_PORT_MAX) {
+      throw new Error(`Invalid local bridge port (expected ${BRIDGE_PORT_MIN}..${BRIDGE_PORT_MAX})`);
+    }
+    const rawTok = spec.t !== undefined ? spec.t : (spec.token !== undefined ? spec.token : spec.secret);
+    const t = typeof rawTok === 'string' ? rawTok.toLowerCase() : '';
+    if (!isValidHex32(t)) {
+      throw new Error('Local bridge token secret must be 32 lowercase hex chars');
+    }
+    const payload = { v: 1, g, p, t };
+    const utf8 = new TextEncoder().encode(JSON.stringify(payload));
+    const token = 'bplocal1_' + base64UrlEncodeBytes(utf8);
+    if (token.length > MAX_TICKET_CHARS) {
+      throw new Error('Encoded local bridge token exceeds MAX_TICKET_CHARS');
+    }
+    return token;
+  }
+
+  function decodeLocalBridgeToken(rawInput) {
+    if (typeof rawInput !== 'string') return { ok: false, error: 'Local bridge token must be a string.' };
+    const candidate = rawInput.trim();
+    if (!candidate) return { ok: false, error: 'Empty local bridge token.' };
+    if (candidate.length > MAX_TICKET_CHARS) {
+      return { ok: false, error: `Local bridge token exceeds maximum length (${MAX_TICKET_CHARS} chars).` };
+    }
+    const m = candidate.match(/^bplocal1_([A-Za-z0-9_-]{12,500})$/);
+    if (!m) {
+      return { ok: false, error: 'Malformed local bridge token (expected bplocal1_...).' };
+    }
+    let rawJson;
+    try {
+      const bytes = base64UrlDecodeBytes(m[1]);
+      rawJson = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch (_) {
+      return { ok: false, error: 'Invalid base64url or UTF-8 in local bridge token.' };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch (_) {
+      return { ok: false, error: 'Malformed JSON inside local bridge token.' };
+    }
+    if (!isPlainObject(parsed)) {
+      return { ok: false, error: 'Local bridge token payload must be a JSON object.' };
+    }
+    if (parsed.v !== 1) {
+      const vStr = (typeof parsed.v === 'number' || typeof parsed.v === 'string') ? String(parsed.v) : typeof parsed.v;
+      return { ok: false, error: `Unsupported local bridge token version: ${vStr}` };
+    }
+    const g = typeof parsed.g === 'string' ? parsed.g.toLowerCase() : '';
+    if (!Object.prototype.hasOwnProperty.call(GAME_HTML_MAP, g)) {
+      return { ok: false, error: 'Unknown game identifier in local bridge token.' };
+    }
+    if (!Number.isInteger(parsed.p) || parsed.p < BRIDGE_PORT_MIN || parsed.p > BRIDGE_PORT_MAX) {
+      return { ok: false, error: `Invalid port in local bridge token (expected ${BRIDGE_PORT_MIN}..${BRIDGE_PORT_MAX}).` };
+    }
+    const t = typeof parsed.t === 'string' ? parsed.t.toLowerCase() : '';
+    if (!isValidHex32(t)) {
+      return { ok: false, error: 'Invalid 32-char hex secret in local bridge token.' };
+    }
+    return {
+      ok: true,
+      token: candidate,
+      v: 1,
+      gameId: g,
+      gameInfo: GAME_HTML_MAP[g],
+      port: parsed.p,
+      secret: t,
+      wsUrl: 'ws://127.0.0.1:' + String(parsed.p),
+    };
+  }
+
+  function parseLocalBridgeInput(rawInput, expectedGameId = null) {
+    if (typeof rawInput !== 'string') {
+      return { ok: false, error: 'Paste a bplocal1_... token or ws://127.0.0.1:<port>#token=<hex> URL.' };
+    }
+    const s = rawInput.trim();
+    if (!s) {
+      return { ok: false, error: 'Paste a bplocal1_... token or ws://127.0.0.1:<port>#token=<hex> URL.' };
+    }
+    if (s.startsWith('bplocal1_')) {
+      const dec = decodeLocalBridgeToken(s);
+      if (!dec.ok) return dec;
+      if (expectedGameId && dec.gameId !== String(expectedGameId).toLowerCase()) {
+        return {
+          ok: false,
+          error: `Bridge token is for ${dec.gameInfo?.title || dec.gameId}, not ${GAME_HTML_MAP[String(expectedGameId).toLowerCase()]?.title || expectedGameId}.`,
+        };
+      }
+      return {
+        ok: true,
+        source: 'token',
+        gameId: dec.gameId,
+        port: dec.port,
+        secret: dec.secret,
+        wsUrl: dec.wsUrl,
+      };
+    }
+    const wsRes = validateLocalBridgeWsUrl(s);
+    if (!wsRes.ok) return wsRes;
+    return {
+      ok: true,
+      source: 'ws_url',
+      gameId: expectedGameId ? String(expectedGameId).toLowerCase() : null,
+      port: wsRes.port,
+      secret: wsRes.token,
+      wsUrl: wsRes.wsUrl,
+    };
+  }
+
+  function encodeIrohBridgeToken(spec) {
+    if (!isPlainObject(spec)) throw new Error('iroh bridge token spec must be an object');
+    const g = String(spec.g !== undefined ? spec.g : (spec.gameId || '')).toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(GAME_HTML_MAP, g)) {
+      throw new Error('Unknown gameId in iroh bridge token: ' + g);
+    }
+    const id = String(spec.id !== undefined ? spec.id : (spec.endpointId || '')).toLowerCase();
+    if (!isValidHex64(id)) {
+      throw new Error('iroh bridge token EndpointId must be 64 hex chars');
+    }
+    const rRaw = spec.r !== undefined ? spec.r : spec.relayUrl;
+    const rv = validateRelayUrl(rRaw);
+    if (!rv.ok) throw new Error('Invalid iroh bridge relay URL: ' + rv.error);
+    const rawTok = spec.t !== undefined ? spec.t : (spec.token !== undefined ? spec.token : spec.secret);
+    const t = typeof rawTok === 'string' ? rawTok.toLowerCase() : '';
+    if (!isValidHex32(t)) {
+      throw new Error('iroh bridge token secret must be 32 lowercase hex chars');
+    }
+    const pkWant = spec.pk !== undefined ? Boolean(spec.pk) : Boolean(spec.enablePkarr);
+    const pk = (rv.isOfficialN0 && pkWant) ? 1 : 0;
+    const payload = { v: 1, g, id, r: rv.canonicalUrl, t, pk };
+    const utf8 = new TextEncoder().encode(JSON.stringify(payload));
+    const token = 'bpbot1_' + base64UrlEncodeBytes(utf8);
+    if (token.length > MAX_TICKET_CHARS) {
+      throw new Error('Encoded iroh bridge token exceeds MAX_TICKET_CHARS');
+    }
+    return token;
+  }
+
+  function decodeIrohBridgeToken(rawInput) {
+    if (typeof rawInput !== 'string') return { ok: false, error: 'iroh bridge token must be a string.' };
+    const candidate = rawInput.trim();
+    if (!candidate) return { ok: false, error: 'Empty iroh bridge token.' };
+    if (candidate.length > MAX_TICKET_CHARS) {
+      return { ok: false, error: `iroh bridge token exceeds maximum length (${MAX_TICKET_CHARS} chars).` };
+    }
+    const m = candidate.match(/^bpbot1_([A-Za-z0-9_-]{20,500})$/);
+    if (!m) {
+      return { ok: false, error: 'Malformed iroh bridge token (expected bpbot1_...).' };
+    }
+    let rawJson;
+    try {
+      const bytes = base64UrlDecodeBytes(m[1]);
+      rawJson = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch (_) {
+      return { ok: false, error: 'Invalid base64url or UTF-8 in iroh bridge token.' };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch (_) {
+      return { ok: false, error: 'Malformed JSON inside iroh bridge token.' };
+    }
+    if (!isPlainObject(parsed)) {
+      return { ok: false, error: 'iroh bridge token payload must be a JSON object.' };
+    }
+    if (parsed.v !== 1) {
+      const vStr = (typeof parsed.v === 'number' || typeof parsed.v === 'string') ? String(parsed.v) : typeof parsed.v;
+      return { ok: false, error: `Unsupported iroh bridge token version: ${vStr}` };
+    }
+    const g = typeof parsed.g === 'string' ? parsed.g.toLowerCase() : '';
+    if (!Object.prototype.hasOwnProperty.call(GAME_HTML_MAP, g)) {
+      return { ok: false, error: 'Unknown game identifier in iroh bridge token.' };
+    }
+    const id = typeof parsed.id === 'string' ? parsed.id.toLowerCase() : '';
+    if (!isValidHex64(id)) {
+      return { ok: false, error: 'Invalid 64-char hex EndpointId in iroh bridge token.' };
+    }
+    const rv = validateRelayUrl(parsed.r);
+    if (!rv.ok) {
+      return { ok: false, error: `Invalid relay URL in iroh bridge token: ${rv.error}` };
+    }
+    const t = typeof parsed.t === 'string' ? parsed.t.toLowerCase() : '';
+    if (!isValidHex32(t)) {
+      return { ok: false, error: 'Invalid 32-char hex secret in iroh bridge token.' };
+    }
+    if (parsed.pk !== undefined && parsed.pk !== 0 && parsed.pk !== 1) {
+      return { ok: false, error: 'Invalid pk flag in iroh bridge token (expected 0 or 1).' };
+    }
+    return {
+      ok: true,
+      token: candidate,
+      v: 1,
+      gameId: g,
+      gameInfo: GAME_HTML_MAP[g],
+      endpointId: id,
+      relayUrl: rv.canonicalUrl,
+      relayHost: rv.hostname,
+      isOfficialN0: rv.isOfficialN0,
+      enablePkarr: Boolean(rv.isOfficialN0 && parsed.pk === 1),
+      pk: (rv.isOfficialN0 && parsed.pk === 1) ? 1 : 0,
+      secret: t,
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -1118,6 +1416,7 @@
   function mapSeatKind(seatType) {
     if (seatType === 'builtin_ai') return 'builtin_ai';
     if (seatType === 'worker_bot') return 'worker_bot';
+    if (seatType === 'bridge_bot') return 'bridge_bot';
     if (seatType === 'native_bot') return 'remote';
     return 'human';
   }
@@ -1125,6 +1424,7 @@
   function badgeForSeatType(seatType) {
     if (seatType === 'builtin_ai') return '🤖 BoardPack AI';
     if (seatType === 'worker_bot') return '⚙ Worker Bot';
+    if (seatType === 'bridge_bot') return '⚡ Bridge Bot';
     if (seatType === 'native_bot') return '🤖 Native Bot';
     return '';
   }
@@ -2004,6 +2304,11 @@
       this._ply0AbortTimer = null;
       this._autoPassTimer = null;
       this._autoPassTargetPly = -1;
+      this._bridgeIncomingHandler = typeof cfg.onBridgeIncoming === 'function' ? cfg.onBridgeIncoming : null;
+    }
+
+    setBridgeIncomingHandler(fn) {
+      this._bridgeIncomingHandler = typeof fn === 'function' ? fn : null;
     }
 
     async start(bindOpts = {}) {
@@ -2267,6 +2572,15 @@
             return;
           }
           await this._handleProbe(conn, stream);
+          return;
+        }
+
+        if (hello.type === 'BRIDGE_HELLO' && hello.proto === PROTO_VERSION) {
+          if (!this._bridgeIncomingHandler) {
+            await this._sendFatalAndClose(conn, stream, 'BRIDGE_NOT_ENABLED', 'External Bridge pairing is not enabled on this host.', ERR_CODES.SCHEMA_INVALID);
+            return;
+          }
+          await this._bridgeIncomingHandler(conn, stream, hello);
           return;
         }
 
@@ -3603,6 +3917,83 @@
       this._snapshotReqInFlight = false;
       this._reconnectTimer = null;
       this._reconnectAttempts = 0;
+      this._bridgeIncomingHandler = typeof cfg.onBridgeIncoming === 'function' ? cfg.onBridgeIncoming : null;
+      this._bridgeAcceptLoopEp = null;
+    }
+
+    setBridgeIncomingHandler(fn) {
+      this._bridgeIncomingHandler = typeof fn === 'function' ? fn : null;
+      if (this._bridgeIncomingHandler && this.endpoint && !this.closed) {
+        this._ensureBridgeAcceptLoop(this.endpoint);
+      }
+    }
+
+    _ensureBridgeAcceptLoop(ep) {
+      if (!ep || this.closed || !this._bridgeIncomingHandler) return;
+      if (this._bridgeAcceptLoopEp === ep) return;
+      this._bridgeAcceptLoopEp = ep;
+      this._runBridgeAcceptLoop(ep);
+    }
+
+    async _runBridgeAcceptLoop(ep) {
+      while (!this.closed && this.endpoint === ep && this._bridgeIncomingHandler) {
+        let inc = null;
+        try {
+          inc = await ep.acceptIncoming();
+        } catch (_) {
+          break;
+        }
+        if (!inc || this.closed || this.endpoint !== ep) break;
+        this._handleBridgeIncoming(inc).catch(() => {});
+      }
+      if (this._bridgeAcceptLoopEp === ep) {
+        this._bridgeAcceptLoopEp = null;
+      }
+    }
+
+    async _handleBridgeIncoming(inc) {
+      let conn = null;
+      let stream = null;
+      try {
+        conn = await inc.accept();
+        if (this.closed || !this._bridgeIncomingHandler) {
+          conn.close(ERR_CODES.ROOM_CLOSED, 'Bridge disabled');
+          return;
+        }
+        const helloTimer = setTimeout(() => {
+          try { conn.close(ERR_CODES.HELLO_TIMEOUT, 'BRIDGE_HELLO timeout'); } catch (_) {}
+        }, HELLO_TIMEOUT_MS);
+        let hello;
+        try {
+          stream = await conn.acceptBi();
+          hello = await readNextFrame(stream);
+        } finally {
+          clearTimeout(helloTimer);
+        }
+        if (hello.type !== 'BRIDGE_HELLO' || hello.proto !== PROTO_VERSION) {
+          try {
+            await stream.writeAll(encodeFrame({
+              type: 'BRIDGE_ERROR',
+              code: 'UNEXPECTED_FRAME',
+              message: 'Guest endpoint only accepts authenticated BRIDGE_HELLO v1.',
+            }));
+            stream.finish();
+          } catch (_) {}
+          try { stream.destroy(); } catch (_) {}
+          try { conn.close(ERR_CODES.SCHEMA_INVALID, 'BRIDGE_HELLO_REQUIRED'); } catch (_) {}
+          return;
+        }
+        if (!this._bridgeIncomingHandler) {
+          try { stream.destroy(); } catch (_) {}
+          try { conn.close(ERR_CODES.ROOM_CLOSED, 'Bridge disabled'); } catch (_) {}
+          return;
+        }
+        await this._bridgeIncomingHandler(conn, stream, hello);
+      } catch (err) {
+        const appCode = err instanceof ProtocolFrameError ? err.appCode : ERR_CODES.SCHEMA_INVALID;
+        try { if (stream) stream.destroy(); } catch (_) {}
+        try { if (conn) conn.close(appCode, err?.code || 'bridge_handshake_error'); } catch (_) {}
+      }
     }
 
     _clearReconnectTimer() {
@@ -3643,6 +4034,9 @@
       }
       this.endpoint = ep;
       this.secretKeyHex = this.endpoint.secretKeyHex();
+      if (this._bridgeIncomingHandler) {
+        this._ensureBridgeAcceptLoop(this.endpoint);
+      }
 
       await this._dialHost(this.ticket.relayUrl, gen);
     }
@@ -3690,6 +4084,9 @@
             throw makeStaleError();
           }
           this.endpoint = nextEp;
+          if (this._bridgeIncomingHandler) {
+            this._ensureBridgeAcceptLoop(this.endpoint);
+          }
           conn = await this.endpoint.connect(this.ticket.endpointId, '', ALPN);
           if (isStale()) {
             try { conn.close(0, 'stale_connect'); } catch (_) {}
@@ -4366,6 +4763,8 @@
       this._connectGen++;
       this._clearReconnectTimer();
       this._snapshotReqInFlight = false;
+      this._bridgeIncomingHandler = null;
+      this._bridgeAcceptLoopEp = null;
       if (this.out) { this.out.close(); this.out = null; }
       if (this.stream) { try { this.stream.destroy(); } catch (_) {} this.stream = null; }
       if (this.conn) {
@@ -4812,6 +5211,788 @@
   }
 
   // ---------------------------------------------------------------------------
+  // External Bridge Bot Runner (Local WebSocket + Encrypted iroh QUIC)
+  // Strict Failure Policy ONLY: NEVER auto-plays legalMoves[0] fallback!
+  // ---------------------------------------------------------------------------
+  class ExternalBridgeBotRunner {
+    constructor(opts = {}) {
+      this.gameId = String(opts.gameId || '').toLowerCase();
+      this.R = opts.R || GAME_HTML_MAP[this.gameId]?.R || 8;
+      this.C = opts.C || GAME_HTML_MAP[this.gameId]?.C || 8;
+      this.role = opts.role === 'guest' ? 'guest' : 'host';
+      this.side = opts.side === 2 ? 2 : 1;
+      this.goRules = normalizeGoRules(opts.goRules, this.gameId);
+
+      this.mode = opts.mode === 'iroh' ? 'iroh' : 'local_ws';
+      this.port = (Number.isInteger(opts.port) && opts.port >= BRIDGE_PORT_MIN && opts.port <= BRIDGE_PORT_MAX)
+        ? opts.port
+        : randomEphemeralBridgePort();
+      this.secret = (typeof opts.secret === 'string' && /^[0-9a-f]{1,128}$/i.test(opts.secret))
+        ? opts.secret.toLowerCase()
+        : randomHex(16);
+
+      this.irohEndpointId = isValidHex64(String(opts.irohEndpointId || '').toLowerCase())
+        ? String(opts.irohEndpointId).toLowerCase()
+        : '';
+      this.irohRelayUrl = typeof opts.irohRelayUrl === 'string' ? opts.irohRelayUrl : '';
+      this.irohEnablePkarr = Boolean(opts.irohEnablePkarr);
+
+      this.webSocketFactory = typeof opts.webSocketFactory === 'function'
+        ? opts.webSocketFactory
+        : ((url) => new WebSocket(url));
+      this.reconnectBaseMs = Math.max(20, opts.reconnectBaseMs ?? 450);
+      this.reconnectMaxMs = Math.max(this.reconnectBaseMs, opts.reconnectMaxMs ?? 5000);
+      this.authTimeoutMs = Math.max(100, opts.authTimeoutMs ?? BRIDGE_AUTH_TIMEOUT_MS);
+      this.pingIntervalMs = opts.pingIntervalMs !== undefined ? Math.max(0, opts.pingIntervalMs) : BRIDGE_PING_INTERVAL_MS;
+      this.getClockSnapshot = typeof opts.getClockSnapshot === 'function' ? opts.getClockSnapshot : null;
+
+      this.onStateChange = opts.onStateChange || (() => {});
+      this.onReady = opts.onReady || (() => {});
+      this.onError = opts.onError || (() => {});
+      this.onResign = opts.onResign || (() => {});
+      this.onInfo = opts.onInfo || (() => {});
+
+      this.status = 'idle'; // 'idle' | 'waiting' | 'connecting' | 'ready' | 'disconnected' | 'error' | 'destroyed'
+      this.connected = false;
+      this.engineName = '';
+      this.protocol = '';
+      this.lastError = '';
+      this.lastInfo = '';
+      this.lastPongAt = 0;
+
+      this._destroyed = false;
+      this._ws = null;
+      this._wsAuthed = false;
+      this._wsRetryTimer = null;
+      this._wsAuthTimer = null;
+      this._wsRetryAttempt = 0;
+
+      this._irohConn = null;
+      this._irohStream = null;
+      this._irohOut = null;
+      this._irohConnSeq = 0;
+
+      this._pingTimer = null;
+      this._initPayload = null;
+      this._pendingThink = null; // { reqId, matchId, stateEpoch, ply, legalMovesSet, thinkInput, resolve }
+      this._reqSeq = 1;
+    }
+
+    getSuggestedProtocol() {
+      return suggestBridgeProtocol(this.gameId);
+    }
+
+    getLocalWsUrl() {
+      return 'ws://127.0.0.1:' + String(this.port);
+    }
+
+    getLocalPairingToken() {
+      if (!isValidHex32(this.secret)) return '';
+      return encodeLocalBridgeToken({ g: this.gameId, p: this.port, t: this.secret });
+    }
+
+    getIrohPairingToken() {
+      if (!isValidHex64(this.irohEndpointId) || !this.irohRelayUrl || !isValidHex32(this.secret)) return '';
+      return encodeIrohBridgeToken({
+        g: this.gameId,
+        id: this.irohEndpointId,
+        r: this.irohRelayUrl,
+        t: this.secret,
+        pk: this.irohEnablePkarr ? 1 : 0,
+      });
+    }
+
+    getCliCommand(modeOverride = null) {
+      const m = modeOverride || this.mode;
+      const proto = this.getSuggestedProtocol();
+      const tok = m === 'iroh' ? this.getIrohPairingToken() : this.getLocalPairingToken();
+      if (!tok) {
+        return `bp_bot_bridge --listen --port ${this.port} --game ${this.gameId} --protocol ${proto} --cmd "<your-bot>"`;
+      }
+      return `bp_bot_bridge --pair ${tok} --protocol ${proto} --cmd "<your-bot>"`;
+    }
+
+    setIrohEndpointInfo({ endpointId, relayUrl, enablePkarr } = {}) {
+      if (isValidHex64(String(endpointId || '').toLowerCase())) {
+        this.irohEndpointId = String(endpointId).toLowerCase();
+      }
+      if (typeof relayUrl === 'string' && relayUrl) {
+        this.irohRelayUrl = relayUrl;
+      }
+      if (typeof enablePkarr === 'boolean') {
+        this.irohEnablePkarr = enablePkarr;
+      }
+      this._emitState();
+    }
+
+    updateSide(side) {
+      this.side = side === 2 ? 2 : 1;
+      if (this._initPayload) {
+        this._initPayload = { ...this._initPayload, side: this.side };
+      }
+    }
+
+    setMode(nextMode) {
+      if (this._destroyed) return;
+      const m = nextMode === 'iroh' ? 'iroh' : 'local_ws';
+      if (this.mode === m && (this.status === 'waiting' || this.status === 'connecting' || this.status === 'ready')) {
+        return;
+      }
+      this._teardownActiveChannels(false);
+      this.mode = m;
+      this.lastError = '';
+      if (m === 'local_ws') {
+        this.startLocalWs();
+      } else {
+        this.status = 'waiting';
+        this._emitState();
+      }
+    }
+
+    configureLocalWs({ port, secret, regenerateSecret = false } = {}) {
+      if (this._destroyed) return { ok: false, error: 'Bridge runner destroyed.' };
+      let nextPort = this.port;
+      if (port !== undefined && port !== null && port !== '') {
+        const p = Number(port);
+        if (!Number.isInteger(p) || p < BRIDGE_PORT_MIN || p > BRIDGE_PORT_MAX) {
+          return { ok: false, error: `Port must be a whole number between ${BRIDGE_PORT_MIN} and ${BRIDGE_PORT_MAX}.` };
+        }
+        nextPort = p;
+      }
+      let nextSecret = this.secret;
+      if (regenerateSecret) {
+        nextSecret = randomHex(16);
+      } else if (secret !== undefined && secret !== null) {
+        const s = String(secret).trim().toLowerCase();
+        if (!/^[0-9a-f]{1,128}$/.test(s)) {
+          return { ok: false, error: 'Bridge secret token must be non-empty hexadecimal.' };
+        }
+        nextSecret = s;
+      }
+      this._teardownActiveChannels(false);
+      this.mode = 'local_ws';
+      this.port = nextPort;
+      this.secret = nextSecret;
+      this.lastError = '';
+      this.startLocalWs();
+      return { ok: true, port: this.port, secret: this.secret, wsUrl: this.getLocalWsUrl() };
+    }
+
+    applyPastedLocalBridge(rawInput) {
+      const parsed = parseLocalBridgeInput(rawInput, this.gameId);
+      if (!parsed.ok) return parsed;
+      return this.configureLocalWs({ port: parsed.port, secret: parsed.secret });
+    }
+
+    regenerateSecret() {
+      if (this._destroyed) return;
+      this._teardownActiveChannels(false);
+      this.secret = randomHex(16);
+      this.lastError = '';
+      if (this.mode === 'local_ws') {
+        this.startLocalWs();
+      } else {
+        this.status = 'waiting';
+        this._emitState();
+      }
+    }
+
+    start() {
+      if (this._destroyed) return;
+      if (this.mode === 'local_ws') {
+        this.startLocalWs();
+      } else {
+        this.status = 'waiting';
+        this._emitState();
+      }
+    }
+
+    startLocalWs() {
+      if (this._destroyed) return;
+      this.mode = 'local_ws';
+      this._closeIrohChannel(false);
+      this._clearWsTimers();
+      this._wsRetryAttempt = 0;
+      this.status = 'waiting';
+      this._emitState();
+      this._dialLocalWs();
+    }
+
+    _clearWsTimers() {
+      if (this._wsRetryTimer) {
+        clearTimeout(this._wsRetryTimer);
+        this._wsRetryTimer = null;
+      }
+      if (this._wsAuthTimer) {
+        clearTimeout(this._wsAuthTimer);
+        this._wsAuthTimer = null;
+      }
+    }
+
+    _clearPingTimer() {
+      if (this._pingTimer) {
+        clearInterval(this._pingTimer);
+        this._pingTimer = null;
+      }
+    }
+
+    _startPingTimer() {
+      this._clearPingTimer();
+      if (this.pingIntervalMs <= 0) return;
+      this._pingTimer = setInterval(() => {
+        if (!this._destroyed && this.connected) {
+          this._sendRaw({ type: 'BRIDGE_PING', ts: Date.now() });
+        }
+      }, this.pingIntervalMs);
+    }
+
+    _dialLocalWs() {
+      if (this._destroyed || this.mode !== 'local_ws') return;
+      this._clearWsTimers();
+      this._closeWsSocket();
+
+      const wsUrl = this.getLocalWsUrl();
+      let ws;
+      try {
+        ws = this.webSocketFactory(wsUrl);
+      } catch (err) {
+        this.lastError = String(err?.message || err);
+        this._scheduleLocalWsRetry();
+        return;
+      }
+
+      this._ws = ws;
+      this._wsAuthed = false;
+      this.status = this.status === 'disconnected' ? 'disconnected' : 'connecting';
+      this._emitState();
+
+      const onOpen = () => {
+        if (this._destroyed || this._ws !== ws) return;
+        this._wsAuthTimer = setTimeout(() => {
+          this._wsAuthTimer = null;
+          if (this._ws === ws && !this._wsAuthed) {
+            this.lastError = 'Local bridge authentication timed out waiting for BRIDGE_READY.';
+            try { ws.close(); } catch (_) {}
+          }
+        }, this.authTimeoutMs);
+        try {
+          ws.send(JSON.stringify({
+            type: 'BRIDGE_AUTH',
+            proto: BRIDGE_PROTO_VERSION,
+            token: this.secret,
+            gameId: this.gameId,
+            R: this.R,
+            C: this.C,
+            role: this.role,
+            side: this.side,
+            goRules: this.goRules,
+            strict: true,
+          }));
+        } catch (err) {
+          this.lastError = String(err?.message || err);
+          try { ws.close(); } catch (_) {}
+        }
+      };
+
+      const onMessage = (ev) => {
+        if (this._destroyed || this._ws !== ws) return;
+        const raw = ev && ev.data !== undefined ? ev.data : ev;
+        if (typeof raw !== 'string') {
+          try { ws.close(); } catch (_) {}
+          return;
+        }
+        let msg;
+        try {
+          msg = JSON.parse(raw);
+        } catch (_) {
+          try { ws.close(); } catch (_) {}
+          return;
+        }
+        if (!isPlainObject(msg) || typeof msg.type !== 'string') {
+          try { ws.close(); } catch (_) {}
+          return;
+        }
+        if (!this._wsAuthed) {
+          if (this._wsAuthTimer) {
+            clearTimeout(this._wsAuthTimer);
+            this._wsAuthTimer = null;
+          }
+          if (msg.type === 'BRIDGE_READY' && msg.proto === BRIDGE_PROTO_VERSION) {
+            if (msg.gameId && String(msg.gameId).toLowerCase() !== this.gameId) {
+              this.lastError = `Bridge game mismatch: expected ${this.gameId}, got ${String(msg.gameId)}`;
+              this.onError({ code: 'GAME_MISMATCH', message: this.lastError });
+              try { ws.close(); } catch (_) {}
+              return;
+            }
+            this._wsAuthed = true;
+            this._wsRetryAttempt = 0;
+            this._markChannelReady(msg.engineName, msg.protocol);
+            return;
+          }
+          if (msg.type === 'BRIDGE_ERROR') {
+            const errCode = String(msg.code || 'AUTH_FAILED');
+            const errMsg = String(msg.message || 'Bridge rejected authentication.');
+            this.lastError = errMsg;
+            this.onError({ code: errCode, message: errMsg, reqId: msg.reqId });
+            try { ws.close(); } catch (_) {}
+            return;
+          }
+          this.lastError = `Unexpected handshake frame from local bridge: ${msg.type}`;
+          try { ws.close(); } catch (_) {}
+          return;
+        }
+        this._handleBridgeMessage(msg);
+      };
+
+      const onCloseOrErr = () => {
+        if (this._ws !== ws) return;
+        const wasConnected = this.connected;
+        this._ws = null;
+        this._wsAuthed = false;
+        this._clearWsTimers();
+        this._clearPingTimer();
+        if (this._destroyed) return;
+        this.connected = false;
+        this.status = wasConnected ? 'disconnected' : 'waiting';
+        this._emitState();
+        if (this.mode === 'local_ws') {
+          this._scheduleLocalWsRetry();
+        }
+      };
+
+      if (typeof ws.addEventListener === 'function') {
+        ws.addEventListener('open', onOpen);
+        ws.addEventListener('message', onMessage);
+        ws.addEventListener('close', onCloseOrErr);
+        ws.addEventListener('error', onCloseOrErr);
+      } else {
+        ws.onopen = onOpen;
+        ws.onmessage = onMessage;
+        ws.onclose = onCloseOrErr;
+        ws.onerror = onCloseOrErr;
+      }
+    }
+
+    _scheduleLocalWsRetry() {
+      if (this._destroyed || this.mode !== 'local_ws' || this._wsRetryTimer) return;
+      const delay = Math.min(this.reconnectMaxMs, Math.round(this.reconnectBaseMs * Math.pow(1.4, this._wsRetryAttempt++)));
+      this._wsRetryTimer = setTimeout(() => {
+        this._wsRetryTimer = null;
+        this._dialLocalWs();
+      }, delay);
+    }
+
+    async handleIrohIncoming(conn, stream, hello) {
+      const rejectAndClose = async (code, message) => {
+        try {
+          await stream.writeAll(encodeFrame({ type: 'BRIDGE_ERROR', code, message }));
+          stream.finish();
+        } catch (_) {}
+        try { stream.destroy(); } catch (_) {}
+        try { conn.close(ERR_CODES.SCHEMA_INVALID, code); } catch (_) {}
+      };
+
+      if (this._destroyed || this.mode !== 'iroh') {
+        await rejectAndClose('BRIDGE_MODE_INACTIVE', 'Encrypted iroh bridge mode is not active.');
+        return false;
+      }
+      if (!isPlainObject(hello) || hello.type !== 'BRIDGE_HELLO' || hello.proto !== BRIDGE_PROTO_VERSION) {
+        await rejectAndClose('BAD_BRIDGE_HELLO', 'Expected BRIDGE_HELLO v1.');
+        return false;
+      }
+      const incomingTok = typeof hello.token === 'string' ? hello.token.toLowerCase() : '';
+      if (!timingSafeEqualStr(incomingTok, this.secret)) {
+        await rejectAndClose('AUTH_FAILED', 'Invalid bridge pairing secret.');
+        return false;
+      }
+      const incomingGame = typeof hello.gameId === 'string' ? hello.gameId.toLowerCase() : '';
+      if (incomingGame !== this.gameId) {
+        await rejectAndClose('GAME_MISMATCH', `Bridge gameId mismatch (expected ${this.gameId}).`);
+        return false;
+      }
+
+      this._closeWsSocket();
+      this._closeIrohChannel(false);
+
+      const seq = ++this._irohConnSeq;
+      const out = new OutboundStreamQueue(stream, {
+        maxFrames: MAX_PLAYER_QUEUE_FRAMES,
+        maxBytes: MAX_PLAYER_QUEUE_BYTES,
+        onOverflow: () => this._onIrohDisconnect(seq),
+      });
+      this._irohConn = conn;
+      this._irohStream = stream;
+      this._irohOut = out;
+
+      out.enqueue({
+        type: 'BRIDGE_WELCOME',
+        proto: BRIDGE_PROTO_VERSION,
+        gameId: this.gameId,
+        R: this.R,
+        C: this.C,
+        role: this.role,
+        side: this.side,
+        goRules: this.goRules,
+        strict: true,
+      });
+
+      this._markChannelReady(hello.engineName, hello.protocol);
+
+      conn.onClosed().then(() => this._onIrohDisconnect(seq));
+      this._readIrohLoop(seq, stream).catch(() => this._onIrohDisconnect(seq));
+      return true;
+    }
+
+    async _readIrohLoop(seq, stream) {
+      while (!this._destroyed && this._irohConnSeq === seq && this._irohStream === stream) {
+        const msg = await readNextFrame(stream);
+        if (this._destroyed || this._irohConnSeq !== seq || this._irohStream !== stream) break;
+        this._handleBridgeMessage(msg);
+      }
+    }
+
+    _onIrohDisconnect(seq) {
+      if (this._irohConnSeq !== seq) return;
+      const wasConnected = this.connected;
+      this._clearPingTimer();
+      this._closeIrohChannel(true);
+      if (this._destroyed) return;
+      this.connected = false;
+      this.status = wasConnected ? 'disconnected' : 'waiting';
+      this._emitState();
+    }
+
+    _markChannelReady(engineNameRaw, protocolRaw) {
+      this.connected = true;
+      this.status = 'ready';
+      this.engineName = sanitizeDisplayName(engineNameRaw, 'External Bot');
+      this.protocol = typeof protocolRaw === 'string' ? stripUnsafeChars(protocolRaw).trim().slice(0, 32) : '';
+      this.lastError = '';
+      this._startPingTimer();
+
+      if (this._initPayload) {
+        this._sendRaw({
+          type: 'BRIDGE_INIT',
+          proto: BRIDGE_PROTO_VERSION,
+          ...this._initPayload,
+          side: this.side,
+          strict: true,
+        });
+      }
+      if (this._pendingThink) {
+        this._dispatchPendingThink();
+      }
+      this._emitState();
+      this.onReady({
+        engineName: this.engineName,
+        protocol: this.protocol,
+        mode: this.mode,
+      });
+    }
+
+    _sendRaw(msgObj) {
+      if (this._destroyed || !this.connected) return false;
+      if (this.mode === 'local_ws') {
+        if (!this._ws || !this._wsAuthed) return false;
+        try {
+          this._ws.send(JSON.stringify(msgObj));
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+      if (this.mode === 'iroh') {
+        if (!this._irohOut) return false;
+        return this._irohOut.enqueue(msgObj);
+      }
+      return false;
+    }
+
+    sendInit(initPayload = {}) {
+      if (this._destroyed) return false;
+      if (initPayload.side === 1 || initPayload.side === 2) {
+        this.side = initPayload.side;
+      }
+      this._initPayload = {
+        matchId: initPayload.matchId ?? 1,
+        gameId: this.gameId,
+        R: this.R,
+        C: this.C,
+        role: this.role,
+        side: this.side,
+        goRules: initPayload.goRules !== undefined ? normalizeGoRules(initPayload.goRules, this.gameId) : this.goRules,
+        moveHistory: Array.isArray(initPayload.moveHistory) ? initPayload.moveHistory.slice() : [],
+        stateHash: typeof initPayload.stateHash === 'string' ? initPayload.stateHash : '',
+        strict: true,
+      };
+      if (!this.connected) return false;
+      return this._sendRaw({
+        type: 'BRIDGE_INIT',
+        proto: BRIDGE_PROTO_VERSION,
+        ...this._initPayload,
+      });
+    }
+
+    sendSync(syncPayload = {}) {
+      if (this._destroyed) return false;
+      if (this._initPayload) {
+        this._initPayload = {
+          ...this._initPayload,
+          matchId: syncPayload.matchId ?? this._initPayload.matchId,
+          moveHistory: Array.isArray(syncPayload.moveHistory) ? syncPayload.moveHistory.slice() : this._initPayload.moveHistory,
+          stateHash: typeof syncPayload.stateHash === 'string' ? syncPayload.stateHash : this._initPayload.stateHash,
+        };
+      }
+      if (!this.connected) return false;
+      return this._sendRaw({
+        type: 'BRIDGE_SYNC',
+        matchId: syncPayload.matchId ?? 1,
+        stateEpoch: syncPayload.stateEpoch ?? 0,
+        ply: syncPayload.ply ?? 0,
+        turn: syncPayload.turn ?? 1,
+        moveHistory: Array.isArray(syncPayload.moveHistory) ? syncPayload.moveHistory : [],
+        stateHash: typeof syncPayload.stateHash === 'string' ? syncPayload.stateHash : '',
+        reason: typeof syncPayload.reason === 'string' ? syncPayload.reason : 'sync',
+      });
+    }
+
+    sendGameOver(endInfo = {}) {
+      if (this._destroyed) return false;
+      this.cancelThink('game_over');
+      if (!this.connected) return false;
+      return this._sendRaw({
+        type: 'BRIDGE_GAME_OVER',
+        matchId: endInfo.matchId ?? (this._initPayload?.matchId || 1),
+        reason: typeof endInfo.reason === 'string' ? endInfo.reason : 'terminal',
+        winner: normalizeWinner(endInfo.winner),
+        finalPly: Number.isInteger(endInfo.finalPly) ? endInfo.finalPly : 0,
+        stateHash: typeof endInfo.stateHash === 'string' ? endInfo.stateHash : '',
+      });
+    }
+
+    cancelThink(reason = 'cancelled') {
+      if (!this._pendingThink) return false;
+      const pend = this._pendingThink;
+      this._pendingThink = null;
+      if (this.connected) {
+        this._sendRaw({
+          type: 'BRIDGE_CANCEL',
+          reqId: pend.reqId,
+          reason: String(reason || 'cancelled'),
+        });
+      }
+      pend.resolve({ ok: false, cancelled: true, reason: String(reason || 'cancelled') });
+      return true;
+    }
+
+    think(thinkInput) {
+      if (this._destroyed) {
+        return Promise.resolve({ ok: false, destroyed: true });
+      }
+      const legalMoves = Array.isArray(thinkInput?.legalMoves) ? thinkInput.legalMoves.slice() : [];
+      if (legalMoves.length === 0) {
+        return Promise.resolve({ ok: false, errorCode: 'NO_LEGAL_MOVES', error: 'No legal moves available.' });
+      }
+      // Supersede any stale pending think cleanly
+      if (this._pendingThink) {
+        this.cancelThink('superseded');
+      }
+      return new Promise((resolve) => {
+        this._pendingThink = {
+          reqId: 0,
+          matchId: thinkInput.matchId ?? 1,
+          stateEpoch: thinkInput.stateEpoch ?? 0,
+          ply: thinkInput.ply ?? 0,
+          legalMovesSet: new Set(legalMoves),
+          thinkInput: {
+            matchId: thinkInput.matchId ?? 1,
+            stateEpoch: thinkInput.stateEpoch ?? 0,
+            ply: thinkInput.ply ?? 0,
+            turn: thinkInput.turn ?? this.side,
+            moveHistory: Array.isArray(thinkInput.moveHistory) ? thinkInput.moveHistory.slice() : [],
+            legalMoves,
+            stateHash: typeof thinkInput.stateHash === 'string' ? thinkInput.stateHash : '',
+            clockMs: Number.isFinite(thinkInput.clockMs) ? Math.max(0, Math.round(thinkInput.clockMs)) : 0,
+            opponentClockMs: Number.isFinite(thinkInput.opponentClockMs) ? Math.max(0, Math.round(thinkInput.opponentClockMs)) : 0,
+            incMs: Number.isFinite(thinkInput.incMs) ? Math.max(0, Math.round(thinkInput.incMs)) : 0,
+            goRules: thinkInput.goRules !== undefined ? normalizeGoRules(thinkInput.goRules, this.gameId) : this.goRules,
+            state: thinkInput.state || {},
+          },
+          resolve,
+        };
+        if (this.connected) {
+          this._dispatchPendingThink();
+        }
+      });
+    }
+
+    _dispatchPendingThink() {
+      if (!this._pendingThink || !this.connected) return false;
+      const pend = this._pendingThink;
+      const reqId = this._reqSeq++;
+      pend.reqId = reqId;
+      let clockMs = pend.thinkInput.clockMs;
+      let opponentClockMs = pend.thinkInput.opponentClockMs;
+      let incMs = pend.thinkInput.incMs;
+      if (this.getClockSnapshot) {
+        try {
+          const snap = this.getClockSnapshot();
+          if (snap && snap.timed) {
+            clockMs = this.side === 1 ? snap.p1Ms : snap.p2Ms;
+            opponentClockMs = this.side === 1 ? snap.p2Ms : snap.p1Ms;
+            incMs = snap.incMs || 0;
+          }
+        } catch (_) {}
+      }
+      return this._sendRaw({
+        type: 'BRIDGE_THINK',
+        reqId,
+        matchId: pend.thinkInput.matchId,
+        stateEpoch: pend.thinkInput.stateEpoch,
+        ply: pend.thinkInput.ply,
+        turn: pend.thinkInput.turn,
+        moveHistory: pend.thinkInput.moveHistory,
+        legalMoves: pend.thinkInput.legalMoves,
+        stateHash: pend.thinkInput.stateHash,
+        clockMs,
+        opponentClockMs,
+        incMs,
+        goRules: pend.thinkInput.goRules,
+        state: pend.thinkInput.state,
+      });
+    }
+
+    _handleBridgeMessage(msg) {
+      if (!isPlainObject(msg) || typeof msg.type !== 'string') return;
+      switch (msg.type) {
+        case 'BRIDGE_MOVE': {
+          if (!this._pendingThink) return;
+          if (!Number.isSafeInteger(msg.reqId) || msg.reqId !== this._pendingThink.reqId) {
+            return; // Ignore stale reqId
+          }
+          const pend = this._pendingThink;
+          this._pendingThink = null;
+          if (!Number.isInteger(msg.moveId) || !pend.legalMovesSet.has(msg.moveId)) {
+            const errMsg = `Bridge returned illegal moveId: ${String(msg.moveId)}`;
+            this.lastError = errMsg;
+            this._sendRaw({
+              type: 'BRIDGE_ERROR',
+              reqId: msg.reqId,
+              code: 'ILLEGAL_MOVE',
+              message: errMsg,
+            });
+            this.onError({ code: 'ILLEGAL_MOVE', message: errMsg, reqId: msg.reqId });
+            this._emitState();
+            pend.resolve({ ok: false, errorCode: 'ILLEGAL_MOVE', error: errMsg });
+            return;
+          }
+          const info = typeof msg.info === 'string' ? stripUnsafeChars(msg.info).trim().slice(0, 200) : '';
+          if (info) {
+            this.lastInfo = info;
+            this.onInfo(info);
+          }
+          this.lastError = '';
+          pend.resolve({ ok: true, moveId: msg.moveId, info });
+          break;
+        }
+        case 'BRIDGE_RESIGN': {
+          if (this._pendingThink) {
+            const pend = this._pendingThink;
+            this._pendingThink = null;
+            pend.resolve({ ok: false, resigned: true });
+          }
+          const reason = typeof msg.reason === 'string' ? stripUnsafeChars(msg.reason).trim().slice(0, 120) : '';
+          this.onResign({ matchId: msg.matchId, reason });
+          break;
+        }
+        case 'BRIDGE_ERROR': {
+          const code = typeof msg.code === 'string' && msg.code ? stripUnsafeChars(msg.code).slice(0, 48) : 'BRIDGE_ERROR';
+          const message = typeof msg.message === 'string' && msg.message
+            ? stripUnsafeChars(msg.message).slice(0, 240)
+            : 'External bridge reported an engine error.';
+          this.lastError = message;
+          if (
+            this._pendingThink &&
+            (msg.reqId === undefined || msg.reqId === null || msg.reqId === this._pendingThink.reqId)
+          ) {
+            const pend = this._pendingThink;
+            this._pendingThink = null;
+            pend.resolve({ ok: false, errorCode: code, error: message });
+          }
+          this.onError({ code, message, reqId: msg.reqId });
+          this._emitState();
+          break;
+        }
+        case 'BRIDGE_PONG':
+          this.lastPongAt = Date.now();
+          break;
+      }
+    }
+
+    _closeWsSocket() {
+      this._clearWsTimers();
+      if (this._ws) {
+        const ws = this._ws;
+        this._ws = null;
+        this._wsAuthed = false;
+        try { ws.close(); } catch (_) {}
+      }
+    }
+
+    _closeIrohChannel(resetSeq = false) {
+      if (resetSeq) this._irohConnSeq++;
+      if (this._irohOut) {
+        this._irohOut.close();
+        this._irohOut = null;
+      }
+      if (this._irohStream) {
+        try { this._irohStream.destroy(); } catch (_) {}
+        this._irohStream = null;
+      }
+      if (this._irohConn) {
+        try { this._irohConn.close(0, 'bridge_closed'); } catch (_) {}
+        this._irohConn = null;
+      }
+    }
+
+    _teardownActiveChannels(markDestroyed) {
+      this._clearPingTimer();
+      this._closeWsSocket();
+      this._closeIrohChannel(true);
+      this.connected = false;
+      this.engineName = '';
+      this.protocol = '';
+      if (markDestroyed) {
+        this.status = 'destroyed';
+      }
+    }
+
+    _emitState() {
+      this.onStateChange({
+        status: this.status,
+        connected: this.connected,
+        mode: this.mode,
+        port: this.port,
+        engineName: this.engineName,
+        protocol: this.protocol,
+        lastError: this.lastError,
+        lastInfo: this.lastInfo,
+      });
+    }
+
+    destroy() {
+      if (this._destroyed) return;
+      this._destroyed = true;
+      if (this._pendingThink) {
+        const pend = this._pendingThink;
+        this._pendingThink = null;
+        pend.resolve({ ok: false, destroyed: true });
+      }
+      this._teardownActiveChannels(true);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Browser Shell UI Controller (window.BoardPackOnline.attach(hostApi))
   // ---------------------------------------------------------------------------
   const COMPANION_CSS = `
@@ -4823,6 +6004,9 @@
 .bp-onl-body{padding:16px 20px;display:flex;flex-direction:column;gap:12px;max-height:74vh;overflow-y:auto}
 .bp-onl-foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 20px 16px;border-top:1px solid rgba(223,182,107,.16)}
 .bp-onl-tabs{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;background:rgba(0,0,0,.28);padding:4px;border-radius:10px}
+.bp-onl-tabs2{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:rgba(0,0,0,.28);padding:4px;border-radius:10px}
+.bp-onl-inline{display:flex;gap:8px;align-items:center}
+.bp-onl-inline .bp-onl-inp{flex:1;min-width:0}
 .bp-onl-tab{background:transparent;border:1px solid transparent;color:#b9aa96;padding:7px 8px;border-radius:8px;font-size:.78rem;font-weight:600;cursor:pointer}
 .bp-onl-tab.active{background:rgba(223,182,107,.18);border-color:rgba(223,182,107,.5);color:#f7dc9c}
 .bp-onl-row{display:flex;flex-direction:column;gap:5px}
@@ -4970,6 +6154,9 @@
     let hostEngine = null;
     let clientEngine = null;
     let localBotRunner = null;
+    let bridgeRunner = null;
+    let localController = 'human'; // 'human' | 'builtin_ai' | 'worker_bot' | 'bridge_bot'
+    let bridgeModalRefresh = null;
     let loadedBotScript = null; // { name, bytes, size }
     let offlineBotSeat = 0;
     let activeChatChan = 'match';
@@ -5026,6 +6213,23 @@
         o.textContent = '🤖 Built-in BoardPack AI';
         sel.appendChild(o);
       }
+    }
+
+    function appendExternalBridgeOption(sel) {
+      const o = document.createElement('option');
+      o.value = 'bridge_bot';
+      o.textContent = '⚡ External Bridge Bot (Local / UCI / GTP / TEI / NDJSON)';
+      sel.appendChild(o);
+    }
+
+    function getLocalBridgeBadge() {
+      if (bridgeRunner && bridgeRunner.connected) {
+        return `⚡ ${bridgeRunner.engineName || 'Bridge Bot'}`;
+      }
+      if (bridgeRunner && bridgeRunner.status === 'disconnected') {
+        return '⚡ Bridge (Offline)';
+      }
+      return '⚡ Bridge Bot';
     }
 
     function getLocalBuiltinBotBadge() {
@@ -5180,6 +6384,7 @@
     }
 
     let btnOnlineStart = $('btnOnlineStart');
+    let btnOnlineBridge = $('btnOnlineBridge');
     let onlineRematchCombo = $('onlineRematchCombo');
     let btnOnlineRematch = $('btnOnlineRematch');
     let btnOnlineRematchSwap = $('btnOnlineRematchSwap');
@@ -5195,6 +6400,16 @@
           btnOnlineStart.textContent = '▶ Start Match';
           btnOnlineStart.style.display = 'none';
           actionsWrap.insertBefore(btnOnlineStart, dom.btnOnlineChat || actionsWrap.firstChild || null);
+        }
+        if (!btnOnlineBridge) {
+          btnOnlineBridge = document.createElement('button');
+          btnOnlineBridge.type = 'button';
+          btnOnlineBridge.id = 'btnOnlineBridge';
+          btnOnlineBridge.className = 'btn compact';
+          btnOnlineBridge.title = 'Open External Bridge Bot pairing and status';
+          btnOnlineBridge.textContent = '⚡ Bridge';
+          btnOnlineBridge.style.display = 'none';
+          actionsWrap.insertBefore(btnOnlineBridge, dom.btnOnlineChat || actionsWrap.firstChild || null);
         }
         if (!onlineRematchCombo) {
           onlineRematchCombo = document.createElement('div');
@@ -5259,6 +6474,11 @@
       return 'human';
     }
 
+    function getMyLocalController() {
+      if (!isSessionActive() || getMyRole() !== 'player') return 'human';
+      return localController;
+    }
+
     function isSessionActive() {
       return Boolean(hostEngine || clientEngine);
     }
@@ -5281,6 +6501,11 @@
 
     function startMatchNow() {
       if (!hostEngine || !isMatchAwaitingStart()) return false;
+      if (localController === 'bridge_bot' && (!bridgeRunner || !bridgeRunner.connected)) {
+        hostApi.setStatus('Connect your External Bridge Bot before starting the match.', false);
+        openBridgePairingModal();
+        return false;
+      }
       const res = hostEngine.startMatchFromHost();
       return Boolean(res && res.ok);
     }
@@ -5349,11 +6574,14 @@
     }
 
     function buildShellSeats(seatsDesc, mySeat, myRole, mySeatType) {
+      const myCtrl = getMyLocalController();
       const mk = (sNum) => {
         const d = seatsDesc?.[sNum];
         const isMine = myRole === 'player' && mySeat === sNum;
-        const kind = isMine ? mapSeatKind(mySeatType) : 'remote';
-        const localBotBadge = (isMine && kind === 'builtin_ai') ? getLocalBuiltinBotBadge() : '';
+        const kind = isMine ? mapSeatKind(myCtrl === 'bridge_bot' ? 'bridge_bot' : mySeatType) : 'remote';
+        let localBotBadge = '';
+        if (isMine && kind === 'builtin_ai') localBotBadge = getLocalBuiltinBotBadge();
+        else if (isMine && kind === 'bridge_bot') localBotBadge = getLocalBridgeBadge();
         const isLeft = Boolean(!isMine && d && d.left);
         const isOffline = Boolean(!isMine && d && d.connected === false && d.name && d.name !== 'Waiting for opponent…');
         let badge = localBotBadge || d?.badge || '';
@@ -5362,7 +6590,7 @@
         return {
           kind,
           isLocal: isMine,
-          isAi: kind === 'builtin_ai' || kind === 'worker_bot',
+          isAi: kind === 'builtin_ai' || kind === 'worker_bot' || kind === 'bridge_bot',
           label: d?.name || (isMine ? 'You' : `Seat ${sNum}`),
           badge,
           connected: d ? d.connected !== false : true,
@@ -5471,20 +6699,25 @@
 
       const seatsDesc = isHost ? hostEngine.buildSeatsDescriptor() : clientEngine?.seats;
       const mySeatType = getMySeatType();
+      const myCtrl = getMyLocalController();
       const seatBadgeInfoFor = (sNum) => {
         if (!active) return { text: offlineBotSeat === sNum ? '⚙ Worker Bot' : '', offline: false };
         const d = seatsDesc?.[sNum];
         const isMine = role === 'player' && mySeat === sNum;
         let text = '';
+        let bridgeOffline = false;
         if (isMine && mySeatType === 'builtin_ai') {
           text = getLocalBuiltinBotBadge();
+        } else if (isMine && myCtrl === 'bridge_bot') {
+          text = getLocalBridgeBadge();
+          bridgeOffline = !Boolean(bridgeRunner && bridgeRunner.connected);
         }
         if (!text) text = d?.badge || '';
         const isLeft = Boolean(!isMine && d && d.left);
         const isOffline = Boolean(!isMine && d && d.connected === false && d.name && d.name !== 'Waiting for opponent…');
         if (isLeft) text = text ? `${text} · Left` : 'Left';
         else if (isOffline) text = text ? `${text} · Offline` : 'Offline';
-        return { text, offline: isLeft || isOffline };
+        return { text, offline: isLeft || isOffline || bridgeOffline };
       };
       if (dom.seatBadgeP1) {
         const b1 = seatBadgeInfoFor(1);
@@ -5503,6 +6736,7 @@
         if (dom.clockP1) dom.clockP1.style.display = 'none';
         if (dom.clockP2) dom.clockP2.style.display = 'none';
         if (btnOnlineStart) btnOnlineStart.style.display = 'none';
+        if (btnOnlineBridge) btnOnlineBridge.style.display = 'none';
         if (onlineRematchCombo) onlineRematchCombo.style.display = 'none';
         if (!offerBannerOpen && dom.onlineOfferBanner) dom.onlineOfferBanner.style.display = 'none';
         return;
@@ -5529,6 +6763,19 @@
       if (btnOnlineStart) {
         const showStart = isHost && awaitingStart && !opponentLeftInfo?.permanent;
         btnOnlineStart.style.display = showStart ? 'inline-flex' : 'none';
+      }
+      if (btnOnlineBridge) {
+        const showBridge = role === 'player' && myCtrl === 'bridge_bot';
+        btnOnlineBridge.style.display = showBridge ? 'inline-flex' : 'none';
+        if (showBridge) {
+          const isReady = Boolean(bridgeRunner && bridgeRunner.connected);
+          btnOnlineBridge.textContent = isReady
+            ? `⚡ ${bridgeRunner.engineName || 'Bridge'} ✓`
+            : '⚡ Bridge';
+          btnOnlineBridge.title = isReady
+            ? `External Bridge Ready: ${bridgeRunner.engineName} (${bridgeRunner.protocol || bridgeRunner.mode})`
+            : 'Open External Bridge pairing dialog to connect your local bot';
+        }
       }
 
       if (onlineRematchCombo && btnOnlineRematch) {
@@ -5857,16 +7104,47 @@
     }
 
     // -------------------------------------------------------------------------
-    // Local Built-In AI & Sandboxed Web Worker Bot Turn Driver
+    // Local Built-In AI, Sandboxed Worker Bot & External Bridge Bot Turn Driver
     // -------------------------------------------------------------------------
+    function sendBridgeInit() {
+      if (!bridgeRunner || localController !== 'bridge_bot' || !isSessionActive()) return;
+      const matchId = hostEngine ? hostEngine.matchId : clientEngine.matchId;
+      const goRules = hostEngine ? hostEngine.goRules : clientEngine.goRules;
+      bridgeRunner.sendInit({
+        matchId,
+        side: getMySeat(),
+        goRules,
+        moveHistory: hostApi.getMoveHistory().map((h) => ({ moveId: h.moveId, side: h.side, notation: h.notation })),
+        stateHash: hostApi.getStateHash(),
+      });
+    }
+
+    function sendBridgeSync(reason = 'sync') {
+      if (!bridgeRunner || localController !== 'bridge_bot' || !isSessionActive()) return;
+      const matchId = hostEngine ? hostEngine.matchId : clientEngine.matchId;
+      const stateEpoch = hostEngine ? hostEngine.stateEpoch : clientEngine.stateEpoch;
+      const hist = hostApi.getMoveHistory().map((h) => ({ moveId: h.moveId, side: h.side, notation: h.notation }));
+      const st = hostApi.getGameState();
+      bridgeRunner.sendSync({
+        matchId,
+        stateEpoch,
+        ply: hist.length,
+        turn: st?.turn || 1,
+        moveHistory: hist,
+        stateHash: hostApi.getStateHash(),
+        reason,
+      });
+    }
+
     async function maybeDriveLocalAiOrBotTurn() {
       if (!isSessionActive() || isSessionEnded() || isMatchAwaitingStart()) return;
       const role = getMyRole();
       if (role !== 'player') return;
       const mySeat = getMySeat();
-      const mySeatType = getMySeatType();
-      if (mySeatType !== 'builtin_ai' && mySeatType !== 'worker_bot') return;
-      if (mySeatType === 'worker_bot' && !localBotRunner) return;
+      const myCtrl = getMyLocalController();
+      if (myCtrl !== 'builtin_ai' && myCtrl !== 'worker_bot' && myCtrl !== 'bridge_bot') return;
+      if (myCtrl === 'worker_bot' && !localBotRunner) return;
+      if (myCtrl === 'bridge_bot' && !bridgeRunner) return;
       if (hostEngine && !hostEngine.guestProfile) return; // Wait until opponent joins!
 
       const st = hostApi.getGameState();
@@ -5880,6 +7158,10 @@
       const turn = st.turn;
       const lockKey = `${matchId}:${epoch}:${ply}:${stateHash}:${turn}`;
       if (aiTurnLockKey === lockKey) return;
+      if (myCtrl === 'bridge_bot' && !bridgeRunner.connected) {
+        hostApi.setStatus('Bridge disconnected — reconnect with token', false);
+        return;
+      }
       aiTurnLockKey = lockKey;
 
       const isStillSameTurn = () => {
@@ -5902,7 +7184,7 @@
       const myRemMs = clk && clk.isTimed() ? clk.getLiveRemainingMs(mySeat) : 0;
       const oppRemMs = clk && clk.isTimed() ? clk.getLiveRemainingMs(3 - mySeat) : 0;
 
-      if (mySeatType === 'builtin_ai') {
+      if (myCtrl === 'builtin_ai') {
         const incMs = clk ? clk.incMs : 0;
         const maxThinkMs = myRemMs > 0
           ? Math.max(200, Math.min(8000, Math.floor(myRemMs / 18) + Math.floor(incMs * 0.75), myRemMs - 400))
@@ -5931,7 +7213,7 @@
         return;
       }
 
-      if (mySeatType === 'worker_bot' && localBotRunner) {
+      if (myCtrl === 'worker_bot' && localBotRunner) {
         const legalCands = Array.isArray(st.legalMoves) ? st.legalMoves.slice() : [];
         if (st.specialBtn && !legalCands.includes(st.specialBtn.moveId)) {
           legalCands.push(st.specialBtn.moveId);
@@ -5955,6 +7237,41 @@
         } else if (aiTurnLockKey === lockKey) {
           aiTurnLockKey = '';
         }
+        return;
+      }
+
+      if (myCtrl === 'bridge_bot' && bridgeRunner) {
+        const legalCands = Array.isArray(st.legalMoves) ? st.legalMoves.slice() : [];
+        if (st.specialBtn && !legalCands.includes(st.specialBtn.moveId)) {
+          legalCands.push(st.specialBtn.moveId);
+        }
+        const goRules = hostEngine ? hostEngine.goRules : clientEngine.goRules;
+        const res = await bridgeRunner.think({
+          matchId,
+          stateEpoch: epoch,
+          ply,
+          turn: st.turn,
+          moveHistory: hostApi.getMoveHistory().map((h) => ({ moveId: h.moveId, side: h.side, notation: h.notation })),
+          legalMoves: legalCands,
+          stateHash,
+          clockMs: myRemMs,
+          opponentClockMs: oppRemMs,
+          incMs: clk ? clk.incMs : 0,
+          goRules,
+          state: cloneStateForWorker(st),
+        });
+        if (!isStillSameTurn()) {
+          if (aiTurnLockKey === lockKey) aiTurnLockKey = '';
+          return;
+        }
+        // STRICT FAILURE POLICY: NEVER play legalMoves[0] fallback on error/illegal move!
+        if (res && res.ok && Number.isInteger(res.moveId) && legalCands.includes(res.moveId)) {
+          onLocalMove(res.moveId);
+        } else if (res && (res.cancelled || res.resigned || res.destroyed)) {
+          if (aiTurnLockKey === lockKey) aiTurnLockKey = '';
+        }
+        // Note: on errorCode/illegal move, keep aiTurnLockKey so we don't spin;
+        // reconnecting the bridge clears aiTurnLockKey and re-issues BRIDGE_THINK cleanly.
       }
     }
 
@@ -6018,6 +7335,11 @@
           incomingRematchOffer = null;
           lastRematchNotice = null;
           opponentLeftInfo = null;
+          if (localController === 'bridge_bot' && bridgeRunner) {
+            bridgeRunner.cancelThink('snapshot');
+            bridgeRunner.updateSide(getMySeat());
+            sendBridgeInit();
+          }
           renderChatChannelBar();
           renderChatMessages();
           if (clientEngine?.matchEnded && clientEngine.endInfo) {
@@ -6036,6 +7358,7 @@
             if (activeDialog && activeDialog.dataset?.bpModal === 'invite') {
               openInviteModal();
             }
+            if (bridgeModalRefresh) bridgeModalRefresh();
             hostApi.setStatus(`${oppName} joined — invite spectators, then click Start Match!`, false);
             showOfferBanner(
               `${oppName} joined — invite spectators if desired, then click Start Match.`,
@@ -6163,14 +7486,22 @@
           break;
         case 'MOVE_COMMITTED':
         case 'MOVE_ACK':
+          if (localController === 'bridge_bot' && bridgeRunner) {
+            sendBridgeSync('move');
+          }
           syncShellOnlineState();
           break;
         case 'MOVE_NACK':
           hostApi.setStatus(`Move superseded (${ev.reason || 'syncing'}) — resynced board.`, false);
+          if (localController === 'bridge_bot' && bridgeRunner) {
+            bridgeRunner.cancelThink('move_nack');
+            sendBridgeSync('move_nack');
+          }
           syncShellOnlineState();
           break;
         case 'TAKEBACK_REQUEST': {
-          const autoDeclineBot = getMySeatType() !== 'human';
+          // Do NOT auto-decline for human or browser-paired External Bridge Bot!
+          const autoDeclineBot = shouldAutoDeclineOffer(getMyLocalController());
           if (autoDeclineBot) {
             if (hostEngine) hostEngine.respondTakebackFromHost(false, ev.reqId);
             else clientEngine?.sendTakebackResponse(false, ev.reqId);
@@ -6197,12 +7528,18 @@
           break;
         case 'TAKEBACK_APPLIED':
           hideOfferBanner();
+          aiTurnLockKey = '';
+          if (localController === 'bridge_bot' && bridgeRunner) {
+            bridgeRunner.cancelThink('takeback');
+            sendBridgeSync('takeback');
+          }
           hostApi.playSound?.('undo');
           hostApi.setStatus(`Takeback applied to ply ${ev.targetPly}.`, false);
           syncShellOnlineState();
           break;
         case 'DRAW_OFFER': {
-          const autoDeclineBot = getMySeatType() !== 'human';
+          // Do NOT auto-decline for human or browser-paired External Bridge Bot!
+          const autoDeclineBot = shouldAutoDeclineOffer(getMyLocalController());
           if (autoDeclineBot) {
             if (hostEngine) hostEngine.respondDrawFromHost(false, ev.offerId);
             else clientEngine?.sendDrawResponse(false, ev.offerId);
@@ -6232,6 +7569,9 @@
           localPendingRematch = null;
           incomingRematchOffer = null;
           lastRematchNotice = null;
+          if (localController === 'bridge_bot' && bridgeRunner) {
+            bridgeRunner.sendGameOver(ev);
+          }
           hostApi.applyMatchEnd(ev);
           syncShellOnlineState({ matchEnded: true });
           renderChatChannelBar();
@@ -6317,7 +7657,12 @@
           aiTurnLockKey = '';
           renderChatChannelBar();
           renderChatMessages();
-          if (getMyRole() === 'player' && getMySeatType() === 'worker_bot' && loadedBotScript) {
+          if (getMyRole() === 'player' && getMyLocalController() === 'bridge_bot' && bridgeRunner) {
+            bridgeRunner.cancelThink('rematch');
+            bridgeRunner.updateSide(getMySeat());
+            sendBridgeInit();
+            syncShellOnlineState({ matchEnded: false, endInfo: null, rematch: null });
+          } else if (getMyRole() === 'player' && getMySeatType() === 'worker_bot' && loadedBotScript) {
             if (localBotRunner) {
               localBotRunner.destroy();
               localBotRunner = null;
@@ -6388,6 +7733,7 @@
     // Dialog / Privacy Consent Gates (Zero Network Calls Before Explicit Click!)
     // -------------------------------------------------------------------------
     function closeActiveDialog() {
+      bridgeModalRefresh = null;
       if (activeDialog) {
         try { activeDialog.close(); } catch (_) {}
         try { activeDialog.remove(); } catch (_) {}
@@ -6692,6 +8038,7 @@
       seatSel.appendChild(sHuman);
       if (t.allowAiSeats) {
         appendBuiltinAiOptions(seatSel);
+        appendExternalBridgeOption(seatSel);
         if (loadedBotScript) {
           const sBot = document.createElement('option');
           sBot.value = 'worker_bot';
@@ -6870,6 +8217,9 @@
           inFlightJoin = false;
           if (modalClosed) return;
           closeActiveDialog();
+          if (isPlayerRole && seatChoice.seatType === 'bridge_bot') {
+            openBridgePairingModal();
+          }
         } catch (err) {
           inFlightJoin = false;
           if (modalClosed) return;
@@ -6916,10 +8266,20 @@
       dlg.dataset.awaitingStart = awaitingStart ? '1' : '0';
 
       const badgeRow = document.createElement('div');
+      badgeRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;';
       const b = document.createElement('span');
       b.className = hostEngine.relayInfo?.isOfficialN0 ? 'bp-onl-badge-ok' : 'bp-onl-badge-warn';
       b.textContent = `Relay: ${regStr}`;
       badgeRow.appendChild(b);
+      if (localController === 'bridge_bot' && bridgeRunner) {
+        const bb = document.createElement('span');
+        bb.dataset.inviteBridgeBadge = '1';
+        bb.className = bridgeRunner.connected ? 'bp-onl-badge-ok' : 'bp-onl-badge-warn';
+        bb.textContent = bridgeRunner.connected
+          ? `Bridge Ready: ${bridgeRunner.engineName} ✓`
+          : 'Waiting for External Bridge…';
+        badgeRow.appendChild(bb);
+      }
       body.appendChild(badgeRow);
 
       const linkRow = document.createElement('div');
@@ -6994,6 +8354,14 @@
       btnCopyLink.addEventListener('click', () => copyText(shareLink, btnCopyLink, 'Copied Link ✓'));
 
       foot.appendChild(btnClose);
+      if (localController === 'bridge_bot') {
+        const btnPair = document.createElement('button');
+        btnPair.type = 'button';
+        btnPair.className = 'btn';
+        btnPair.textContent = '⚡ Bridge Pairing';
+        btnPair.addEventListener('click', () => openBridgePairingModal());
+        foot.appendChild(btnPair);
+      }
       foot.appendChild(btnCopyCode);
       foot.appendChild(btnCopyLink);
       if (awaitingStart) {
@@ -7007,6 +8375,347 @@
         });
         foot.appendChild(btnStart);
       }
+    }
+
+    // 3b. External Bridge Bot Pairing Modal (Mode A: Local WS | Mode B: Encrypted iroh QUIC)
+    function openBridgePairingModal() {
+      if (!bridgeRunner || localController !== 'bridge_bot') return;
+      const isHost = Boolean(hostEngine);
+      const { dlg, body, foot } = createModalShell(
+        'External Bridge Bot · Strict Mode',
+        'Connect Local Engine (UCI / GTP / TEI / NDJSON)'
+      );
+      dlg.dataset.bpModal = 'bridge';
+
+      const statusRow = document.createElement('div');
+      statusRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;';
+      const statusBadge = document.createElement('span');
+      statusBadge.dataset.bridgeStatusBadge = '1';
+      statusRow.appendChild(statusBadge);
+      const roleNote = document.createElement('span');
+      roleNote.style.cssText = 'font-size:.76rem;color:#b9aa96;';
+      roleNote.textContent = `${isHost ? 'Host' : 'Guest'} · Seat ${getMySeat()} · ${GAME_HTML_MAP[GAME_ID]?.title || GAME_ID}`;
+      statusRow.appendChild(roleNote);
+      body.appendChild(statusRow);
+
+      const errBanner = document.createElement('div');
+      errBanner.className = 'bp-onl-warn';
+      errBanner.dataset.bridgeErrorBox = '1';
+      errBanner.style.display = 'none';
+      body.appendChild(errBanner);
+
+      const modeTabs = document.createElement('div');
+      modeTabs.className = 'bp-onl-tabs2';
+      const tabWs = document.createElement('button');
+      tabWs.type = 'button';
+      tabWs.className = 'bp-onl-tab';
+      tabWs.dataset.bridgeMode = 'local_ws';
+      tabWs.textContent = 'Local WebSocket (Default)';
+      const tabIroh = document.createElement('button');
+      tabIroh.type = 'button';
+      tabIroh.className = 'bp-onl-tab';
+      tabIroh.dataset.bridgeMode = 'iroh';
+      tabIroh.textContent = 'Encrypted iroh QUIC (Safari / Remote)';
+      modeTabs.appendChild(tabWs);
+      modeTabs.appendChild(tabIroh);
+      body.appendChild(modeTabs);
+
+      const pane = document.createElement('div');
+      pane.style.cssText = 'display:flex;flex-direction:column;gap:10px;';
+      body.appendChild(pane);
+
+      const formErr = document.createElement('div');
+      formErr.className = 'bp-onl-err';
+      body.appendChild(formErr);
+
+      const copyWithFeedback = async (txt, inputEl, btn, okLabel) => {
+        const orig = btn.textContent;
+        try {
+          await navigator.clipboard.writeText(txt);
+          btn.textContent = okLabel;
+        } catch (_) {
+          if (inputEl && typeof inputEl.select === 'function') {
+            inputEl.select();
+            try { document.execCommand?.('copy'); } catch (__) {}
+          }
+          btn.textContent = okLabel;
+        }
+        setTimeout(() => { if (btn.isConnected) btn.textContent = orig; }, 1600);
+      };
+
+      const syncLiveStatus = () => {
+        if (!bridgeRunner || !dlg.isConnected) return;
+        if (bridgeRunner.connected) {
+          statusBadge.className = 'bp-onl-badge-ok';
+          const protoPart = bridgeRunner.protocol ? ` (${bridgeRunner.protocol})` : '';
+          statusBadge.textContent = `Bridge Ready: ${bridgeRunner.engineName}${protoPart} ✓`;
+        } else if (bridgeRunner.status === 'disconnected') {
+          statusBadge.className = 'bp-onl-badge-warn';
+          statusBadge.textContent = 'Bridge disconnected — reconnect with token';
+        } else {
+          statusBadge.className = 'bp-onl-badge-warn';
+          statusBadge.textContent = 'Waiting for External Bridge…';
+        }
+        if (bridgeRunner.lastError) {
+          errBanner.style.display = 'block';
+          errBanner.textContent = `Bridge error: ${bridgeRunner.lastError}`;
+        } else {
+          errBanner.style.display = 'none';
+          errBanner.textContent = '';
+        }
+      };
+
+      const renderModePane = () => {
+        pane.innerHTML = '';
+        formErr.textContent = '';
+        const mode = bridgeRunner.mode;
+        tabWs.classList.toggle('active', mode === 'local_ws');
+        tabIroh.classList.toggle('active', mode === 'iroh');
+
+        if (mode === 'local_ws') {
+          const tip = document.createElement('div');
+          tip.className = 'bp-onl-notice';
+          tip.textContent = 'Zero-relay loopback pairing over ws://127.0.0.1. Run bp_bot_bridge with the token below, or paste the URL printed by bp_bot_bridge --listen.';
+          pane.appendChild(tip);
+
+          // Editable ephemeral port + Apply / Regenerate
+          const portRow = document.createElement('div');
+          portRow.className = 'bp-onl-row';
+          const pLbl = document.createElement('label');
+          pLbl.className = 'bp-onl-lbl';
+          pLbl.textContent = 'Loopback Port (1024–65535)';
+          const pInline = document.createElement('div');
+          pInline.className = 'bp-onl-inline';
+          const portInp = document.createElement('input');
+          portInp.type = 'number';
+          portInp.min = String(BRIDGE_PORT_MIN);
+          portInp.max = String(BRIDGE_PORT_MAX);
+          portInp.value = String(bridgeRunner.port);
+          portInp.className = 'bp-onl-inp';
+          portInp.dataset.bridgePortInput = '1';
+          const btnApplyPort = document.createElement('button');
+          btnApplyPort.type = 'button';
+          btnApplyPort.className = 'btn compact';
+          btnApplyPort.textContent = 'Apply Port';
+          btnApplyPort.addEventListener('click', () => {
+            formErr.textContent = '';
+            const res = bridgeRunner.configureLocalWs({ port: Number(portInp.value) });
+            if (!res.ok) { formErr.textContent = res.error; return; }
+            renderModePane();
+          });
+          const btnRegen = document.createElement('button');
+          btnRegen.type = 'button';
+          btnRegen.className = 'btn compact';
+          btnRegen.textContent = 'New Token';
+          btnRegen.addEventListener('click', () => {
+            bridgeRunner.regenerateSecret();
+            renderModePane();
+          });
+          pInline.appendChild(portInp);
+          pInline.appendChild(btnApplyPort);
+          pInline.appendChild(btnRegen);
+          portRow.appendChild(pLbl);
+          portRow.appendChild(pInline);
+          pane.appendChild(portRow);
+
+          const localTok = bridgeRunner.getLocalPairingToken();
+          if (localTok) {
+            const tokRow = document.createElement('div');
+            tokRow.className = 'bp-onl-row';
+            const tLbl = document.createElement('label');
+            tLbl.className = 'bp-onl-lbl';
+            tLbl.textContent = 'Local Pairing Token (bplocal1_...)';
+            const tInline = document.createElement('div');
+            tInline.className = 'bp-onl-inline';
+            const tokInp = document.createElement('input');
+            tokInp.className = 'bp-onl-inp bp-onl-mono';
+            tokInp.readOnly = true;
+            tokInp.dataset.bridgeTokenInput = 'local_ws';
+            tokInp.value = localTok;
+            const btnCopyTok = document.createElement('button');
+            btnCopyTok.type = 'button';
+            btnCopyTok.className = 'btn compact';
+            btnCopyTok.textContent = 'Copy Token';
+            btnCopyTok.addEventListener('click', () => copyWithFeedback(localTok, tokInp, btnCopyTok, 'Copied ✓'));
+            tInline.appendChild(tokInp);
+            tInline.appendChild(btnCopyTok);
+            tokRow.appendChild(tLbl);
+            tokRow.appendChild(tInline);
+            pane.appendChild(tokRow);
+          }
+
+          const cliCmd = bridgeRunner.getCliCommand('local_ws');
+          const cliRow = document.createElement('div');
+          cliRow.className = 'bp-onl-row';
+          const cLbl = document.createElement('label');
+          cLbl.className = 'bp-onl-lbl';
+          cLbl.textContent = 'Ready-to-Run CLI Command';
+          const cInline = document.createElement('div');
+          cInline.className = 'bp-onl-inline';
+          const cliInp = document.createElement('input');
+          cliInp.className = 'bp-onl-inp bp-onl-mono';
+          cliInp.readOnly = true;
+          cliInp.dataset.bridgeCliInput = 'local_ws';
+          cliInp.value = cliCmd;
+          const btnCopyCli = document.createElement('button');
+          btnCopyCli.type = 'button';
+          btnCopyCli.className = 'btn compact primary';
+          btnCopyCli.textContent = 'Copy CLI';
+          btnCopyCli.addEventListener('click', () => copyWithFeedback(cliCmd, cliInp, btnCopyCli, 'Copied ✓'));
+          cInline.appendChild(cliInp);
+          cInline.appendChild(btnCopyCli);
+          cliRow.appendChild(cLbl);
+          cliRow.appendChild(cInline);
+          pane.appendChild(cliRow);
+
+          // Bridge-first paste input (ws://127.0.0.1:<port>#token=<hex> or bplocal1_...)
+          const pasteRow = document.createElement('div');
+          pasteRow.className = 'bp-onl-row';
+          const paLbl = document.createElement('label');
+          paLbl.className = 'bp-onl-lbl';
+          paLbl.textContent = 'Started bp_bot_bridge --listen first? Paste ws://127.0.0.1:<port>#token=<hex> or bplocal1_...';
+          const paInline = document.createElement('div');
+          paInline.className = 'bp-onl-inline';
+          const pasteInp = document.createElement('input');
+          pasteInp.className = 'bp-onl-inp bp-onl-mono';
+          pasteInp.dataset.bridgePasteInput = '1';
+          pasteInp.placeholder = 'ws://127.0.0.1:42123#token=...';
+          const btnConnectPaste = document.createElement('button');
+          btnConnectPaste.type = 'button';
+          btnConnectPaste.className = 'btn compact';
+          btnConnectPaste.textContent = 'Connect';
+          btnConnectPaste.addEventListener('click', () => {
+            formErr.textContent = '';
+            const res = bridgeRunner.applyPastedLocalBridge(pasteInp.value);
+            if (!res.ok) {
+              formErr.textContent = res.error;
+              return;
+            }
+            pasteInp.value = '';
+            renderModePane();
+          });
+          paInline.appendChild(pasteInp);
+          paInline.appendChild(btnConnectPaste);
+          pasteRow.appendChild(paLbl);
+          pasteRow.appendChild(paInline);
+          pane.appendChild(pasteRow);
+        } else {
+          const note = document.createElement('div');
+          note.className = 'bp-onl-notice';
+          note.textContent = 'Use Encrypted iroh Mode for Safari on HTTPS or remote bots running on another machine. Your browser accepts only authenticated BRIDGE_HELLO connections matching this 32-hex secret.';
+          pane.appendChild(note);
+
+          if (!isValidHex32(bridgeRunner.secret)) {
+            bridgeRunner.regenerateSecret();
+          }
+          const irohTok = bridgeRunner.getIrohPairingToken();
+          const tokRow = document.createElement('div');
+          tokRow.className = 'bp-onl-row';
+          const tLbl = document.createElement('label');
+          tLbl.className = 'bp-onl-lbl';
+          tLbl.textContent = 'Encrypted iroh Pairing Token (bpbot1_...)';
+          const tInline = document.createElement('div');
+          tInline.className = 'bp-onl-inline';
+          const tokInp = document.createElement('input');
+          tokInp.className = 'bp-onl-inp bp-onl-mono';
+          tokInp.readOnly = true;
+          tokInp.dataset.bridgeTokenInput = 'iroh';
+          tokInp.value = irohTok || 'Binding iroh endpoint…';
+          const btnCopyTok = document.createElement('button');
+          btnCopyTok.type = 'button';
+          btnCopyTok.className = 'btn compact';
+          btnCopyTok.textContent = 'Copy Token';
+          btnCopyTok.disabled = !irohTok;
+          btnCopyTok.addEventListener('click', () => copyWithFeedback(irohTok, tokInp, btnCopyTok, 'Copied ✓'));
+          tInline.appendChild(tokInp);
+          tInline.appendChild(btnCopyTok);
+          tokRow.appendChild(tLbl);
+          tokRow.appendChild(tInline);
+          pane.appendChild(tokRow);
+
+          const cliCmd = bridgeRunner.getCliCommand('iroh');
+          const cliRow = document.createElement('div');
+          cliRow.className = 'bp-onl-row';
+          const cLbl = document.createElement('label');
+          cLbl.className = 'bp-onl-lbl';
+          cLbl.textContent = 'Ready-to-Run CLI Command (Encrypted iroh)';
+          const cInline = document.createElement('div');
+          cInline.className = 'bp-onl-inline';
+          const cliInp = document.createElement('input');
+          cliInp.className = 'bp-onl-inp bp-onl-mono';
+          cliInp.readOnly = true;
+          cliInp.dataset.bridgeCliInput = 'iroh';
+          cliInp.value = cliCmd;
+          const btnCopyCli = document.createElement('button');
+          btnCopyCli.type = 'button';
+          btnCopyCli.className = 'btn compact primary';
+          btnCopyCli.textContent = 'Copy CLI';
+          btnCopyCli.disabled = !irohTok;
+          btnCopyCli.addEventListener('click', () => copyWithFeedback(cliCmd, cliInp, btnCopyCli, 'Copied ✓'));
+          cInline.appendChild(cliInp);
+          cInline.appendChild(btnCopyCli);
+          cliRow.appendChild(cLbl);
+          cliRow.appendChild(cInline);
+          pane.appendChild(cliRow);
+
+          const secRow = document.createElement('div');
+          secRow.style.cssText = 'display:flex;justify-content:flex-end;';
+          const btnRegenIroh = document.createElement('button');
+          btnRegenIroh.type = 'button';
+          btnRegenIroh.className = 'btn compact';
+          btnRegenIroh.textContent = 'Regenerate Secret';
+          btnRegenIroh.addEventListener('click', () => {
+            bridgeRunner.regenerateSecret();
+            renderModePane();
+          });
+          secRow.appendChild(btnRegenIroh);
+          pane.appendChild(secRow);
+        }
+        syncLiveStatus();
+      };
+
+      tabWs.addEventListener('click', () => {
+        bridgeRunner.setMode('local_ws');
+        renderModePane();
+      });
+      tabIroh.addEventListener('click', () => {
+        bridgeRunner.setMode('iroh');
+        renderModePane();
+      });
+
+      const btnClose = document.createElement('button');
+      btnClose.type = 'button';
+      btnClose.className = 'btn';
+      btnClose.textContent = 'Close';
+      btnClose.addEventListener('click', () => closeActiveDialog());
+      foot.appendChild(btnClose);
+
+      if (isHost) {
+        const btnInv = document.createElement('button');
+        btnInv.type = 'button';
+        btnInv.className = 'btn';
+        btnInv.textContent = 'Share Invite Link';
+        btnInv.addEventListener('click', () => openInviteModal());
+        foot.appendChild(btnInv);
+      }
+
+      const btnStart = document.createElement('button');
+      btnStart.type = 'button';
+      btnStart.className = 'btn primary';
+      btnStart.textContent = '▶ Start Match';
+      btnStart.style.display = (isHost && isMatchAwaitingStart() && bridgeRunner.connected) ? 'inline-flex' : 'none';
+      btnStart.addEventListener('click', () => {
+        closeActiveDialog();
+        startMatchNow();
+      });
+      foot.appendChild(btnStart);
+
+      bridgeModalRefresh = () => {
+        syncLiveStatus();
+        btnStart.style.display = (isHost && isMatchAwaitingStart() && bridgeRunner && bridgeRunner.connected) ? 'inline-flex' : 'none';
+      };
+      dlg.addEventListener('close', () => { bridgeModalRefresh = null; });
+      renderModePane();
     }
 
     // 4. Main Online Lobby Dialog (Create Room | Join Room | Sandboxed Worker Bot)
@@ -7176,6 +8885,7 @@
           oHuman.textContent = 'Human (You)';
           seatSel.appendChild(oHuman);
           appendBuiltinAiOptions(seatSel);
+          appendExternalBridgeOption(seatSel);
           if (loadedBotScript) {
             const o = document.createElement('option');
             o.value = 'worker_bot';
@@ -7360,7 +9070,11 @@
               hostApi.setStatus('Binding encrypted iroh QUIC endpoint…', true);
               try {
                 await startHostingRoom(hostParams, validatedCustom);
-                openInviteModal();
+                if (hostParams.hostSeatType === 'bridge_bot') {
+                  openBridgePairingModal();
+                } else {
+                  openInviteModal();
+                }
               } catch (e) {
                 hostApi.setStatus('Failed to host room: ' + String(e?.message || e), false);
               }
@@ -7494,14 +9208,92 @@
       });
     }
 
+    function setupExternalBridgeForSession(roleLabel, side, irohInfo, engineObj) {
+      if (bridgeRunner) {
+        bridgeRunner.destroy();
+        bridgeRunner = null;
+      }
+      const goRules = hostEngine ? hostEngine.goRules : clientEngine?.goRules;
+      bridgeRunner = new ExternalBridgeBotRunner({
+        gameId: GAME_ID,
+        R,
+        C,
+        role: roleLabel,
+        side,
+        goRules,
+        mode: 'local_ws',
+        irohEndpointId: irohInfo?.endpointId || '',
+        irohRelayUrl: irohInfo?.relayUrl || '',
+        irohEnablePkarr: Boolean(irohInfo?.enablePkarr),
+        webSocketFactory: hostApi.webSocketFactory,
+        getClockSnapshot: () => {
+          const clk = getActiveClockObj();
+          return clk ? clk.snapshot() : null;
+        },
+        onStateChange: (st) => {
+          if (bridgeModalRefresh) bridgeModalRefresh();
+          if (activeDialog && activeDialog.dataset?.bpModal === 'invite') {
+            const bEl = activeDialog.querySelector('[data-invite-bridge-badge]');
+            if (bEl) {
+              bEl.className = st.connected ? 'bp-onl-badge-ok' : 'bp-onl-badge-warn';
+              bEl.textContent = st.connected ? `Bridge Ready: ${st.engineName} ✓` : 'Waiting for External Bridge…';
+            }
+          }
+          if (st.status === 'disconnected') {
+            hostApi.setStatus('Bridge disconnected — reconnect with token', false);
+          }
+          updateCompanionDom();
+        },
+        onReady: (info) => {
+          hostApi.setStatus(`Bridge Ready: ${info.engineName}${info.protocol ? ' (' + info.protocol + ')' : ''}`, false);
+          if (bridgeModalRefresh) bridgeModalRefresh();
+          // Only clear aiTurnLockKey when there isn't an in-flight think already being replayed by bridgeRunner
+          if (!bridgeRunner || !bridgeRunner._pendingThink) {
+            aiTurnLockKey = '';
+          }
+          syncShellOnlineState();
+        },
+        onError: (err) => {
+          const code = err?.code || 'BRIDGE_ERROR';
+          const msg = err?.message || 'External bridge error';
+          hostApi.setStatus(`External Bridge error [${code}]: ${msg}`, false);
+          if (bridgeModalRefresh) bridgeModalRefresh();
+          showOfferBanner(
+            `External Bridge error (${code}): ${msg}`,
+            () => openBridgePairingModal(),
+            () => {},
+            'Open Bridge',
+            'Dismiss'
+          );
+          updateCompanionDom();
+        },
+        onResign: () => {
+          if (!isSessionActive() || isSessionEnded() || getMyRole() !== 'player') return;
+          hostApi.setStatus('External Bridge resigned.', false);
+          if (hostEngine) hostEngine.resignHost();
+          else if (clientEngine) clientEngine.sendResign();
+        },
+      });
+      if (engineObj && typeof engineObj.setBridgeIncomingHandler === 'function') {
+        engineObj.setBridgeIncomingHandler((conn, stream, hello) => (
+          bridgeRunner ? bridgeRunner.handleIrohIncoming(conn, stream, hello) : false
+        ));
+      }
+      sendBridgeInit();
+      bridgeRunner.start();
+    }
+
     async function startHostingRoom(hostParams, validatedCustom, savedRestore = null) {
       await leaveRoom({ silent: true, keepPersisted: true });
+      const chosenHostCtrl = hostParams.hostSeatType || 'human';
+      localController = chosenHostCtrl;
+      const wireHostSeatType = chosenHostCtrl === 'bridge_bot' ? 'native_bot' : chosenHostCtrl;
       const hostAiEngineId = savedRestore?.localAiEngineId || hostParams.hostAiEngineId || null;
-      if (hostParams.hostSeatType === 'builtin_ai' && hostAiEngineId) {
+      if (chosenHostCtrl === 'builtin_ai' && hostAiEngineId) {
         localAiEngineId = hostAiEngineId;
         hostApi.setSelectedOnlineEngine?.(localAiEngineId);
       }
-      await prepareLocalWorkerBotIfSelected(hostParams.hostSeatType, hostParams.hostSeat);
+      await prepareLocalWorkerBotIfSelected(chosenHostCtrl, hostParams.hostSeat);
 
       const hostGoRules = normalizeGoRules(
         savedRestore?.goRules !== undefined ? savedRestore.goRules : (hostParams.goRules !== undefined ? hostParams.goRules : hostApi.getGoRules?.()),
@@ -7527,7 +9319,7 @@
         boardDriver,
         hostName: hostParams.hostName,
         hostSeat: hostParams.hostSeat,
-        hostSeatType: hostParams.hostSeatType,
+        hostSeatType: wireHostSeatType,
         policy: hostParams.policy,
         allowSpectators: hostParams.allowSpectators,
         maxSpectators: hostParams.maxSpectators,
@@ -7594,6 +9386,14 @@
         safeSessionSet(STORAGE_LAST_N0_RELAY, hostEngine.relayInfo.regionInfo.id);
       }
 
+      if (localController === 'bridge_bot') {
+        setupExternalBridgeForSession('host', hostEngine.hostSeat, {
+          endpointId: hostEngine.endpoint?.id() || '',
+          relayUrl: hostEngine.relayInfo?.canonicalUrl || '',
+          enablePkarr: hostEngine.enablePkarr,
+        }, hostEngine);
+      }
+
       startHostPersistHeartbeat();
 
       activeChatChan = 'match';
@@ -7606,13 +9406,23 @@
         syncShellOnlineState({ matchEnded: true });
       } else {
         syncShellOnlineState();
-        hostApi.setStatus(savedRestore ? 'Room restored — awaiting opponent auto-reconnect…' : 'Room open — share invite link to start!', false);
+        hostApi.setStatus(
+          savedRestore
+            ? 'Room restored — awaiting opponent auto-reconnect…'
+            : (localController === 'bridge_bot'
+              ? 'Waiting for External Bridge… (open Bridge Pairing to connect)'
+              : 'Room open — share invite link to start!'),
+          false
+        );
       }
     }
 
     async function startClientJoin(decodedTicket, opts) {
       await leaveRoom({ silent: true, keepPersisted: true });
-      if (opts.role === 'player' && opts.seatType === 'builtin_ai' && opts.aiEngineId) {
+      const chosenGuestCtrl = opts.role === 'player' ? (opts.seatType || 'human') : 'human';
+      localController = chosenGuestCtrl;
+      const wireGuestSeatType = chosenGuestCtrl === 'bridge_bot' ? 'native_bot' : chosenGuestCtrl;
+      if (opts.role === 'player' && chosenGuestCtrl === 'builtin_ai' && opts.aiEngineId) {
         localAiEngineId = opts.aiEngineId;
         hostApi.setSelectedOnlineEngine?.(localAiEngineId);
       }
@@ -7622,7 +9432,7 @@
         transport,
         ticket: decodedTicket,
         role: opts.role,
-        seatType: opts.seatType || 'human',
+        seatType: wireGuestSeatType,
         displayName: opts.displayName,
         resumeToken: opts.resumeToken || null,
         secretKeyHex: opts.secretKeyHex || '',
@@ -7636,18 +9446,30 @@
         if (clientEngine !== myClient || myClient.closed) {
           throw new Error('Join cancelled');
         }
-        if (opts.role === 'player' && opts.seatType === 'worker_bot') {
+        if (opts.role === 'player' && chosenGuestCtrl === 'worker_bot') {
           await prepareLocalWorkerBotIfSelected('worker_bot', myClient.assignedSeat);
           if (clientEngine !== myClient || myClient.closed) {
             throw new Error('Join cancelled');
           }
+        } else if (opts.role === 'player' && chosenGuestCtrl === 'bridge_bot') {
+          const guestRelay = myClient.endpoint?.homeRelay() || decodedTicket.relayUrl;
+          setupExternalBridgeForSession('guest', myClient.assignedSeat, {
+            endpointId: myClient.endpoint?.id() || '',
+            relayUrl: guestRelay,
+            enablePkarr: false,
+          }, myClient);
         }
       } catch (err) {
         if (clientEngine === myClient) {
           clientEngine = null;
+          localController = 'human';
           if (localBotRunner) {
             localBotRunner.destroy();
             localBotRunner = null;
+          }
+          if (bridgeRunner) {
+            bridgeRunner.destroy();
+            bridgeRunner = null;
           }
         }
         await myClient.close();
@@ -7663,7 +9485,9 @@
       renderChatChannelBar();
       renderChatMessages();
       syncShellOnlineState();
-      if (isMatchAwaitingStart()) {
+      if (localController === 'bridge_bot') {
+        hostApi.setStatus('Waiting for External Bridge… (open Bridge Pairing to connect)', false);
+      } else if (isMatchAwaitingStart()) {
         hostApi.setStatus(`Waiting for ${decodedTicket.hostName} to start the match…`, false);
       } else {
         hostApi.setStatus(
@@ -7685,11 +9509,17 @@
       unreadCount = 0;
       syncUnreadBadges();
       aiTurnLockKey = '';
+      localController = 'human';
       if (!opts.keepPersisted) safeSessionRemove(SESSION_KEY);
       if (localBotRunner) {
         localBotRunner.destroy();
         localBotRunner = null;
       }
+      if (bridgeRunner) {
+        bridgeRunner.destroy();
+        bridgeRunner = null;
+      }
+      bridgeModalRefresh = null;
       const h = hostEngine;
       const c = clientEngine;
       hostEngine = null;
@@ -7846,6 +9676,9 @@
     if (btnOnlineStart) {
       btnOnlineStart.addEventListener('click', () => startMatchNow());
     }
+    if (btnOnlineBridge) {
+      btnOnlineBridge.addEventListener('click', () => openBridgePairingModal());
+    }
     if (btnOnlineRematch) {
       btnOnlineRematch.addEventListener('click', () => {
         if (incomingRematchOffer) acceptIncomingRematch();
@@ -8001,7 +9834,7 @@
               {
                 hostName: saved.hostName || 'Host',
                 hostSeat: saved.hostSeat || 1,
-                hostSeatType: saved.hostSeatType === 'worker_bot' ? 'human' : (saved.hostSeatType || 'human'),
+                hostSeatType: (saved.hostSeatType === 'worker_bot' || saved.hostSeatType === 'native_bot') ? 'human' : (saved.hostSeatType || 'human'),
                 hostAiEngineId: saved.localAiEngineId || null,
                 policy: saved.policy || 'fair',
                 allowSpectators: saved.allowSpectators !== false,
@@ -8027,8 +9860,8 @@
         showOfferBanner(
           `Disconnected from ${dec.ticket.hostName}'s room — reconnect & resync?`,
           () => {
+            const restoredSeatType = (saved.seatType === 'worker_bot' || saved.seatType === 'native_bot') ? 'human' : (saved.seatType || 'human');
             if (!dec.ticket.isOfficialN0) {
-              const restoredSeatType = saved.seatType === 'worker_bot' ? 'human' : (saved.seatType || 'human');
               openGuestJoinGate(dec.ticket, {
                 defaultRole: saved.role,
                 defaultName: saved.displayName || (saved.role === 'spectator' ? 'Anonymous' : 'Player'),
@@ -8041,7 +9874,7 @@
             }
             startClientJoin(dec.ticket, {
               role: saved.role,
-              seatType: saved.seatType === 'worker_bot' ? 'human' : (saved.seatType || 'human'),
+              seatType: restoredSeatType,
               aiEngineId: saved.localAiEngineId || null,
               displayName: saved.displayName || (saved.role === 'spectator' ? 'Anonymous' : 'Player'),
               resumeToken: saved.sessionToken || null,
@@ -8073,6 +9906,8 @@
     const ctrl = {
       openLobby,
       openInviteModal,
+      openBridgePairingModal,
+      getBridgeRunner: () => bridgeRunner,
       startMatch: startMatchNow,
       onLocalMove,
       submitLocalMove: onLocalMove,
@@ -8097,6 +9932,11 @@
   return {
     ALPN,
     PROTO_VERSION,
+    BRIDGE_PROTO_VERSION,
+    BRIDGE_PORT_MIN,
+    BRIDGE_PORT_MAX,
+    BRIDGE_EPHEMERAL_MIN,
+    BRIDGE_EPHEMERAL_MAX,
     MAX_FRAME_BYTES,
     MIN_FRAME_BYTES,
     MAX_TICKET_CHARS,
@@ -8123,6 +9963,14 @@
     validateClockSpec,
     encodeTicket,
     decodeTicket,
+    suggestBridgeProtocol,
+    shouldAutoDeclineOffer,
+    validateLocalBridgeWsUrl,
+    parseLocalBridgeInput,
+    encodeLocalBridgeToken,
+    decodeLocalBridgeToken,
+    encodeIrohBridgeToken,
+    decodeIrohBridgeToken,
     ProtocolFrameError,
     encodeFrame,
     validateFrameLength,
@@ -8138,6 +9986,7 @@
     probeRoomStatus,
     SandboxedWorkerBotRunner,
     buildOpaqueIframeBotSrcdoc,
+    ExternalBridgeBotRunner,
     attach,
   };
 });

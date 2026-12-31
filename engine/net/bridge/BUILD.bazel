@@ -1,0 +1,59 @@
+load("@iroh_cpp//bazel:cc_defs.bzl", "iroh_cc_library", "iroh_cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["bp_bot_bridge.cc"])
+
+iroh_cc_library(
+    name = "bridge_lib",
+    srcs = [
+        "bridge_tokens.cc",
+        "cross_thread_wake.cc",
+        "engine_worker.cc",
+        "headless_guest.cc",
+        "headless_host.cc",
+        "paired_session.cc",
+        "turn_clock.cc",
+        "ws_server.cc",
+    ],
+    hdrs = [
+        "bridge_tokens.h",
+        "cross_thread_wake.h",
+        "engine_worker.h",
+        "headless_guest.h",
+        "headless_host.h",
+        "json_util.h",
+        "paired_session.h",
+        "turn_clock.h",
+        "ws_server.h",
+    ],
+    linkopts = select({
+        "@rules_cc//cc/compiler:msvc-cl": [
+            "-defaultlib:ws2_32.lib",
+        ],
+        "@platforms//os:windows": [
+            "-lws2_32",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//engine/net/bridge_protocols:bridge_protocols",
+        "//engine/net/bridge_rules:bridge_rules",
+        "@iroh_cpp//:iroh",
+    ],
+)
+
+iroh_cc_test(
+    name = "bridge_test",
+    srcs = ["bridge_test.cc"],
+    data = [
+        "//engine/net/bridge_fixtures:fixtures",
+    ],
+    deps = [
+        ":bridge_lib",
+        "//engine/net/bridge_protocols:bridge_protocols",
+        "//engine/net/bridge_protocols:subprocess",
+        "//engine/net/bridge_rules:bridge_rules",
+        "@iroh_cpp//:iroh",
+    ],
+)
