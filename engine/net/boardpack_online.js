@@ -40,6 +40,10 @@
   const CHAT_RATE_MAX = 5;
   const CHAT_RATE_WINDOW_MS = 10000;
   const MAX_DRIFT_BANK_MS = 2000;
+  const WORKER_BOT_MAX_BYTES = 64 * 1024 * 1024;
+  const WORKER_BOT_DEFAULT_TIMEOUT_MS = 4000;
+  const WORKER_BOT_FIRST_TURN_TIMEOUT_MS = 20000;
+  const WORKER_BOT_SPAWN_TIMEOUT_MS = 10000;
 
   const STORAGE_ACK_N0_HOST = 'bp_n0_host_ack_v1';
   const STORAGE_ACK_N0_GUEST = 'bp_n0_relay_ack_v1';
@@ -4497,7 +4501,12 @@
     if (msg.cmd === 'spawn') {
       kill();
       try {
-        const blob = new Blob([PREAMBLE + '\\n' + String(msg.botCode || '')], { type: 'text/javascript' });
+        const blobParts = msg.botBytes instanceof ArrayBuffer
+          ? [PREAMBLE, '\\n', new Uint8Array(msg.botBytes)]
+          : (ArrayBuffer.isView(msg.botBytes)
+            ? [PREAMBLE, '\\n', msg.botBytes]
+            : [PREAMBLE, '\\n', String(msg.botCode || '')]);
+        const blob = new Blob(blobParts, { type: 'text/javascript' });
         const url = URL.createObjectURL(blob);
         worker = new Worker(url);
         URL.revokeObjectURL(url);
@@ -4546,9 +4555,20 @@
 
   class SandboxedWorkerBotRunner {
     constructor(opts = {}) {
-      this.botCode = String(opts.botCode || '');
+      if (opts.botBytes instanceof ArrayBuffer) {
+        this.botBytes = new Uint8Array(opts.botBytes);
+      } else if (ArrayBuffer.isView(opts.botBytes)) {
+        this.botBytes = new Uint8Array(opts.botBytes.buffer, opts.botBytes.byteOffset, opts.botBytes.byteLength);
+      } else {
+        this.botBytes = null;
+      }
+      this.botCode = this.botBytes ? '' : String(opts.botCode || '');
       this.botName = sanitizeDisplayName(opts.botName || 'Worker Bot', 'Worker Bot');
-      this.defaultTimeoutMs = Math.max(200, Math.min(30000, opts.defaultTimeoutMs || 4000));
+      this.defaultTimeoutMs = Math.max(200, Math.min(30000, opts.defaultTimeoutMs || WORKER_BOT_DEFAULT_TIMEOUT_MS));
+      this.firstTurnTimeoutMs = opts.firstTurnTimeoutMs !== undefined
+        ? Math.max(200, Math.min(60000, opts.firstTurnTimeoutMs))
+        : Math.max(this.defaultTimeoutMs, WORKER_BOT_FIRST_TURN_TIMEOUT_MS);
+      this.spawnTimeoutMs = Math.max(1000, Math.min(60000, opts.spawnTimeoutMs || WORKER_BOT_SPAWN_TIMEOUT_MS));
       this.mountParent = opts.mountParent || null;
       this.customExecutor = opts.customExecutor || null; // Used by Node.js unit tests
       this.onError = opts.onError || (() => {});
@@ -4557,6 +4577,7 @@
       this._iframe = null;
       this._secret = randomHex(16);
       this._ready = false;
+      this._firstTurnPending = true;
       this._readyWaiters = [];
       this._pendingThink = null;
       this._reqSeq = 1;
@@ -4566,8 +4587,9 @@
 
     async init(initPayload) {
       this._initPayload = { ...initPayload };
+      this._firstTurnPending = true;
       if (this.customExecutor) {
-        await this.customExecutor({ type: 'init', protocolVersion: 1, ...this._initPayload }, this.botCode);
+        await this.customExecutor({ type: 'init', protocolVersion: 1, ...this._initPayload }, this.botCode || this.botBytes);
         this._ready = true;
         return;
       }
@@ -4591,7 +4613,7 @@
       iframe.srcdoc = buildOpaqueIframeBotSrcdoc(this._secret);
 
       const bridgeReady = new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error('Bot sandbox iframe boot timed out')), 3000);
+        const t = setTimeout(() => reject(new Error('Bot sandbox iframe boot timed out')), Math.min(this.spawnTimeoutMs, 5000));
         this._readyWaiters.push({
           resolve: () => { clearTimeout(t); resolve(); },
           reject: (e) => { clearTimeout(t); reject(e); },
@@ -4604,18 +4626,28 @@
       await bridgeReady;
 
       const spawnReady = new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error('Bot Worker spawn timed out')), 3000);
+        const t = setTimeout(() => reject(new Error('Bot Worker spawn timed out')), this.spawnTimeoutMs);
         this._readyWaiters.push({
           resolve: () => { clearTimeout(t); resolve(); },
           reject: (e) => { clearTimeout(t); reject(e); },
         });
       });
-      this._iframe.contentWindow.postMessage({
-        secret: this._secret,
-        cmd: 'spawn',
-        botCode: this.botCode,
-        initPayload: this._initPayload,
-      }, '*');
+      if (this.botBytes) {
+        const transferCopy = this.botBytes.slice();
+        this._iframe.contentWindow.postMessage({
+          secret: this._secret,
+          cmd: 'spawn',
+          botBytes: transferCopy.buffer,
+          initPayload: this._initPayload,
+        }, '*', [transferCopy.buffer]);
+      } else {
+        this._iframe.contentWindow.postMessage({
+          secret: this._secret,
+          cmd: 'spawn',
+          botCode: this.botCode,
+          initPayload: this._initPayload,
+        }, '*');
+      }
       await spawnReady;
       this._ready = true;
     }
@@ -4653,10 +4685,13 @@
       const legalMoves = Array.isArray(thinkInput.legalMoves) ? thinkInput.legalMoves : [];
       if (legalMoves.length === 0) return { moveId: null, fallback: false };
 
+      const isFirstTurn = this._firstTurnPending;
+      this._firstTurnPending = false;
+      const turnBudgetMs = isFirstTurn ? this.firstTurnTimeoutMs : this.defaultTimeoutMs;
       const clockMs = Number.isFinite(thinkInput.clockMs) && thinkInput.clockMs > 0 ? thinkInput.clockMs : 0;
       const maxAllowedMs = clockMs > 0
-        ? Math.max(80, Math.min(this.defaultTimeoutMs, clockMs - 300))
-        : this.defaultTimeoutMs;
+        ? Math.max(80, Math.min(turnBudgetMs, clockMs - 300))
+        : turnBudgetMs;
 
       const reqId = this._reqSeq++;
       const payload = {
@@ -4688,7 +4723,7 @@
               resolve: (mv) => { clearTimeout(timer); resolve(mv); },
               reject: (err) => { clearTimeout(timer); reject(err); },
             };
-            Promise.resolve(this.customExecutor(payload, this.botCode)).then(
+            Promise.resolve(this.customExecutor(payload, this.botCode || this.botBytes)).then(
               (res) => {
                 if (this._pendingThink && this._pendingThink.reqId === reqId) {
                   const p = this._pendingThink;
@@ -4935,7 +4970,7 @@
     let hostEngine = null;
     let clientEngine = null;
     let localBotRunner = null;
-    let loadedBotScript = null; // { name, code }
+    let loadedBotScript = null; // { name, bytes, size }
     let offlineBotSeat = 0;
     let activeChatChan = 'match';
     let chatMuted = false;
@@ -7364,14 +7399,20 @@
           });
           foot.appendChild(btnInspect);
         } else if (curTab === 'bot') {
+          const maxMb = Math.round(WORKER_BOT_MAX_BYTES / (1024 * 1024));
+          const formatBotByteSize = (n) => {
+            const sz = Math.max(0, Math.round(Number(n) || 0));
+            if (sz >= 1024 * 1024) return `${(sz / (1024 * 1024)).toFixed(2).replace(/\.?0+$/, '')} MiB`;
+            return `${sz.toLocaleString()} bytes`;
+          };
           const desc = document.createElement('div');
           desc.className = 'bp-onl-notice';
-          desc.textContent = 'Load a local JavaScript bot speaking BoardPack Bot Protocol v1. Bots execute inside an opaque-origin sandboxed iframe + strict CSP3 Worker (connect-src none; no storage, DOM, or network access) with mandatory WASM move-legality & clock enforcement.';
+          desc.textContent = `Load a local JavaScript bot (up to ${maxMb} MiB) speaking BoardPack Bot Protocol v1. Bots execute inside an opaque-origin sandboxed iframe + strict CSP3 Worker (connect-src none; no storage, DOM, or network access) with a ${Math.round(WORKER_BOT_FIRST_TURN_TIMEOUT_MS / 1000)}s first-turn cold-start budget (${Math.round(WORKER_BOT_DEFAULT_TIMEOUT_MS / 1000)}s subsequent turns) and mandatory WASM move-legality & clock enforcement.`;
           paneContainer.appendChild(desc);
 
           const fileRow = document.createElement('div');
           fileRow.className = 'bp-onl-row';
-          fileRow.innerHTML = '<label class="bp-onl-lbl">Select Local Bot Script (.js)</label>';
+          fileRow.innerHTML = `<label class="bp-onl-lbl">Select Local Bot Script (.js, max ${maxMb} MiB)</label>`;
           const fileInp = document.createElement('input');
           fileInp.type = 'file';
           fileInp.accept = '.js,.mjs,text/javascript';
@@ -7382,21 +7423,32 @@
           const curStatus = document.createElement('div');
           curStatus.style.fontSize = '.8rem';
           curStatus.textContent = loadedBotScript
-            ? `Loaded bot: ${loadedBotScript.name} (${loadedBotScript.code.length.toLocaleString()} bytes) — ready for Online or Offline seat!`
+            ? `Loaded bot: ${loadedBotScript.name} (${formatBotByteSize(loadedBotScript.size)}) — ready for Online or Offline seat!`
             : 'No custom bot script loaded yet (see docs/sample_bots/greedy_demo_bot.js).';
           paneContainer.appendChild(curStatus);
 
+          let fileLoadSeq = 0;
           fileInp.addEventListener('change', async () => {
             const f = fileInp.files && fileInp.files[0];
             if (!f) return;
-            if (f.size > 2 * 1024 * 1024) {
-              errEl.textContent = 'Bot script exceeds 2 MiB size limit.';
+            if (f.size > WORKER_BOT_MAX_BYTES) {
+              errEl.textContent = `Bot script exceeds ${maxMb} MiB size limit.`;
               return;
             }
-            const code = await f.text();
-            loadedBotScript = { name: sanitizeDisplayName(f.name.replace(/\.m?js$/i, ''), 'CustomBot'), code };
-            curStatus.textContent = `Loaded bot: ${loadedBotScript.name} (${code.length.toLocaleString()} bytes) ✓`;
+            const seq = ++fileLoadSeq;
             errEl.textContent = '';
+            const rawBuf = await f.arrayBuffer();
+            if (seq !== fileLoadSeq) return;
+            let bytes = new Uint8Array(rawBuf);
+            if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
+              bytes = bytes.slice(3);
+            }
+            loadedBotScript = {
+              name: sanitizeDisplayName(f.name.replace(/\.m?js$/i, ''), 'CustomBot'),
+              bytes,
+              size: f.size,
+            };
+            curStatus.textContent = `Loaded bot: ${loadedBotScript.name} (${formatBotByteSize(f.size)}) ✓`;
           });
         }
         paneContainer.appendChild(errEl);
@@ -7428,7 +7480,7 @@
       if (seatType !== 'worker_bot') return;
       if (!loadedBotScript) throw new Error('Load a Worker Bot .js script first.');
       localBotRunner = new SandboxedWorkerBotRunner({
-        botCode: loadedBotScript.code,
+        botBytes: loadedBotScript.bytes,
         botName: loadedBotScript.name,
         mountParent: dom.modalMount,
         onError: (msg) => hostApi.setStatus(`Worker Bot error (${msg}) — played fallback legal move.`, false),
@@ -8050,6 +8102,10 @@
     MAX_TICKET_CHARS,
     MAX_SPECTATORS,
     MAX_SPECTATORS_LIMIT,
+    WORKER_BOT_MAX_BYTES,
+    WORKER_BOT_DEFAULT_TIMEOUT_MS,
+    WORKER_BOT_FIRST_TURN_TIMEOUT_MS,
+    WORKER_BOT_SPAWN_TIMEOUT_MS,
     ERR_CODES,
     OFFICIAL_N0_RELAYS,
     estimateNearestN0Relay,

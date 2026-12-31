@@ -1915,4 +1915,77 @@ await runTest('23. Host-configurable spectator cap up to 100 round-trips in tick
   await host100.close();
 });
 
+// -----------------------------------------------------------------------------
+// 24. Worker Bot First-Turn Cold-Start Timeout, 64 MiB Cap & Binary Transfer
+// -----------------------------------------------------------------------------
+await runTest('24. Worker Bot first-turn cold-start timeout, 64 MiB max script cap & binary botBytes path', async () => {
+  assert.equal(Online.WORKER_BOT_MAX_BYTES, 64 * 1024 * 1024);
+  assert.equal(Online.WORKER_BOT_DEFAULT_TIMEOUT_MS, 4000);
+  assert.equal(Online.WORKER_BOT_FIRST_TURN_TIMEOUT_MS, 20000);
+  assert.equal(Online.WORKER_BOT_SPAWN_TIMEOUT_MS, 10000);
+  assert.ok(Online.WORKER_BOT_FIRST_TURN_TIMEOUT_MS > Online.WORKER_BOT_DEFAULT_TIMEOUT_MS);
+  assert.ok(Online.WORKER_BOT_FIRST_TURN_TIMEOUT_MS < 30000, 'First-turn timeout must stay below PLY0_ABORT_MS (30s)');
+
+  // Bridge srcdoc accepts transferred ArrayBuffer / typed-array botBytes directly into Blob
+  const srcdoc = Online.buildOpaqueIframeBotSrcdoc('bin_sec_1');
+  assert.match(srcdoc, /msg\.botBytes instanceof ArrayBuffer/);
+  assert.match(srcdoc, /new Blob\(blobParts/);
+
+  // Default runner inherits 20s first-turn timeout, 4s subsequent timeout, and accepts Uint8Array botBytes
+  const sampleBytes = new TextEncoder().encode('/* sample bot */');
+  const defaultRunner = new Online.SandboxedWorkerBotRunner({
+    botBytes: sampleBytes,
+    customExecutor: async (msg, codeOrBytes) => {
+      if (msg.type === 'init') {
+        assert.ok(codeOrBytes instanceof Uint8Array);
+        assert.equal(codeOrBytes.byteLength, sampleBytes.byteLength);
+        return;
+      }
+      return { moveId: msg.legalMoves[0] };
+    },
+  });
+  assert.equal(defaultRunner.defaultTimeoutMs, 4000);
+  assert.equal(defaultRunner.firstTurnTimeoutMs, 20000);
+  assert.equal(defaultRunner.spawnTimeoutMs, 10000);
+  await defaultRunner.init({ gameId: 'connect4', rows: 6, cols: 7, side: 1 });
+  const rOk = await defaultRunner.think({ ply: 0, turn: 1, legalMoves: [3, 2], clockMs: 0, state: {} });
+  assert.equal(rOk.fallback, false);
+  assert.equal(rOk.moveId, 3);
+  defaultRunner.destroy();
+
+  // First turn gets firstTurnTimeoutMs (650ms) while turn 2 enforces defaultTimeoutMs (200ms)
+  let thinkCall = 0;
+  const coldStartRunner = new Online.SandboxedWorkerBotRunner({
+    defaultTimeoutMs: 200,
+    firstTurnTimeoutMs: 650,
+    customExecutor: async (msg) => {
+      if (msg.type !== 'think') return;
+      thinkCall++;
+      await new Promise((r) => setTimeout(r, 320));
+      return { moveId: msg.legalMoves[1] };
+    },
+  });
+  await coldStartRunner.init({ gameId: 'connect4', rows: 6, cols: 7, side: 1 });
+  const turn1 = await coldStartRunner.think({ ply: 0, turn: 1, legalMoves: [0, 3], clockMs: 0, state: {} });
+  assert.equal(turn1.fallback, false, 'First turn should succeed within extended cold-start budget');
+  assert.equal(turn1.moveId, 3);
+
+  const turn2 = await coldStartRunner.think({ ply: 2, turn: 1, legalMoves: [0, 4], clockMs: 0, state: {} });
+  assert.equal(turn2.fallback, true, 'Subsequent turn exceeding defaultTimeoutMs should fall back to legalMoves[0]');
+  assert.equal(turn2.moveId, 0);
+
+  // Re-initializing grants a fresh first-turn cold-start budget, still bounded by clockMs - 300
+  await coldStartRunner.init({ gameId: 'connect4', rows: 6, cols: 7, side: 2 });
+  const turn1Again = await coldStartRunner.think({ ply: 1, turn: 2, legalMoves: [0, 5], clockMs: 0, state: {} });
+  assert.equal(turn1Again.fallback, false);
+  assert.equal(turn1Again.moveId, 5);
+
+  await coldStartRunner.init({ gameId: 'connect4', rows: 6, cols: 7, side: 2 });
+  const clockCapped = await coldStartRunner.think({ ply: 1, turn: 2, legalMoves: [1, 6], clockMs: 420, state: {} });
+  assert.equal(clockCapped.fallback, true, 'Tight clockMs must still cap firstTurnTimeoutMs');
+  assert.equal(clockCapped.moveId, 1);
+  assert.ok(thinkCall >= 4);
+  coldStartRunner.destroy();
+});
+
 console.log(`\nAll ${passed} online security, privacy & protocol test suites PASSED.`);

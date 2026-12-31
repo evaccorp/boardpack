@@ -121,13 +121,13 @@ Every message on the persistent bidirectional QUIC stream is framed as:
 
 ## 5. Sandboxed Web Worker Bot API (`BoardPack Bot Protocol v1`)
 
-User-loaded `.js` bots execute inside a hidden **opaque-origin `<iframe sandbox="allow-scripts">` `srcdoc`** (no `allow-same-origin` → browser blocks `indexedDB`, `caches`, `OPFS`, and `BroadcastChannel`) governed by strict CSP3 (`default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'none'`).
+User-loaded `.js` bots (up to **64 MiB**, kept strictly local in browser memory and transferred as binary bytes into the sandboxed `Blob` Worker) execute inside a hidden **opaque-origin `<iframe sandbox="allow-scripts">` `srcdoc`** (no `allow-same-origin` → browser blocks `indexedDB`, `caches`, `OPFS`, and `BroadcastChannel`) governed by strict CSP3 (`default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'none'`).
 
 - **Host → Worker `init`:** `{ type: "init", protocolVersion: 1, gameId, rows, cols, side: 1|2, unsignedMoves: boolean }`
 - **Host → Worker `think`:** `{ type: "think", reqId, ply, turn, moveHistory, legalMoves, stateHash, clockMs, opponentClockMs, state }`
 - **Worker → Host `move`:** `{ type: "move", reqId, moveId }`
 
-If the Worker throws, exceeds `min(defaultTimeoutMs, clockMs - 300)`, or returns a `moveId` outside `legalMoves`, the sandbox terminates immediately, plays `legalMoves[0]` as fallback so matches never deadlock, and respawns cleanly on the next turn. See [greedy_demo_bot.js](file:///C:/Users/user/.gemini/antigravity/worktrees/boardpack/iroh_wasm_multiplayer/docs/sample_bots/greedy_demo_bot.js).
+The first turn of each Worker session gets an extended cold-start budget (`firstTurnTimeoutMs = 20,000 ms`, safely under `PLY0_ABORT_MS = 30,000 ms`, with a `10,000 ms` Worker spawn timeout) so large scripts, embedded neural weights, and WASM modules can initialize; subsequent turns use `defaultTimeoutMs = 4,000 ms`. On every turn, the budget is capped by `clockMs - 300` in timed games. If the Worker throws, exceeds `min(turnBudgetMs, clockMs - 300)`, or returns a `moveId` outside `legalMoves`, the sandbox terminates immediately, plays `legalMoves[0]` as fallback so matches never deadlock, and respawns cleanly on the next turn. See [greedy_demo_bot.js](sample_bots/greedy_demo_bot.js).
 
 ---
 
