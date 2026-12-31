@@ -477,6 +477,18 @@ body.atmo-connect4 {
   letter-spacing: 0.02em;
   white-space: nowrap;
 }
+.eval-source {
+  font-family: var(--mono);
+  font-size: 0.58rem;
+  color: var(--cream-faint);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  max-width: 158px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.1;
+  margin-top: -2px;
+}
 
 /* ========================================================================= */
 /* PHYSICAL WALNUT TABLETOP CABINET (Shared outer housing for all 5 games!)  */
@@ -1461,8 +1473,8 @@ body.atmo-connect4 {
   position: relative;
   z-index: 2;
   overflow: hidden;
-  width: 82%;
-  max-width: 340px;
+  width: 86%;
+  max-width: 376px;
   padding: 22px 24px;
   border-radius: 18px;
   background: linear-gradient(160deg, #271e17 0%, #19130f 100%);
@@ -1508,8 +1520,95 @@ body.atmo-connect4 {
 .board-overlay.outcome-win .gameover-eyebrow { color: #f9e29e; text-shadow: 0 0 12px rgba(242, 207, 136, 0.45); }
 .gameover-title { font-family: var(--serif); font-size: 1.52rem; color: var(--cream); margin-bottom: 10px; }
 .gameover-score { font-family: var(--mono); font-size: 1.12rem; color: var(--gold-bright); margin-bottom: 6px; }
-.gameover-sub { font-size: 0.8rem; color: var(--cream-muted); margin-bottom: 16px; line-height: 1.45; }
-.gameover-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+.gameover-sub { font-size: 0.8rem; color: var(--cream-muted); margin-bottom: 14px; line-height: 1.45; }
+.gameover-rematch-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  margin: -2px 0 13px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  font-size: 0.77rem;
+  line-height: 1.35;
+  border: 1px solid var(--border-brass);
+  background: rgba(18, 13, 9, 0.72);
+  color: var(--cream);
+}
+.gameover-rematch-status.pending {
+  border-color: rgba(242, 207, 136, 0.54);
+  background: rgba(223, 182, 107, 0.14);
+  color: #fce5ae;
+}
+.gameover-rematch-status.pending::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--gold-bright);
+  box-shadow: 0 0 8px rgba(242, 207, 136, 0.85);
+  flex-shrink: 0;
+  animation: bpPulseDot 1.3s ease-in-out infinite;
+}
+.gameover-rematch-status.incoming {
+  border-color: rgba(90, 214, 146, 0.58);
+  background: rgba(46, 148, 94, 0.18);
+  color: #d8fbe6;
+}
+.gameover-rematch-status.incoming::before {
+  content: "✦";
+  color: #7ee8b2;
+  font-size: 0.82rem;
+  flex-shrink: 0;
+}
+.gameover-rematch-status.declined {
+  border-color: rgba(224, 122, 95, 0.42);
+  background: rgba(130, 42, 34, 0.20);
+  color: #f3c4ba;
+}
+@keyframes bpPulseDot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.42; transform: scale(0.76); }
+}
+.gameover-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.gameover-primary-actions,
+.gameover-secondary-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  flex-wrap: wrap;
+}
+.rematch-combo {
+  display: inline-flex;
+  align-items: stretch;
+}
+.rematch-combo.is-split > .btn:first-child {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  padding-right: 13px;
+}
+.rematch-combo.is-split > .rematch-swap-btn {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 1px solid rgba(26, 18, 10, 0.34);
+  margin-left: -1px;
+  padding-left: 10px;
+  padding-right: 11px;
+  font-size: 0.78rem;
+}
+.rematch-combo.compact.is-split > .btn:first-child {
+  padding-right: 9px;
+}
+.rematch-combo.compact.is-split > .rematch-swap-btn {
+  padding-left: 7px;
+  padding-right: 8px;
+  font-size: 0.71rem;
+}
 
 .status-tray {
   width: 100%;
@@ -2517,6 +2616,40 @@ dialog.bp-import-dialog[open] {
   gap: 6px;
   margin-bottom: 7px;
 }
+.chat-mode-note {
+  font-size: 0.70rem;
+  color: var(--cream-muted);
+  line-height: 1.3;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.chat-mode-note.fair-spec {
+  color: #9bf0c2;
+}
+.bp-chat-row.is-spectator {
+  border-left: 2px solid rgba(90, 214, 146, 0.55);
+  padding-left: 7px !important;
+  background: rgba(46, 148, 94, 0.08);
+  border-radius: 4px;
+}
+.bp-chat-spec-tag {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 0.58rem;
+  font-weight: 600;
+  padding: 0 4px;
+  margin-right: 4px;
+  border-radius: 4px;
+  background: rgba(70, 200, 132, 0.16);
+  border: 1px solid rgba(70, 200, 132, 0.35);
+  color: #9bf0c2;
+  vertical-align: 1px;
+}
+.seat-sub-badge.offline {
+  background: rgba(180, 56, 48, 0.24);
+  border-color: rgba(224, 102, 92, 0.55);
+  color: #ffd0c8;
+}
 .chat-chan-bar {
   display: inline-flex;
   align-items: center;
@@ -2678,10 +2811,57 @@ dialog.bp-import-dialog[open] {
 .bp-online-modal-mount input[type="radio"] {
   accent-color: var(--gold);
 }
+.bp-onl-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+.bp-onl-diff-btn {
+  border: 1px solid rgba(214, 174, 104, 0.22);
+  background: rgba(12, 9, 7, 0.65);
+  color: var(--cream-muted);
+  border-radius: 8px;
+  padding: 5px 4px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  font-family: var(--sans);
+  transition: all 0.14s ease;
+}
+.bp-onl-diff-btn:hover {
+  border-color: var(--border-brass-strong);
+  color: var(--cream);
+}
+.bp-onl-diff-btn.active {
+  background: linear-gradient(180deg, rgba(223, 182, 107, 0.26), rgba(164, 118, 46, 0.16));
+  border-color: var(--gold-bright);
+  color: var(--gold-bright);
+}
+.bp-onl-diff-name {
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.15;
+}
+.bp-onl-diff-lv {
+  font-family: var(--mono);
+  font-size: 0.62rem;
+  opacity: 0.85;
+}
+.bp-onl-diff-meta {
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  color: var(--cream-muted);
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
 
 @media (max-width: 960px) {
   .main-grid { grid-template-columns: minmax(0, 1fr); justify-items: center; }
   .board-column, .sidebar { width: 100%; max-width: 580px; min-width: 0; }
+  .sidebar.online-active .sidebar-card-tabs { order: -1; }
 }
 @media (max-width: 560px) {
   body { padding: 10px 10px 20px; }

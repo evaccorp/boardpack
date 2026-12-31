@@ -217,6 +217,7 @@ class HexODEWebGL {
     const canvas = document.createElement('canvas');
     canvas.width = 1;
     canvas.height = 1;
+    this.canvas = canvas;
     const gl = canvas.getContext('webgl2', {
       antialias: false,
       depth: false,
@@ -228,6 +229,7 @@ class HexODEWebGL {
     if (!gl) return;
     if (!gl.getExtension('EXT_color_buffer_float')) return;
     this.gl = gl;
+    canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); this.ready = false; });
 
     const dbg = gl.getExtension('WEBGL_debug_renderer_info');
     this.rendererInfo = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
@@ -262,6 +264,7 @@ class HexODEWebGL {
       { mixed: false, bn: 0, warmCnt: 0, coldCnt: 0, warmIdx: new Int32Array(this.maxB), coldIdx: new Int32Array(this.maxB), hasPbo: false },
     ];
 
+    if (gl.isContextLost()) return;
     this.supportsAsync = true;
     this.ready = true;
   }

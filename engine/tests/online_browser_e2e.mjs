@@ -549,16 +549,18 @@ async function runSuiteA1Chess(browser, srv, capturedScreenshots) {
       assert.equal(fp.maskVisible, true, `${p.name} Engine Fair Play mask must be visible`);
     }
 
-    // 7. 3rd tab Spectator joins -> assert 👁 1 badge + UNLOCKED Spinor Mind & Eval Bar
+    // 7. 3rd tab Spectator joins -> assert live PROBE auto-selects Spectator & disables Opponent, plus 👁 1 + UNLOCKED Mind
     await spec.goto(`${chessUrl}#join=${encodeURIComponent(inviteData.ticket)}`);
     await spec.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 10000, 'Spectator Gate');
+    await spec.waitFor(() => {
+      const dlg = document.querySelector('dialog.bp-onl-dialog[open]');
+      const roleSel = dlg?.querySelector('select');
+      return roleSel && roleSel.value === 'spectator' && roleSel.options[0]?.disabled === true;
+    }, 8000, 'Live PROBE auto-selected Spectator and disabled taken Opponent seat');
     await spec.eval(() => {
       const dlg = document.querySelector('dialog.bp-onl-dialog[open]');
       const inp = dlg.querySelector('input.bp-onl-inp');
       if (inp) inp.value = 'Carol';
-      const sels = dlg.querySelectorAll('select');
-      sels[0].value = 'spectator';
-      sels[0].dispatchEvent(new Event('change'));
     });
     await spec.clickButtonByText('dialog.bp-onl-dialog[open]', 'Join');
 
@@ -626,46 +628,46 @@ async function runSuiteA1Chess(browser, srv, capturedScreenshots) {
     assert.equal(clkVis.p1Vis, true, 'Clock P1 must be visible in 3+2 match');
     assert.equal(clkVis.p2Vis, true, 'Clock P2 must be visible in 3+2 match');
 
-    // 9. Two-Channel Chat Isolation (Spectator Lounge hidden from Players while live)
+    // 9. Unified Chat with Fair Play Spectator Isolation (Spectator chat hidden from Players while live)
     for (const p of [host, guest, spec]) {
       await p.click('#tabBtnChat');
     }
-    const hostSpecChanDisabled = await host.eval(() => {
-      const b = document.querySelector('#chatChanBar [data-chan="spectator"]');
-      return b ? b.disabled : false;
-    });
-    assert.equal(hostSpecChanDisabled, true, 'Host Spectator Lounge pill must be disabled during live Fair Play');
+    const chatSetupState = await host.eval(() => ({
+      chanBarHidden: getComputedStyle(document.getElementById('chatChanBar')).display === 'none',
+      modeNote: document.getElementById('chatModeNote')?.textContent || '',
+      chatBtnVisible: getComputedStyle(document.getElementById('btnOnlineChat')).display !== 'none',
+    }));
+    assert.equal(chatSetupState.chanBarHidden, true, 'Legacy channel switcher should stay hidden in unified chat');
+    assert.match(chatSetupState.modeNote, /Fair Play/i, 'Host chat mode note must explain Fair Play isolation');
+    assert.equal(chatSetupState.chatBtnVisible, true, 'Online bar quick Chat button must be visible');
 
-    // Host sends Match Chat
+    // Host sends chat -> visible to Host, Guest, and Spectator in unified chat!
     await host.eval(() => {
       const inp = document.getElementById('chatInput');
       inp.value = 'Good luck Bob!';
       document.getElementById('chatForm').requestSubmit();
     });
-    for (const p of [host, guest]) {
+    for (const p of [host, guest, spec]) {
       await p.waitFor(() => (document.getElementById('chatMessages')?.textContent || '').includes('Good luck Bob!'), 5000, `${p.name} sees match chat`);
     }
 
-    // Spectator sends Spectator Lounge message -> hidden from Host & Guest!
+    // Spectator sends directly in unified chat (no tab switch needed!) -> visible to Spectator, HIDDEN from Host & Guest while live!
+    const specInputEnabled = await spec.eval(() => !document.getElementById('chatInput')?.disabled);
+    assert.equal(specInputEnabled, true, 'Spectator chat input must be enabled during live Fair Play match');
     await spec.eval(() => {
-      const specBtn = document.querySelector('#chatChanBar [data-chan="spectator"]');
-      if (specBtn && !specBtn.disabled) specBtn.click();
       const inp = document.getElementById('chatInput');
       inp.value = 'Secret spectator engine line Nf3';
       document.getElementById('chatForm').requestSubmit();
     });
-    await spec.waitFor(() => (document.getElementById('chatMessages')?.textContent || '').includes('Secret spectator engine line Nf3'), 5000, 'Spectator sees lounge msg');
+    await spec.waitFor(() => (document.getElementById('chatMessages')?.textContent || '').includes('Secret spectator engine line Nf3'), 5000, 'Spectator sees own msg in unified chat');
     await sleep(250);
     for (const p of [host, guest]) {
       const txt = await p.eval(() => document.getElementById('chatMessages')?.textContent || '');
-      assert.ok(!txt.includes('Secret spectator engine line Nf3'), `${p.name} MUST NOT see Spectator Lounge while live!`);
+      assert.ok(!txt.includes('Secret spectator engine line Nf3'), `${p.name} MUST NOT see Spectator chat while live!`);
     }
-
-    // Also verify Spectator can switch to Match tab via #chatChanBar click (tests Bug #1 fix!)
-    await spec.eval(() => {
-      document.querySelector('#chatChanBar [data-chan="match"]').click();
-    });
-    await spec.waitFor(() => (document.getElementById('chatMessages')?.textContent || '').includes('Good luck Bob!'), 5000, 'Spectator switched to Match chat');
+    // Verify Spectator still sees both player and spectator messages chronologically in the unified chat!
+    const specUnified = await spec.eval(() => document.getElementById('chatMessages')?.textContent || '');
+    assert.ok(specUnified.includes('Good luck Bob!') && specUnified.includes('Secret spectator engine line Nf3'), 'Spectator unified chat must show both player and spectator messages');
 
     // Capture Screenshot 2: Live Fair Play Chess match on Host!
     const shot2 = await host.screenshot('e2e_02_chess_live_fairplay.png');
@@ -716,22 +718,24 @@ async function runSuiteA1Chess(browser, srv, capturedScreenshots) {
       await p.waitFor(() => document.getElementById('gameoverOverlay')?.classList.contains('visible'), 8000, `${p.name} Game Over overlay`);
     }
 
-    // Assert Fair Play unlocked & Replay unlocked & Spectator Lounge unlocked on Host!
+    // Assert Fair Play unlocked & Replay unlocked & Spectator chat revealed in unified chat on Host!
     const postGameHost = await host.eval(() => ({
       evalLocked: document.getElementById('evalCenter')?.classList.contains('fair-locked'),
       mindDisabled: document.getElementById('btnMind')?.disabled,
       replayLocked: document.getElementById('replayBar')?.classList.contains('live-locked'),
-      specTabDisabled: document.querySelector('#chatChanBar [data-chan="spectator"]')?.disabled,
+      modeNote: document.getElementById('chatModeNote')?.textContent || '',
     }));
     assert.equal(postGameHost.evalLocked, false, 'Fair Play Eval Bar must unlock at game over');
     assert.equal(postGameHost.mindDisabled, false, 'Spinor Mind must unlock at game over');
     assert.equal(postGameHost.replayLocked, false, 'Replay bar must unlock at game over');
-    assert.equal(postGameHost.specTabDisabled, false, 'Spectator Lounge must unlock for players at game over');
+    assert.match(postGameHost.modeNote, /revealed|unlocked/i, 'Host chat note must show spectator messages revealed at game over');
 
-    // Switch Host Chat to Spectator Lounge -> verify backlog unlocked!
+    // Open Host Chat -> verify Spectator backlog unlocked directly in unified chat (no channel tab click needed)!
     await host.click('#tabBtnChat');
-    await host.eval(() => { document.querySelector('#chatChanBar [data-chan="spectator"]').click(); });
-    await host.waitFor(() => (document.getElementById('chatMessages')?.textContent || '').includes('Secret spectator engine line Nf3'), 5000, 'Host sees unlocked Spectator Lounge backlog');
+    await host.waitFor(() => {
+      const txt = document.getElementById('chatMessages')?.textContent || '';
+      return txt.includes('Good luck Bob!') && txt.includes('Secret spectator engine line Nf3');
+    }, 5000, 'Host sees unlocked spectator messages in unified chat');
 
     // Watch Replay works!
     await host.click('#btnGoReplay');
@@ -747,22 +751,27 @@ async function runSuiteA1Chess(browser, srv, capturedScreenshots) {
     const shot3 = await host.screenshot('e2e_03_chess_postgame_replay.png');
     if (shot3) capturedScreenshots.push({ path: shot3, desc: 'Post-game unlocked Replay bar, Eval bar, and Spectator Lounge' });
 
-    // 13. Rematch with Swap Sides!
-    await host.click('#btnOnlineRematch');
-    await host.waitFor(() => Boolean(document.querySelector('dialog.bp-onl-dialog[open]')), 5000, 'Rematch Swap Sides modal');
-    await host.clickButtonByText('dialog.bp-onl-dialog[open]', 'Swap Sides');
+    // 13. Rematch with Swap Sides via 1-click split combo button (no modal!) + live Match Complete card sync
+    await host.click('#btnOnlineRematchSwap');
 
+    // Verify no modal dialog popped up and Guest's Match Complete card & offer banner both reflect the Swap Sides offer!
     await guest.waitFor(() => {
       const b = document.getElementById('onlineOfferBanner');
-      return b && getComputedStyle(b).display !== 'none' && b.textContent.includes('Swap Sides');
-    }, 8000, 'Guest Rematch Swap Sides banner');
-    await guest.clickButtonByText('#onlineOfferBanner', 'Accept');
+      const cardStatus = document.getElementById('goRematchStatus');
+      const cardBtn = document.getElementById('btnRematch');
+      return b && getComputedStyle(b).display !== 'none' && b.textContent.includes('Swap Sides') &&
+             cardStatus && getComputedStyle(cardStatus).display !== 'none' && cardStatus.textContent.includes('Swap Sides') &&
+             cardBtn && cardBtn.textContent.includes('Accept');
+    }, 8000, 'Guest Rematch Swap Sides card & banner');
+    await guest.click('#btnRematch');
 
     // Verify sides swapped: Host is now Black (flipped, top rank '1'), Guest is now White (unflipped, top rank '8')!
     await host.waitFor(() => (document.getElementById('plyCount')?.textContent || '').includes('Ply 0') &&
-      document.querySelector('#chCL .coord-lbl')?.textContent?.trim() === '1', 8000, 'Host swapped to Black (flipped)');
+      document.querySelector('#chCL .coord-lbl')?.textContent?.trim() === '1' &&
+      (document.getElementById('statusMsg')?.textContent || '').includes('Waiting for Bob'), 8000, 'Host swapped to Black (flipped + accurate status)');
     await guest.waitFor(() => (document.getElementById('plyCount')?.textContent || '').includes('Ply 0') &&
-      document.querySelector('#chCL .coord-lbl')?.textContent?.trim() === '8', 8000, 'Guest swapped to White (unflipped)');
+      document.querySelector('#chCL .coord-lbl')?.textContent?.trim() === '8' &&
+      (document.getElementById('statusMsg')?.textContent || '').includes('Your turn'), 8000, 'Guest swapped to White (unflipped + accurate status)');
 
     // Guest (now White) plays e2-e4 -> Host (now Black) receives it!
     await playChessMoveByClick(guest, 'e2', 'e4');
@@ -967,6 +976,16 @@ async function runSuiteA4Connect4Bot(browser, srv) {
       const ifr = document.querySelector('iframe[sandbox="allow-scripts"]');
       return ifr && String(ifr.srcdoc || '').includes("connect-src 'none'");
     }, 10000, 'opaque-origin sandboxed iframe');
+
+    // Verify AI room holds at Ply 0 until Host clicks ▶ Start Match (gives Host time to invite spectators!)
+    await host.waitFor(() => {
+      const b = document.getElementById('btnOnlineStart');
+      return b && getComputedStyle(b).display !== 'none';
+    }, 8000, 'Host Start Match button visible for AI room');
+    await sleep(350);
+    const plyBeforeStart = await host.eval(() => document.getElementById('plyCount')?.textContent || '');
+    assert.ok(plyBeforeStart.includes('Ply 0'), `AI bot must wait for Host Start Match before playing, got ${plyBeforeStart}`);
+    await host.click('#btnOnlineStart');
 
     // Wait for Built-in AI (Host) and Sandboxed Worker Bot (Guest) to autonomously play >= 4 plies!
     await host.waitFor(() => {
@@ -1324,6 +1343,13 @@ async function runSuiteA7Hex11DualBotAndGoSmoke(browser, srv) {
         inp.dispatchEvent(new Event('change', { bubbles: true }));
       }
     });
+
+    // Host clicks ▶ Start Match to kick off the cross-bot match
+    await host.waitFor(() => {
+      const b = document.getElementById('btnOnlineStart');
+      return b && getComputedStyle(b).display !== 'none';
+    }, 8000, 'Hex11 cross-bot Host Start Match button');
+    await host.click('#btnOnlineStart');
 
     // Both HexODE S7 (Host P1) and Poincaré H3 (Guest P2) must automatically play & sync at least Ply 2 with 0 desyncs
     for (const p of [host, guest]) {

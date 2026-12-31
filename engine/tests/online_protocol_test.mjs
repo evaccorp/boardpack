@@ -556,10 +556,10 @@ await runTest('8. Fair Play chat hides spectatorChat from live/reconnecting Play
   await spec.connect();
   await waitUntil(() => host.spectators.size === 1);
 
-  // Spectator tries to post to 'match' channel while live -> rejected/isolated!
+  // Spectator sends chat while live (even requesting 'match' in unified UI) -> ALWAYS isolated in spectatorChat!
   spec.sendChat('match', 'Play column 4!');
   spec.sendChat('spectator', 'Engine says +1.8 in column 4');
-  await waitUntil(() => spec.spectatorChat.length === 1);
+  await waitUntil(() => spec.spectatorChat.length === 2);
   await new Promise((r) => setTimeout(r, 30));
 
   // Neither Host player events nor Guest receive spectatorChat while live!
@@ -586,10 +586,11 @@ await runTest('8. Fair Play chat hides spectatorChat from live/reconnecting Play
   const specSnap = host.buildRoomSnapshot('spectator', 0, true);
   assert.equal(specSnap.sessionToken, undefined);
 
-  // Match ends -> SPECTATOR_CHAT_UNLOCK delivers Spectator Lounge backlog to Players!
+  // Match ends -> SPECTATOR_CHAT_UNLOCK delivers Spectator backlog chronologically to Players!
   host.resignHost();
-  await waitUntil(() => guestReloaded.matchEnded && guestReloaded.spectatorChat.length === 1);
-  assert.equal(guestReloaded.spectatorChat[0].text, 'Engine says +1.8 in column 4');
+  await waitUntil(() => guestReloaded.matchEnded && guestReloaded.spectatorChat.length === 2);
+  assert.equal(guestReloaded.spectatorChat[0].text, 'Play column 4!');
+  assert.equal(guestReloaded.spectatorChat[1].text, 'Engine says +1.8 in column 4');
 
   // Rematch starts -> spectatorChat clears and re-locks immediately!
   host.offerRematchFromHost(false);
@@ -1597,6 +1598,321 @@ await runTest('19. Go ruleset sync, non-string/bait-and-switch hardening, 520-pl
   const encodedResync = Online.encodeFrame(flatResync);
   assert.ok(encodedResync.byteLength <= Online.MAX_FRAME_BYTES + 4);
   await go19Host.close();
+});
+
+// -----------------------------------------------------------------------------
+// 20. Rematch Crossing (Same & Conflicting), Counter-Offer, Update & Cancel
+// -----------------------------------------------------------------------------
+await runTest('20. Rematch crossing (same/different sides), counter-offers, offer update & cancel', async () => {
+  const transport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+  const hBoard = makeFakeBoardDriver('othello');
+  const gBoard = makeFakeBoardDriver('othello');
+  const hostEv = [];
+  const guestEv = [];
+
+  const host = new Online.MatchRoomHost({
+    transport, gameId: 'othello', R: 8, C: 8, boardDriver: hBoard,
+    hostName: 'Alice', hostSeat: 1, policy: 'fair', onEvent: (e) => hostEv.push(e),
+  });
+  const info = await host.start();
+  const guest = new Online.MatchPeerClient({
+    transport, ticket: Online.decodeTicket(info.ticket).ticket, role: 'player',
+    displayName: 'Bob', boardDriver: gBoard, onEvent: (e) => guestEv.push(e),
+  });
+  await guest.connect();
+  await waitUntil(() => host.guestPeer !== null);
+
+  // End Game 1 by resignation
+  host.resignHost();
+  await waitUntil(() => host.matchEnded && guest.matchEnded);
+
+  // 1) Duplicate own offer is idempotent; switching own offer updates opponent in-place
+  assert.equal(host.offerRematchFromHost(false).outcome, 'offered');
+  assert.equal(host.offerRematchFromHost(false).outcome, 'duplicate');
+  await waitUntil(() => guestEv.some((e) => e.type === 'REMATCH_OFFER' && e.swapSides === false));
+  assert.equal(host.offerRematchFromHost(true).outcome, 'updated');
+  await waitUntil(() => guestEv.some((e) => e.type === 'REMATCH_OFFER' && e.swapSides === true && e.updated === true));
+
+  // 2) Host cancels own pending rematch offer -> REMATCH_CANCELLED delivered to Guest
+  assert.equal(host.cancelRematchFromHost(), true);
+  assert.equal(host.pendingRematch[1], null);
+  await waitUntil(() => guestEv.some((e) => e.type === 'REMATCH_CANCELLED' && e.bySeat === 1));
+
+  // 3) Guest offers Same Sides, then cancels -> Host clears pendingRematch[2] & receives REMATCH_CANCELLED
+  guest.sendRematchOffer(false);
+  await waitUntil(() => host.pendingRematch[2]?.swapSides === false);
+  guest.sendRematchCancel();
+  await waitUntil(() => host.pendingRematch[2] === null && hostEv.some((e) => e.type === 'REMATCH_CANCELLED' && e.bySeat === 2));
+
+  // 4) Conflicting crossing (Host already offered Same Sides, Guest sends Swap Sides) -> Host takes precedence
+  hostEv.length = 0;
+  guestEv.length = 0;
+  assert.equal(host.offerRematchFromHost(false).outcome, 'offered');
+  await waitUntil(() => guestEv.some((e) => e.type === 'REMATCH_OFFER' && e.swapSides === false));
+  guest.sendRematchOffer(true);
+  await waitUntil(() => guestEv.some((e) => e.type === 'REMATCH_OFFER' && e.swapSides === false && e.superseded === true));
+  assert.equal(host.matchId, 1, 'Conflicting crossing must not auto-start');
+  assert.equal(host.pendingRematch[1]?.swapSides, false);
+  assert.equal(host.pendingRematch[2], null);
+
+  // 5) Deliberate Guest counter-offer (REMATCH_RESPONSE(false, counter:true) + REMATCH_OFFER(true))
+  hostEv.length = 0;
+  guest.sendRematchResponse(false, { counter: true });
+  guest.sendRematchOffer(true);
+  await waitUntil(() => host.pendingRematch[2]?.swapSides === true && host.pendingRematch[1] === null);
+  assert.ok(hostEv.some((e) => e.type === 'REMATCH_RESPONSE' && e.accept === false && e.counter === true));
+  assert.ok(hostEv.some((e) => e.type === 'REMATCH_OFFER' && e.bySeat === 2 && e.swapSides === true));
+
+  // 6) Host accepts matching Swap Sides via offerRematchFromHost(true) -> starts Game 2 immediately & swaps seats!
+  const startRes = host.offerRematchFromHost(true);
+  assert.equal(startRes.outcome, 'started');
+  await waitUntil(() => host.matchId === 2 && guest.matchId === 2 && !host.matchEnded && !guest.matchEnded);
+  assert.equal(host.hostSeat, 2, 'Host swapped to Seat 2');
+  assert.equal(guest.assignedSeat, 1, 'Guest swapped to Seat 1');
+
+  // End Game 2 -> Crossing identical Same Sides offers auto-start Game 3 keeping swapped seats!
+  guest.sendResign();
+  await waitUntil(() => host.matchEnded && guest.matchEnded);
+  guest.sendRematchOffer(false);
+  await waitUntil(() => host.pendingRematch[1]?.swapSides === false);
+  assert.equal(host.offerRematchFromHost(false).outcome, 'started');
+  await waitUntil(() => host.matchId === 3 && guest.matchId === 3 && !host.matchEnded && !guest.matchEnded);
+  assert.equal(host.hostSeat, 2, 'Same Sides rematch preserved Host at Seat 2');
+  assert.equal(guest.assignedSeat, 1, 'Same Sides rematch preserved Guest at Seat 1');
+
+  await guest.close();
+  await host.close();
+});
+
+// -----------------------------------------------------------------------------
+// 21. Graceful PEER_LEAVE / ROOM_CLOSED, Rematch Guard & Nearest Relay Estimate
+// -----------------------------------------------------------------------------
+await runTest('21. Graceful PEER_LEAVE & ROOM_CLOSED notify peers, block futile rematch, and relay estimator covers all 4 regions', async () => {
+  // Verify deterministic zero-network nearest n0 relay estimation across all 4 global regions
+  assert.equal(Online.estimateNearestN0Relay({ timeZone: 'America/New_York', offsetMinutes: 300 }).id, 'use1-1');
+  assert.equal(Online.estimateNearestN0Relay({ timeZone: 'America/Los_Angeles', offsetMinutes: 480 }).id, 'usw1-1');
+  assert.equal(Online.estimateNearestN0Relay({ timeZone: 'Europe/Berlin', offsetMinutes: -60 }).id, 'euc1-1');
+  assert.equal(Online.estimateNearestN0Relay({ timeZone: 'Asia/Tokyo', offsetMinutes: -540 }).id, 'aps1-1');
+
+  const transport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+  const hBoard = makeFakeBoardDriver('othello');
+  const gBoard = makeFakeBoardDriver('othello');
+  const sBoard = makeFakeBoardDriver('othello');
+  const hostEv = [];
+  const specEv = [];
+
+  const host = new Online.MatchRoomHost({
+    transport, gameId: 'othello', R: 8, C: 8, boardDriver: hBoard,
+    hostName: 'Alice', hostSeat: 1, policy: 'fair', onEvent: (e) => hostEv.push(e),
+  });
+  const info = await host.start();
+  const ticketObj = Online.decodeTicket(info.ticket).ticket;
+
+  const guest = new Online.MatchPeerClient({
+    transport, ticket: ticketObj, role: 'player', displayName: 'Bob', boardDriver: gBoard,
+  });
+  const spec = new Online.MatchPeerClient({
+    transport, ticket: ticketObj, role: 'spectator', displayName: 'Carol', boardDriver: sBoard,
+    onEvent: (e) => specEv.push(e),
+  });
+  await guest.connect();
+  await spec.connect();
+  await waitUntil(() => host.guestPeer !== null && host.spectators.size === 1);
+
+  // Match ends; Guest leaves gracefully via PEER_LEAVE -> Host & Spectator receive PEER_LEFT
+  host.resignHost();
+  await waitUntil(() => host.matchEnded && guest.matchEnded);
+  await guest.leaveGracefully();
+  await waitUntil(() => hostEv.some((e) => e.type === 'PEER_LEFT' && e.name === 'Bob'));
+  await waitUntil(() => specEv.some((e) => e.type === 'PEER_LEFT' && e.name === 'Bob'));
+  assert.equal(host.guestLeftPermanently, true);
+  assert.equal(host.buildSeatsDescriptor()[2].left, true);
+
+  // Host attempting rematch after Guest left MUST return opponent_unavailable (never hang waiting!)
+  const rmAfterLeave = host.offerRematchFromHost(false);
+  assert.equal(rmAfterLeave.outcome, 'opponent_unavailable');
+  assert.equal(rmAfterLeave.permanent, true);
+
+  // Now test Host graceful close (ROOM_CLOSED) -> Guest & Spectator receive ROOM_CLOSED & halt autoReconnect!
+  const hBoard2 = makeFakeBoardDriver('othello');
+  const gBoard2 = makeFakeBoardDriver('othello');
+  const guest2Ev = [];
+  const spec2Ev = [];
+  const host2 = new Online.MatchRoomHost({
+    transport, gameId: 'othello', R: 8, C: 8, boardDriver: hBoard2,
+    hostName: 'Alice', hostSeat: 1, policy: 'fair',
+  });
+  const info2 = await host2.start();
+  const ticket2 = Online.decodeTicket(info2.ticket).ticket;
+  const guest2 = new Online.MatchPeerClient({
+    transport, ticket: ticket2, role: 'player', displayName: 'Bob', boardDriver: gBoard2,
+    onEvent: (e) => guest2Ev.push(e),
+  });
+  const spec2 = new Online.MatchPeerClient({
+    transport, ticket: ticket2, role: 'spectator', displayName: 'Carol', boardDriver: makeFakeBoardDriver('othello'),
+    onEvent: (e) => spec2Ev.push(e),
+  });
+  await guest2.connect();
+  await spec2.connect();
+  await waitUntil(() => host2.guestPeer !== null && host2.spectators.size === 1);
+
+  await host2.closeGracefully();
+  await waitUntil(() => guest2Ev.some((e) => e.type === 'ROOM_CLOSED' && e.hostName === 'Alice'));
+  await waitUntil(() => spec2Ev.some((e) => e.type === 'ROOM_CLOSED' && e.hostName === 'Alice'));
+  assert.equal(guest2.roomClosedByHost, true);
+  assert.equal(guest2.autoReconnect, false, 'ROOM_CLOSED must disable auto-reconnect storm');
+  assert.equal(guest2._reconnectTimer, null);
+  assert.equal(spec2.roomClosedByHost, true);
+  assert.equal(spec2.autoReconnect, false);
+
+  await spec.close();
+  await host.close();
+  await guest2.close();
+  await spec2.close();
+});
+
+// -----------------------------------------------------------------------------
+// 22. AI Start Match Gate (MATCH_START) & Pre-Join PROBE / ROOM_STATUS
+// -----------------------------------------------------------------------------
+await runTest('22. AI rooms wait for Host startMatchFromHost(), and read-only PROBE reports roomFull without leaking secrets', async () => {
+  const transport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+  const hBoard = makeFakeBoardDriver('connect4');
+  const gBoard = makeFakeBoardDriver('connect4');
+  const sBoard = makeFakeBoardDriver('connect4');
+  const guestEv = [];
+  const specEv = [];
+
+  const host = new Online.MatchRoomHost({
+    transport, gameId: 'connect4', R: 6, C: 7, boardDriver: hBoard,
+    hostName: 'BotHost', hostSeat: 1, hostSeatType: 'builtin_ai', policy: 'fair',
+    clockCfg: { baseMs: 180000, incMs: 2000 },
+  });
+  const info = await host.start();
+  const ticketObj = Online.decodeTicket(info.ticket).ticket;
+
+  // 1) Read-only PROBE before opponent joins -> roomFull: false, zero state mutation
+  const stBefore = await Online.probeRoomStatus(transport, ticketObj);
+  assert.ok(stBefore && stBefore.type === 'ROOM_STATUS');
+  assert.equal(stBefore.roomFull, false);
+  assert.equal(stBefore.allowSpectators, true);
+  assert.equal(stBefore.spectatorCount, 0);
+  assert.equal(stBefore.sessionToken, undefined, 'PROBE must never leak sessionToken');
+  assert.equal(host.guestPeer, null);
+  assert.equal(host.spectators.size, 0);
+
+  // 2) Guest joins AI Host room -> matchStarted stays false (waits for Host to invite spectators & click Start Match!)
+  const guest = new Online.MatchPeerClient({
+    transport, ticket: ticketObj, role: 'player', seatType: 'builtin_ai', displayName: 'BotGuest',
+    boardDriver: gBoard, onEvent: (e) => guestEv.push(e),
+  });
+  await guest.connect();
+  await waitUntil(() => host.guestPeer !== null);
+  assert.equal(host.matchStarted, false, 'AI room must wait for Host Start Match');
+  assert.equal(guest.matchStarted, false, 'Guest snapshot must reflect matchStarted=false');
+  assert.equal(host._ply0AbortTimer, null, '30s ply-0 abort timer must NOT tick while waiting for Host to start');
+
+  // Moves before Start Match are cleanly blocked
+  assert.equal(host.submitHostMove(3).reason, 'MATCH_NOT_STARTED');
+  assert.equal(guest.submitLocalMove(3).reason, 'MATCH_NOT_STARTED');
+
+  // 3) Read-only PROBE after opponent joined -> roomFull: true with live player names
+  const stFull = await Online.probeRoomStatus(transport, ticketObj);
+  assert.ok(stFull && stFull.type === 'ROOM_STATUS');
+  assert.equal(stFull.roomFull, true);
+  assert.equal(stFull.matchStarted, false);
+  assert.equal(stFull.seats[1].name, 'BotHost');
+  assert.equal(stFull.seats[2].name, 'BotGuest');
+  assert.equal(stFull.sessionToken, undefined);
+
+  // 4) Spectator joins while waiting to start, then Host clicks Start Match -> MATCH_START unlocks moves & timers!
+  const spec = new Online.MatchPeerClient({
+    transport, ticket: ticketObj, role: 'spectator', displayName: 'Watcher',
+    boardDriver: sBoard, onEvent: (e) => specEv.push(e),
+  });
+  await spec.connect();
+  await waitUntil(() => host.spectators.size === 1);
+  assert.equal(spec.matchStarted, false);
+
+  assert.equal(host.startMatchFromHost().ok, true);
+  assert.equal(host.matchStarted, true);
+  assert.notEqual(host._ply0AbortTimer, null, 'Timed ply-0 abort timer arms once Host starts the match');
+  await waitUntil(() => guest.matchStarted === true && spec.matchStarted === true);
+  assert.ok(guestEv.some((e) => e.type === 'MATCH_START'));
+  assert.ok(specEv.some((e) => e.type === 'MATCH_START'));
+
+  // Now Host AI and Guest AI can play in lockstep!
+  assert.equal(host.submitHostMove(3).ok, true);
+  await waitUntil(() => gBoard.getMoveHistory().length === 1 && sBoard.getMoveHistory().length === 1);
+  assert.equal(guest.submitLocalMove(4).ok, true);
+  await waitUntil(() => hBoard.getMoveHistory().length === 2 && sBoard.getMoveHistory().length === 2);
+
+  await spec.close();
+  await guest.close();
+  await host.close();
+});
+
+// -----------------------------------------------------------------------------
+// 23. Host-Configurable Spectator Cap (1..100) & Ticket Validation
+// -----------------------------------------------------------------------------
+await runTest('23. Host-configurable spectator cap up to 100 round-trips in tickets and enforces SPECTATOR_CAP', async () => {
+  const transport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+  assert.equal(Online.MAX_SPECTATORS_LIMIT, 100);
+
+  // Ticket round-trip with sc: 100 and clamping above 100
+  const tk100 = Online.encodeTicket({
+    g: 'othello',
+    id: 'a'.repeat(64),
+    r: Online.OFFICIAL_N0_RELAYS[0].url,
+    host: 'Host',
+    maxSpectators: 100,
+  });
+  const dec100 = Online.decodeTicket(tk100);
+  assert.equal(dec100.ok, true);
+  assert.equal(dec100.ticket.maxSpectators, 100);
+
+  // Tampered ticket with sc: 101 or sc: 0 MUST be rejected
+  const badPayload101 = Buffer.from(JSON.stringify({
+    v: 1, g: 'othello', id: 'a'.repeat(64), r: Online.OFFICIAL_N0_RELAYS[0].url, pol: 'fair', spec: 1, sc: 101,
+  })).toString('base64url');
+  assert.equal(Online.decodeTicket('bp1_' + badPayload101).ok, false);
+  const badPayload0 = Buffer.from(JSON.stringify({
+    v: 1, g: 'othello', id: 'a'.repeat(64), r: Online.OFFICIAL_N0_RELAYS[0].url, pol: 'fair', spec: 1, sc: 0,
+  })).toString('base64url');
+  assert.equal(Online.decodeTicket('bp1_' + badPayload0).ok, false);
+
+  // Host with maxSpectators=2 allows 2 spectators and rejects 3rd with SPECTATOR_CAP; PROBE reports maxSpectators=2
+  const host = new Online.MatchRoomHost({
+    transport, gameId: 'connect4', R: 6, C: 7, boardDriver: makeFakeBoardDriver('connect4'),
+    hostName: 'CapHost', hostSeat: 1, allowSpectators: true, maxSpectators: 2,
+  });
+  const info = await host.start();
+  const ticketObj = Online.decodeTicket(info.ticket).ticket;
+  assert.equal(ticketObj.maxSpectators, 2);
+
+  const s1 = new Online.MatchPeerClient({ transport, ticket: ticketObj, role: 'spectator', boardDriver: makeFakeBoardDriver('connect4'), autoReconnect: false });
+  const s2 = new Online.MatchPeerClient({ transport, ticket: ticketObj, role: 'spectator', boardDriver: makeFakeBoardDriver('connect4'), autoReconnect: false });
+  const s3 = new Online.MatchPeerClient({ transport, ticket: ticketObj, role: 'spectator', boardDriver: makeFakeBoardDriver('connect4'), autoReconnect: false });
+  await s1.connect();
+  await s2.connect();
+  assert.equal(s1.displayName, 'Anonymous', 'Default spectator name should be Anonymous');
+  assert.equal(host.spectators.size, 2);
+  const stFull = await Online.probeRoomStatus(transport, ticketObj);
+  assert.equal(stFull.spectatorCount, 2);
+  assert.equal(stFull.maxSpectators, 2);
+  await assert.rejects(() => s3.connect(), /Spectator lounge full \(2\/2\)/);
+
+  // Host configured with >100 clamps cleanly to 100
+  const host100 = new Online.MatchRoomHost({
+    transport, gameId: 'connect4', R: 6, C: 7, boardDriver: makeFakeBoardDriver('connect4'),
+    hostName: 'BigRoom', hostSeat: 1, allowSpectators: true, maxSpectators: 250,
+  });
+  assert.equal(host100.maxSpectators, 100);
+
+  await s3.close();
+  await s2.close();
+  await s1.close();
+  await host.close();
+  await host100.close();
 });
 
 console.log(`\nAll ${passed} online security, privacy & protocol test suites PASSED.`);

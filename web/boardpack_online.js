@@ -21,6 +21,7 @@
   const MIN_FRAME_BYTES = 2;
   const MAX_TICKET_CHARS = 512;
   const MAX_SPECTATORS = 16;
+  const MAX_SPECTATORS_LIMIT = 100;
   const MAX_SPECTATOR_QUEUE_FRAMES = 64;
   const MAX_SPECTATOR_QUEUE_BYTES = 131072;
   const MAX_PLAYER_QUEUE_FRAMES = 128;
@@ -42,6 +43,9 @@
 
   const STORAGE_ACK_N0_HOST = 'bp_n0_host_ack_v1';
   const STORAGE_ACK_N0_GUEST = 'bp_n0_relay_ack_v1';
+  const STORAGE_LAST_N0_RELAY = 'bp_last_n0_relay_v1';
+  const STORAGE_PLAYER_NAME = 'bp_display_name_v1';
+  const STORAGE_SPECTATOR_NAME = 'bp_spectator_name_v1';
   const SESSION_KEY_PREFIX = 'bp_online_session_v1_';
 
   const ERR_CODES = Object.freeze({
@@ -395,6 +399,32 @@
     return `${minStr} + ${incSec}`;
   }
 
+  function normalizeMaxSpectators(raw, allowSpectators = true) {
+    if (!allowSpectators) return 0;
+    if (raw === undefined || raw === null || raw === '') return MAX_SPECTATORS;
+    const n = typeof raw === 'number' ? raw : Number(raw);
+    if (!Number.isFinite(n)) return MAX_SPECTATORS;
+    const i = Math.trunc(n);
+    if (i < 1) return 1;
+    return Math.min(MAX_SPECTATORS_LIMIT, i);
+  }
+
+  function validateSpectatorCapSpec(raw, allowSpectators = true) {
+    if (!allowSpectators) {
+      if (raw !== undefined && raw !== null && raw !== 0) {
+        return { ok: false, error: 'Spectator cap cannot be set when spectators are disabled.' };
+      }
+      return { ok: true, maxSpectators: 0 };
+    }
+    if (raw === undefined || raw === null) {
+      return { ok: true, maxSpectators: MAX_SPECTATORS };
+    }
+    if (!Number.isInteger(raw) || raw < 1 || raw > MAX_SPECTATORS_LIMIT) {
+      return { ok: false, error: `Invalid spectator cap in ticket (expected 1–${MAX_SPECTATORS_LIMIT}).` };
+    }
+    return { ok: true, maxSpectators: raw };
+  }
+
   function encodeTicket(spec) {
     if (!isPlainObject(spec)) throw new Error('Ticket spec must be an object');
     const g = String(spec.g || '').toLowerCase();
@@ -419,9 +449,14 @@
     };
     if (rv.isOfficialN0 && spec.pk !== 0) payload.pk = 1;
     if (spec.host) payload.host = sanitizeDisplayName(spec.host, 'Host');
+    const allowSpec = !(spec.spec === 0 || spec.allowSpectators === false);
+    const rawCap = spec.sc !== undefined ? spec.sc : spec.maxSpectators;
+    const maxSpec = normalizeMaxSpectators(rawCap, allowSpec);
     payload.pol = pol;
-    if (spec.spec === 0 || spec.allowSpectators === false) payload.spec = 0;
-    else payload.spec = 1;
+    payload.spec = allowSpec ? 1 : 0;
+    if (allowSpec && maxSpec !== MAX_SPECTATORS) {
+      payload.sc = maxSpec;
+    }
     if (spec.ai === 0 || spec.allowAiSeats === false) payload.ai = 0;
     if (cv.clockCfg.baseMs > 0) {
       payload.clk = { baseMs: cv.clockCfg.baseMs, incMs: cv.clockCfg.incMs };
@@ -511,6 +546,11 @@
     if (!goRulesCheck.ok) {
       return { ok: false, error: goRulesCheck.error };
     }
+    const allowSpectators = parsed.spec === 0 ? false : true;
+    const specCapCheck = validateSpectatorCapSpec(parsed.sc, allowSpectators);
+    if (!specCapCheck.ok) {
+      return { ok: false, error: specCapCheck.error };
+    }
 
     // Construct a fresh prototype-clean object with strictly allowlisted keys
     const ticket = {
@@ -527,7 +567,8 @@
       enablePkarr: Boolean(relayCheck.isOfficialN0 && parsed.pk === 1),
       hostName: sanitizeDisplayName(parsed.host, 'Host'),
       policy: parsed.pol === 'open' ? 'open' : 'fair',
-      allowSpectators: parsed.spec === 0 ? false : true,
+      allowSpectators,
+      maxSpectators: specCapCheck.maxSpectators,
       allowAiSeats: parsed.ai === 0 ? false : true,
       clockCfg: clkCheck.clockCfg,
       goRules: goRulesCheck.goRules,
@@ -1002,13 +1043,12 @@
       let channel = 'match';
       if (this.policy === 'fair') {
         if (peerMeta.role === 'spectator') {
-          if (!matchEnded && rawChannel === 'match') {
-            return { ok: false, code: 'CHAT_FORBIDDEN', error: 'Spectators cannot post in Match Chat during a live Fair Play match.' };
-          }
-          channel = matchEnded && rawChannel === 'match' ? 'match' : 'spectator';
+          // Unified chat with strict Fair Play isolation: live spectator messages are
+          // always routed to the isolated spectator buffer (never leaked to players)
+          // and unlock chronologically at game over; post-game messages join match chat.
+          channel = matchEnded ? 'match' : 'spectator';
         } else {
-          // Live Fair Play player can only post in match channel until game over
-          channel = (matchEnded && rawChannel === 'spectator') ? 'spectator' : 'match';
+          channel = 'match';
         }
       } else {
         channel = 'match';
@@ -1018,7 +1058,7 @@
         id: this._nextMsgId++,
         matchId,
         channel,
-        from: sanitizeDisplayName(peerMeta.name, peerMeta.role === 'spectator' ? 'Spectator' : 'Player'),
+        from: sanitizeDisplayName(peerMeta.name, peerMeta.role === 'spectator' ? 'Anonymous' : 'Player'),
         role: peerMeta.role === 'spectator' ? 'spectator' : 'player',
         seat: peerMeta.seat || 0,
         text,
@@ -1796,6 +1836,36 @@
       this._queuedBytes = 0;
       this._pumping = false;
       this._closed = false;
+      this._flushWaiters = [];
+    }
+
+    _resolveFlushWaiters() {
+      if (this._flushWaiters.length === 0) return;
+      const waiters = this._flushWaiters.splice(0, this._flushWaiters.length);
+      for (const fn of waiters) {
+        try { fn(); } catch (_) {}
+      }
+    }
+
+    flush(timeoutMs = 80) {
+      if (this._closed || (!this._pumping && this._queue.length === 0)) {
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          const idx = this._flushWaiters.indexOf(finish);
+          if (idx >= 0) this._flushWaiters.splice(idx, 1);
+          finish();
+        }, Math.max(10, timeoutMs | 0));
+        this._flushWaiters.push(finish);
+      });
     }
 
     hasTag(tag) {
@@ -1836,6 +1906,7 @@
       this._queue.length = 0;
       this._tagCounts.clear();
       this._queuedBytes = 0;
+      this._resolveFlushWaiters();
     }
 
     async _pump() {
@@ -1859,6 +1930,9 @@
         this._queuedBytes = 0;
       } finally {
         this._pumping = false;
+        if (this._closed || this._queue.length === 0) {
+          this._resolveFlushWaiters();
+        }
       }
     }
   }
@@ -1883,6 +1957,7 @@
       this.hostSeatType = cfg.hostSeatType || 'human';
       this.policy = cfg.policy === 'open' ? 'open' : 'fair';
       this.allowSpectators = cfg.allowSpectators !== false; // ON by default across all modes
+      this.maxSpectators = normalizeMaxSpectators(cfg.maxSpectators, this.allowSpectators);
       this.allowAiSeats = cfg.allowAiSeats !== false;
       this.clockCfg = validateClockSpec(cfg.clockCfg).clockCfg;
       this.goRules = normalizeGoRules(cfg.goRules, this.gameId);
@@ -1892,6 +1967,7 @@
 
       this.matchId = cfg.matchId || 1;
       this.stateEpoch = cfg.stateEpoch || 0;
+      this.matchStarted = cfg.matchStarted !== undefined ? Boolean(cfg.matchStarted) : (this.hostSeatType === 'human');
       this.matchEnded = Boolean(cfg.matchEnded);
       this.endInfo = cfg.endInfo || null;
 
@@ -1909,6 +1985,7 @@
       this.guestEndpointId = cfg.guestEndpointId || null;
       this.guestProfile = cfg.guestProfile || null; // { name, seatType }
       this.guestPeer = null; // { conn, stream, out, connSeq }
+      this.guestLeftPermanently = false;
       this._connSeq = 0;
 
       this.spectators = new Map(); // specId -> { id, name, conn, stream, out }
@@ -1962,6 +2039,7 @@
         host: this.hostName,
         pol: this.policy,
         spec: this.allowSpectators ? 1 : 0,
+        sc: this.maxSpectators,
         ai: this.allowAiSeats ? 1 : 0,
         clk: this.clockCfg,
         gr: this.goRules,
@@ -1989,9 +2067,18 @@
       if (typeof saved.enablePkarr === 'boolean') {
         this.enablePkarr = saved.enablePkarr;
       }
+      if (typeof saved.maxSpectators === 'number') {
+        this.maxSpectators = normalizeMaxSpectators(saved.maxSpectators, this.allowSpectators);
+      }
       this.guestSessionToken = saved.guestSessionToken || null;
       this.guestEndpointId = saved.guestEndpointId || null;
       this.guestProfile = saved.guestProfile || null;
+      const restoredPly = this.boardDriver.getMoveHistory().length;
+      if (typeof saved.matchStarted === 'boolean') {
+        this.matchStarted = restoredPly > 0 ? true : saved.matchStarted;
+      } else {
+        this.matchStarted = Boolean(restoredPly > 0 || (this.guestProfile && this.hostSeatType === 'human' && this.guestProfile.seatType === 'human'));
+      }
       if (saved.clocksSnap) {
         this.clocks.loadFromWireSnapshot(saved.clocksSnap);
         if (saved.clockAuthority) {
@@ -2026,11 +2113,13 @@
         hostSeatType: this.hostSeatType,
         policy: this.policy,
         allowSpectators: this.allowSpectators,
+        maxSpectators: this.maxSpectators,
         allowAiSeats: this.allowAiSeats,
         clockCfg: this.clockCfg,
         goRules: this.goRules,
         matchId: this.matchId,
         stateEpoch: this.stateEpoch,
+        matchStarted: Boolean(this.matchStarted),
         matchEnded: this.matchEnded,
         endInfo: this.endInfo,
         guestSessionToken: this.guestSessionToken,
@@ -2067,6 +2156,7 @@
             seatType: effGuestProfile.seatType,
             badge: badgeForSeatType(effGuestProfile.seatType),
             connected: effGuestConnected,
+            left: Boolean(this.guestLeftPermanently && !effGuestConnected),
           }
         : {
             seat: this.guestSeat,
@@ -2074,6 +2164,7 @@
             seatType: 'human',
             badge: '',
             connected: false,
+            left: false,
           };
       return this.hostSeat === 1 ? { 1: hostDesc, 2: guestDesc } : { 1: guestDesc, 2: hostDesc };
     }
@@ -2088,6 +2179,9 @@
       const sessToken = overrides && overrides.sessionToken !== undefined
         ? overrides.sessionToken
         : this.guestSessionToken;
+      const effMatchStarted = overrides && overrides.matchStarted !== undefined
+        ? Boolean(overrides.matchStarted)
+        : Boolean(this.matchStarted);
       const snap = {
         type: 'ROOM_SNAPSHOT',
         proto: PROTO_VERSION,
@@ -2100,6 +2194,7 @@
         assignedSeat,
         policy: this.policy,
         allowSpectators: this.allowSpectators,
+        maxSpectators: this.maxSpectators,
         allowAiSeats: this.allowAiSeats,
         spectatorCount: specCount,
         clockCfg: this.clockCfg,
@@ -2110,6 +2205,7 @@
         moveHistory: hist.map((h) => ({ moveId: h.moveId, side: h.side, notation: h.notation })),
         stateHash: this.boardDriver.getStateHash(),
         clocks: this.clocks.snapshot(),
+        matchStarted: effMatchStarted,
         matchEnded: this.matchEnded,
         endInfo: this.endInfo,
         matchChat: chatSnap.matchChat,
@@ -2161,6 +2257,15 @@
           clearTimeout(helloTimer);
         }
 
+        if (hello.type === 'PROBE' && hello.proto === PROTO_VERSION) {
+          if (hello.gameId !== this.gameId || hello.R !== this.R || hello.C !== this.C) {
+            await this._sendFatalAndClose(conn, stream, 'GAME_MISMATCH', `Room is running ${this.gameId} (${this.R}x${this.C}).`, ERR_CODES.SCHEMA_INVALID);
+            return;
+          }
+          await this._handleProbe(conn, stream);
+          return;
+        }
+
         if (hello.type !== 'HELLO' || hello.proto !== PROTO_VERSION) {
           await this._sendFatalAndClose(conn, stream, 'BAD_HELLO', 'Expected HELLO v1 frame.', ERR_CODES.SCHEMA_INVALID);
           return;
@@ -2188,11 +2293,39 @@
       }
     }
 
+    async _handleProbe(conn, stream) {
+      try {
+        const statusFrame = encodeFrame({
+          type: 'ROOM_STATUS',
+          proto: PROTO_VERSION,
+          roomId: this.roomId,
+          gameId: this.gameId,
+          roomFull: Boolean(this.guestSessionToken),
+          allowSpectators: this.allowSpectators,
+          spectatorCount: this.spectators.size,
+          maxSpectators: this.maxSpectators,
+          matchStarted: Boolean(this.matchStarted),
+          matchEnded: Boolean(this.matchEnded),
+          seats: this.buildSeatsDescriptor(),
+        });
+        await stream.writeAll(statusFrame);
+        try { stream.finish(); } catch (_) {}
+        if (!(this.transport instanceof MockBroadcastTransport)) {
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      } catch (_) {}
+      try { stream.destroy(); } catch (_) {}
+      try { conn.close(0, 'probe_done'); } catch (_) {}
+    }
+
     async _sendFatalAndClose(conn, stream, code, message, closeCode) {
       try {
         const frame = encodeFrame({ type: 'ERROR', code, message, fatal: true });
         await stream.writeAll(frame);
         stream.finish();
+        if (!(this.transport instanceof MockBroadcastTransport)) {
+          await new Promise((r) => setTimeout(r, 150));
+        }
       } catch (_) {}
       try { stream.destroy(); } catch (_) {}
       try { conn.close(closeCode, code); } catch (_) {}
@@ -2203,12 +2336,12 @@
         await this._sendFatalAndClose(conn, stream, 'SPECTATORS_DISABLED', 'Host disabled spectators for this room.', ERR_CODES.ROOM_CLOSED);
         return;
       }
-      if (this.spectators.size >= MAX_SPECTATORS) {
-        await this._sendFatalAndClose(conn, stream, 'SPECTATOR_CAP', `Spectator lounge full (${MAX_SPECTATORS}/${MAX_SPECTATORS}).`, ERR_CODES.ROOM_CLOSED);
+      if (this.spectators.size >= this.maxSpectators) {
+        await this._sendFatalAndClose(conn, stream, 'SPECTATOR_CAP', `Spectator lounge full (${this.maxSpectators}/${this.maxSpectators}).`, ERR_CODES.ROOM_CLOSED);
         return;
       }
 
-      const name = sanitizeDisplayName(hello.name, `Spectator ${this._nextSpecId}`);
+      const name = sanitizeDisplayName(hello.name, 'Anonymous');
       const snap = this.buildRoomSnapshot('spectator', 0, false, {
         spectatorCount: this.spectators.size + 1,
       });
@@ -2254,10 +2387,13 @@
       }
     }
 
-    _disconnectGuestPeer(seq, appCode, reason) {
+    _disconnectGuestPeer(seq, appCode, reason, opts = null) {
       if (!this.guestPeer || this.guestPeer.connSeq !== seq) return;
       const gp = this.guestPeer;
       this.guestPeer = null;
+      if (this.matchEnded || opts?.clearRematch) {
+        this.pendingRematch = { 1: null, 2: null };
+      }
       gp.out.close();
       try { gp.stream.destroy(); } catch (_) {}
       try {
@@ -2265,7 +2401,13 @@
       } catch (_) {}
       if (!this.closed) {
         this._broadcastRoomMeta();
-        this.onEvent({ type: 'GUEST_DISCONNECTED', seats: this.buildSeatsDescriptor() });
+        if (!opts?.silent) {
+          this.onEvent({
+            type: 'GUEST_DISCONNECTED',
+            seats: this.buildSeatsDescriptor(),
+            permanent: Boolean(this.guestLeftPermanently),
+          });
+        }
       }
     }
 
@@ -2317,11 +2459,17 @@
         };
       }
 
+      const plyNow = this.boardDriver.getMoveHistory().length;
+      const nextMatchStarted = !isReconnecting
+        ? (this.hostSeatType === 'human' && nextProfile.seatType === 'human')
+        : (plyNow > 0 ? true : Boolean(this.matchStarted));
+
       // Build and pre-encode initial snapshot BEFORE mutating host seat state or evicting oldPeer
       const snap = this.buildRoomSnapshot('player', this.guestSeat, true, {
         sessionToken: nextToken,
         guestProfile: nextProfile,
         guestConnected: true,
+        matchStarted: nextMatchStarted,
       });
       const snapFrame = encodeFrame(snap);
 
@@ -2337,6 +2485,8 @@
       this.guestSessionToken = nextToken;
       this.guestEndpointId = nextEndpointId;
       this.guestProfile = nextProfile;
+      this.guestLeftPermanently = false;
+      this.matchStarted = nextMatchStarted;
 
       const mySeq = ++this._connSeq;
       const out = new OutboundStreamQueue(stream, {
@@ -2356,10 +2506,15 @@
       this.onEvent({
         type: isReconnecting ? 'GUEST_RECONNECTED' : 'GUEST_JOINED',
         seats: this.buildSeatsDescriptor(),
+        matchStarted: this.matchStarted,
       });
 
-      conn.onClosed().then(() => {
-        this._disconnectGuestPeer(mySeq, 0, 'closed');
+      conn.onClosed().then((reasonStr) => {
+        if (String(reasonStr || '').includes('ERR_PEER_LEFT') && !this.guestLeftPermanently) {
+          this._handleGuestPeerLeft(mySeq);
+        } else {
+          this._disconnectGuestPeer(mySeq, 0, 'closed');
+        }
       });
 
       this._readPeerLoop('player', peer).then(
@@ -2453,8 +2608,16 @@
           break;
         case 'REMATCH_RESPONSE':
           if (msg.matchId === this.matchId && typeof msg.accept === 'boolean') {
-            this._processRematchResponse(this.guestSeat, msg.accept);
+            this._processRematchResponse(this.guestSeat, msg.accept, Boolean(msg.counter));
           }
+          break;
+        case 'REMATCH_CANCEL':
+          if (msg.matchId === this.matchId) {
+            this._processRematchCancel(this.guestSeat);
+          }
+          break;
+        case 'PEER_LEAVE':
+          this._handleGuestPeerLeft(peer.connSeq);
           break;
         case 'CHAT':
           this.sendChatFromSeat(
@@ -2473,7 +2636,45 @@
       }
     }
 
+    _handleGuestPeerLeft(connSeq) {
+      if (!this.guestPeer || this.guestPeer.connSeq !== connSeq) return;
+      this.guestLeftPermanently = true;
+      this.pendingRematch = { 1: null, 2: null };
+      if (this.pendingTakeback) { clearTimeout(this.pendingTakeback.timer); this.pendingTakeback = null; }
+      if (this.pendingDraw) { clearTimeout(this.pendingDraw.timer); this.pendingDraw = null; }
+      const leftFrame = {
+        type: 'PEER_LEFT',
+        matchId: this.matchId,
+        seat: this.guestSeat,
+        name: this.guestProfile?.name || 'Opponent',
+        reason: 'left',
+      };
+      for (const [, sp] of this.spectators) sp.out.enqueue(leftFrame);
+      this._disconnectGuestPeer(connSeq, 0, 'peer_leave', { silent: true, clearRematch: true });
+      this.onEvent(leftFrame);
+    }
+
     // Host local actions
+    startMatchFromHost() {
+      if (this.closed || this.matchEnded || !this.guestProfile || this.guestLeftPermanently || this.matchStarted) {
+        return { ok: false, reason: this.matchStarted ? 'ALREADY_STARTED' : 'CANNOT_START' };
+      }
+      this.matchStarted = true;
+      const startFrame = {
+        type: 'MATCH_START',
+        matchId: this.matchId,
+        stateEpoch: this.stateEpoch,
+        seats: this.buildSeatsDescriptor(),
+        clocks: this.clocks.snapshot(),
+      };
+      if (this.guestPeer) this.guestPeer.out.enqueue(startFrame);
+      for (const [, sp] of this.spectators) sp.out.enqueue(startFrame);
+      this.onEvent(startFrame);
+      this._rescheduleTimers();
+      this._emitPersist();
+      return { ok: true };
+    }
+
     submitHostMove(moveId) {
       return this._processMoveFromSeat(
         this.hostSeat,
@@ -2509,11 +2710,15 @@
     }
 
     offerRematchFromHost(swapSides = false) {
-      this._processRematchOffer(this.hostSeat, Boolean(swapSides));
+      return this._processRematchOffer(this.hostSeat, Boolean(swapSides));
     }
 
-    respondRematchFromHost(accept) {
-      this._processRematchResponse(this.hostSeat, Boolean(accept));
+    respondRematchFromHost(accept, isCounter = false) {
+      return this._processRematchResponse(this.hostSeat, Boolean(accept), Boolean(isCounter));
+    }
+
+    cancelRematchFromHost() {
+      return this._processRematchCancel(this.hostSeat);
     }
 
     sendChatFromHost(channel, text) {
@@ -2571,6 +2776,24 @@
 
       const curHist = this.boardDriver.getMoveHistory();
       const curPly = curHist.length;
+      if (!this.matchStarted && curPly === 0) {
+        if (seat === this.hostSeat && this.hostSeatType === 'human') {
+          this.matchStarted = true;
+        } else {
+          if (remotePeer) {
+            remotePeer.out.enqueue({
+              type: 'MOVE_NACK',
+              reason: 'MATCH_NOT_STARTED',
+              matchId: this.matchId,
+              stateEpoch: this.stateEpoch,
+              expectedPly: curPly,
+              stateHash: this.boardDriver.getStateHash(),
+              clocks: this.clocks.snapshot(),
+            });
+          }
+          return { ok: false, reason: 'MATCH_NOT_STARTED' };
+        }
+      }
       const nextPly = curPly + 1;
       const stBefore = this.boardDriver.getState();
 
@@ -3062,24 +3285,29 @@
     }
 
     _processRematchOffer(bySeat, swapSides) {
-      if (!this.matchEnded || !this.guestProfile) return;
+      if (!this.matchEnded || !this.guestProfile) return { outcome: 'noop' };
+      if (!this.guestPeer || this.guestLeftPermanently) {
+        return { outcome: 'opponent_unavailable', permanent: Boolean(this.guestLeftPermanently) };
+      }
+      const sw = Boolean(swapSides);
       const oppSeat = 3 - bySeat;
+      const ownOffer = this.pendingRematch[bySeat];
       const oppOffer = this.pendingRematch[oppSeat];
 
       if (oppOffer) {
-        if (oppOffer.swapSides === swapSides) {
+        if (oppOffer.swapSides === sw) {
           // Crossing identical rematch offers -> start immediately!
-          this._startRematch(swapSides);
-          return;
+          this._startRematch(sw);
+          return { outcome: 'started', swapSides: sw };
         }
         // Crossing conflicting swapSides -> Host's offer takes deterministic precedence!
         if (bySeat === this.hostSeat) {
           this.pendingRematch[oppSeat] = null;
-          this.pendingRematch[this.hostSeat] = { swapSides };
-          const frame = { type: 'REMATCH_OFFER', matchId: this.matchId, bySeat: this.hostSeat, swapSides, superseded: true };
+          this.pendingRematch[this.hostSeat] = { swapSides: sw };
+          const frame = { type: 'REMATCH_OFFER', matchId: this.matchId, bySeat: this.hostSeat, swapSides: sw, superseded: true };
           if (this.guestPeer) this.guestPeer.out.enqueue(frame);
-          this.onEvent({ type: 'REMATCH_OFFER_SENT', swapSides });
-          return;
+          this.onEvent({ type: 'REMATCH_OFFER_SENT', matchId: this.matchId, bySeat: this.hostSeat, swapSides: sw, superseded: true });
+          return { outcome: 'superseded_opponent', swapSides: sw };
         } else {
           // Host already offered a different swapSides; re-remind Guest of Host's offer
           if (this.guestPeer) {
@@ -3091,34 +3319,51 @@
               superseded: true,
             });
           }
-          return;
+          return { outcome: 'superseded_by_host', swapSides: oppOffer.swapSides };
         }
       }
 
-      this.pendingRematch[bySeat] = { swapSides };
-      const frame = { type: 'REMATCH_OFFER', matchId: this.matchId, bySeat, swapSides };
+      if (ownOffer && ownOffer.swapSides === sw) {
+        return { outcome: 'duplicate', swapSides: sw };
+      }
+
+      const updated = Boolean(ownOffer);
+      this.pendingRematch[bySeat] = { swapSides: sw };
+      const frame = { type: 'REMATCH_OFFER', matchId: this.matchId, bySeat, swapSides: sw, ...(updated ? { updated: true } : {}) };
       if (bySeat === this.hostSeat) {
         if (this.guestPeer) this.guestPeer.out.enqueue(frame);
+        this.onEvent({ type: 'REMATCH_OFFER_SENT', matchId: this.matchId, bySeat, swapSides: sw, ...(updated ? { updated: true } : {}) });
       } else {
         this.onEvent(frame);
       }
+      return { outcome: updated ? 'updated' : 'offered', swapSides: sw };
     }
 
-    _processRematchResponse(bySeat, accept) {
-      if (!this.matchEnded) return;
+    _processRematchResponse(bySeat, accept, isCounter = false) {
+      if (!this.matchEnded) return false;
       const oppSeat = 3 - bySeat;
       const offer = this.pendingRematch[oppSeat];
-      if (!offer) return;
+      if (!offer) return false;
       this.pendingRematch[1] = null;
       this.pendingRematch[2] = null;
 
       if (!accept) {
-        const dec = { type: 'REMATCH_RESPONSE', matchId: this.matchId, bySeat, accept: false };
+        const dec = { type: 'REMATCH_RESPONSE', matchId: this.matchId, bySeat, accept: false, ...(isCounter ? { counter: true } : {}) };
         if (oppSeat === this.hostSeat) this.onEvent(dec);
         else if (this.guestPeer) this.guestPeer.out.enqueue(dec);
-        return;
+        return true;
       }
       this._startRematch(offer.swapSides);
+      return true;
+    }
+
+    _processRematchCancel(bySeat) {
+      if (!this.matchEnded || !this.pendingRematch[bySeat]) return false;
+      this.pendingRematch[bySeat] = null;
+      const frame = { type: 'REMATCH_CANCELLED', matchId: this.matchId, bySeat };
+      if (this.guestPeer) this.guestPeer.out.enqueue(frame);
+      this.onEvent(frame);
+      return true;
     }
 
     _startRematch(swapSides) {
@@ -3130,6 +3375,7 @@
       }
       this.matchId += 1;
       this.stateEpoch = 0;
+      this.matchStarted = true;
       this.matchEnded = false;
       this.endInfo = null;
       this.clocks.reset();
@@ -3168,6 +3414,8 @@
         type: 'ROOM_META',
         matchId: this.matchId,
         spectatorCount: this.spectators.size,
+        maxSpectators: this.maxSpectators,
+        matchStarted: Boolean(this.matchStarted),
         seats: this.buildSeatsDescriptor(),
       };
       if (this.guestPeer) this.guestPeer.out.enqueue(meta);
@@ -3206,7 +3454,7 @@
     _rescheduleTimers() {
       if (this._flagTimer) { clearTimeout(this._flagTimer); this._flagTimer = null; }
       if (this._ply0AbortTimer) { clearTimeout(this._ply0AbortTimer); this._ply0AbortTimer = null; }
-      if (this.closed || this.matchEnded || !this.guestProfile || !this.clocks.isTimed()) return;
+      if (this.closed || this.matchEnded || !this.guestProfile || !this.matchStarted || !this.clocks.isTimed()) return;
 
       const curPly = this.boardDriver.getMoveHistory().length;
       if (curPly === 0 && !this.clocks.running) {
@@ -3239,21 +3487,58 @@
       }
     }
 
-    async close() {
+    async closeGracefully() {
+      return this.close({ notifyClosed: true });
+    }
+
+    async close(opts = null) {
       if (this.closed) return;
       this.closed = true;
       this._startGen++;
       this._clearTurnTimers();
       if (this.pendingTakeback) { clearTimeout(this.pendingTakeback.timer); this.pendingTakeback = null; }
       if (this.pendingDraw) { clearTimeout(this.pendingDraw.timer); this.pendingDraw = null; }
+      const notifyClosed = Boolean(opts && opts.notifyClosed);
+      const isLiveTransport = !(this.transport instanceof MockBroadcastTransport);
+      let hadPeersToNotify = false;
+      if (notifyClosed) {
+        const closeFrame = {
+          type: 'ROOM_CLOSED',
+          matchId: this.matchId,
+          bySeat: this.hostSeat,
+          hostName: this.hostName,
+          reason: 'host_left',
+        };
+        const flushes = [];
+        if (this.guestPeer) {
+          this.guestPeer.out.enqueue(closeFrame);
+          flushes.push(this.guestPeer.out.flush(80));
+        }
+        for (const [, sp] of this.spectators) {
+          sp.out.enqueue(closeFrame);
+          flushes.push(sp.out.flush(80));
+        }
+        if (flushes.length > 0) {
+          hadPeersToNotify = true;
+          await Promise.allSettled(flushes);
+          // Give QUIC STREAM packets time to transmit over WebSocket before CONNECTION_CLOSE
+          if (isLiveTransport) {
+            await new Promise((r) => setTimeout(r, 220));
+          }
+        }
+      }
+      const closeReason = notifyClosed ? 'ERR_HOST_LEFT_ROOM' : 'Host closed room';
       if (this.guestPeer) {
         this.guestPeer.out.close();
         try { this.guestPeer.stream.destroy(); } catch (_) {}
-        try { this.guestPeer.conn.close(ERR_CODES.ROOM_CLOSED, 'Host closed room'); } catch (_) {}
+        try { this.guestPeer.conn.close(ERR_CODES.ROOM_CLOSED, closeReason); } catch (_) {}
         this.guestPeer = null;
       }
       for (const id of Array.from(this.spectators.keys())) {
-        this._removeSpectator(id, ERR_CODES.ROOM_CLOSED, 'Host closed room');
+        this._removeSpectator(id, ERR_CODES.ROOM_CLOSED, closeReason);
+      }
+      if (hadPeersToNotify && isLiveTransport) {
+        await new Promise((r) => setTimeout(r, 60));
       }
       if (this.endpoint) {
         const ep = this.endpoint;
@@ -3272,7 +3557,7 @@
       this.ticket = cfg.ticket; // decoded ticket object
       this.role = cfg.role === 'spectator' ? 'spectator' : 'player';
       this.seatType = cfg.seatType || 'human';
-      this.displayName = sanitizeDisplayName(cfg.displayName, this.role === 'spectator' ? 'Spectator' : 'Challenger');
+      this.displayName = sanitizeDisplayName(cfg.displayName, this.role === 'spectator' ? 'Anonymous' : 'Challenger');
       this.resumeToken = cfg.resumeToken || null;
       this.secretKeyHex = cfg.secretKeyHex || '';
       this.boardDriver = cfg.boardDriver;
@@ -3287,14 +3572,17 @@
 
       this.closed = false;
       this.superseded = false;
+      this.roomClosedByHost = false;
       this.assignedSeat = 0;
       this.roomId = '';
       this.matchId = 1;
       this.stateEpoch = 0;
+      this.matchStarted = true;
       this.matchEnded = false;
       this.endInfo = null;
       this.policy = this.ticket.policy;
       this.allowSpectators = this.ticket.allowSpectators;
+      this.maxSpectators = this.ticket.maxSpectators ?? (this.allowSpectators ? MAX_SPECTATORS : 0);
       this.allowAiSeats = this.ticket.allowAiSeats;
       this.goRules = normalizeGoRules(this.ticket.goRules, this.ticket.gameId);
       this.spectatorCount = 0;
@@ -3571,12 +3859,16 @@
       this.assignedSeat = snap.assignedSeat || 0;
       this.policy = snap.policy === 'open' ? 'open' : 'fair';
       this.allowSpectators = snap.allowSpectators !== false;
+      if (Number.isInteger(snap.maxSpectators) && snap.maxSpectators >= 0) {
+        this.maxSpectators = Math.min(MAX_SPECTATORS_LIMIT, snap.maxSpectators);
+      }
       this.allowAiSeats = snap.allowAiSeats !== false;
       if (this.goRules && typeof this.boardDriver?.applyGoRules === 'function') {
         this.boardDriver.applyGoRules(this.goRules);
       }
       this.spectatorCount = snap.spectatorCount || 0;
       this.seats = snap.seats || this.seats;
+      this.matchStarted = snap.matchStarted !== undefined ? Boolean(snap.matchStarted) : true;
       this.matchEnded = Boolean(snap.matchEnded);
       this.endInfo = snap.endInfo || null;
       if (snap.sessionToken && this.role === 'player') {
@@ -3650,7 +3942,18 @@
         case 'ROOM_META':
           if (msg.matchId !== this.matchId) return;
           this.spectatorCount = msg.spectatorCount ?? this.spectatorCount;
+          if (Number.isInteger(msg.maxSpectators) && msg.maxSpectators >= 0) {
+            this.maxSpectators = Math.min(MAX_SPECTATORS_LIMIT, msg.maxSpectators);
+          }
+          if (typeof msg.matchStarted === 'boolean') this.matchStarted = msg.matchStarted;
           if (msg.seats) this.seats = msg.seats;
+          this.onEvent(msg);
+          break;
+        case 'MATCH_START':
+          if (msg.matchId !== this.matchId) return;
+          this.matchStarted = true;
+          if (msg.seats) this.seats = msg.seats;
+          if (msg.clocks) this.clocks.loadFromWireSnapshot(msg.clocks);
           this.onEvent(msg);
           break;
         case 'MOVE_ACK': {
@@ -3709,6 +4012,7 @@
           });
           const resOk = res === true || Boolean(res && res.ok);
           this.stateEpoch = msg.stateEpoch;
+          this.matchStarted = true;
           this.clocks.loadFromWireSnapshot(msg.clocks);
           const localHash = this.boardDriver.getStateHash();
           if (!resOk || (isValidStateHashHex(msg.stateHash) && isValidStateHashHex(localHash) && localHash !== msg.stateHash)) {
@@ -3756,6 +4060,7 @@
           this.matchEnded = true;
           this.endInfo = msg;
           this.stateEpoch = msg.stateEpoch;
+          this.matchStarted = true;
           this.clocks.loadFromWireSnapshot(msg.clocks);
           this.clocks.stop();
           this.onEvent(msg);
@@ -3788,6 +4093,7 @@
           this._snapshotReqInFlight = false;
           this.matchId = msg.matchId;
           this.stateEpoch = 0;
+          this.matchStarted = true;
           this.matchEnded = false;
           this.endInfo = null;
           if (msg.assignedSeat !== undefined) this.assignedSeat = msg.assignedSeat;
@@ -3816,6 +4122,32 @@
           }
           break;
         }
+        case 'ROOM_CLOSED': {
+          this.roomClosedByHost = true;
+          this.autoReconnect = false;
+          this._clearReconnectTimer();
+          this._snapshotReqInFlight = false;
+          if (this.seats) {
+            const hostSeat = (msg.bySeat === 1 || msg.bySeat === 2)
+              ? msg.bySeat
+              : (this.assignedSeat ? (3 - this.assignedSeat) : 1);
+            if (this.seats[hostSeat]) {
+              this.seats[hostSeat] = { ...this.seats[hostSeat], connected: false, left: true };
+            }
+          }
+          if (this.out) { this.out.close(); this.out = null; }
+          if (this.stream) { try { this.stream.destroy(); } catch (_) {} this.stream = null; }
+          if (this.conn) { try { this.conn.destroy(); } catch (_) {} this.conn = null; }
+          this.onEvent(msg);
+          break;
+        }
+        case 'PEER_LEFT': {
+          if (this.seats && (msg.seat === 1 || msg.seat === 2) && this.seats[msg.seat]) {
+            this.seats[msg.seat] = { ...this.seats[msg.seat], connected: false, left: true };
+          }
+          this.onEvent(msg);
+          break;
+        }
         case 'TAKEBACK_REQUEST':
         case 'TAKEBACK_RESPONSE':
         case 'TAKEBACK_CANCELLED':
@@ -3824,6 +4156,7 @@
         case 'DRAW_CANCELLED':
         case 'REMATCH_OFFER':
         case 'REMATCH_RESPONSE':
+        case 'REMATCH_CANCELLED':
         case 'ERROR':
           this.onEvent(msg);
           break;
@@ -3833,6 +4166,9 @@
     submitLocalMove(moveId) {
       if (this.closed || this.matchEnded || this.role !== 'player') {
         return { ok: false, reason: 'NOT_PLAYER_OR_ENDED' };
+      }
+      if (!this.matchStarted) {
+        return { ok: false, reason: 'MATCH_NOT_STARTED' };
       }
       if (this.pendingUnackedMove) {
         return { ok: false, reason: 'MOVE_IN_FLIGHT' };
@@ -3897,8 +4233,14 @@
       this.out?.enqueue({ type: 'REMATCH_OFFER', matchId: this.matchId, swapSides: Boolean(swapSides) });
     }
 
-    sendRematchResponse(accept) {
-      this.out?.enqueue({ type: 'REMATCH_RESPONSE', matchId: this.matchId, accept: Boolean(accept) });
+    sendRematchResponse(accept, opts = null) {
+      const frame = { type: 'REMATCH_RESPONSE', matchId: this.matchId, accept: Boolean(accept) };
+      if (opts && opts.counter) frame.counter = true;
+      this.out?.enqueue(frame);
+    }
+
+    sendRematchCancel() {
+      this.out?.enqueue({ type: 'REMATCH_CANCEL', matchId: this.matchId });
     }
 
     sendChat(channel, text) {
@@ -3925,7 +4267,7 @@
     }
 
     _handleDisconnect(reasonStr, expectedConn = null) {
-      if (this.closed) return;
+      if (this.closed || this.roomClosedByHost) return;
       if (expectedConn && this.conn !== expectedConn) return;
       this._snapshotReqInFlight = false;
       if (this.out) { this.out.close(); this.out = null; }
@@ -3937,6 +4279,26 @@
         this.superseded = true;
         this._clearReconnectTimer();
         this.onEvent({ type: 'SESSION_SUPERSEDED' });
+        return;
+      }
+
+      // Graceful Host leave via QUIC CONNECTION_CLOSE fallback (belt-and-suspenders with ROOM_CLOSED frame)
+      if (reasonStr.includes('ERR_HOST_LEFT_ROOM')) {
+        this.roomClosedByHost = true;
+        this.autoReconnect = false;
+        this._clearReconnectTimer();
+        if (this.seats) {
+          const hostSeat = this.assignedSeat ? (3 - this.assignedSeat) : 1;
+          if (this.seats[hostSeat]) {
+            this.seats[hostSeat] = { ...this.seats[hostSeat], connected: false, left: true };
+          }
+        }
+        this.onEvent({
+          type: 'ROOM_CLOSED',
+          matchId: this.matchId,
+          hostName: this.ticket?.hostName || 'Host',
+          reason: 'host_left',
+        });
         return;
       }
 
@@ -3977,7 +4339,24 @@
       await this._dialHost(this.ticket.relayUrl);
     }
 
-    async close() {
+    async leaveGracefully() {
+      const isLiveTransport = !(this.transport instanceof MockBroadcastTransport);
+      let sentLeave = false;
+      if (!this.closed && !this.roomClosedByHost && this.role === 'player' && this.out) {
+        this.out.enqueue({ type: 'PEER_LEAVE', matchId: this.matchId });
+        sentLeave = true;
+        try { await this.out.flush(80); } catch (_) {}
+        if (isLiveTransport) {
+          await new Promise((r) => setTimeout(r, 220));
+        }
+      }
+      return this.close({
+        closeReason: sentLeave ? 'ERR_PEER_LEFT' : 'client_leave',
+        epDelayMs: sentLeave && isLiveTransport ? 60 : 0,
+      });
+    }
+
+    async close(opts = null) {
       if (this.closed) return;
       this.closed = true;
       this._connectGen++;
@@ -3985,12 +4364,104 @@
       this._snapshotReqInFlight = false;
       if (this.out) { this.out.close(); this.out = null; }
       if (this.stream) { try { this.stream.destroy(); } catch (_) {} this.stream = null; }
-      if (this.conn) { try { this.conn.close(0, 'client_leave'); } catch (_) {} this.conn = null; }
+      if (this.conn) {
+        const closeReason = (opts && opts.closeReason) || 'client_leave';
+        try { this.conn.close(0, closeReason); } catch (_) {}
+        this.conn = null;
+      }
+      if (opts && opts.epDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, opts.epDelayMs));
+      }
       if (this.endpoint) {
         const ep = this.endpoint;
         this.endpoint = null;
         await ep.close();
       }
+    }
+  }
+
+  async function probeRoomStatus(transport, ticket, opts = {}) {
+    const signal = opts.signal || null;
+    const timeoutMs = Number.isInteger(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 8000;
+    if (!transport || !ticket || (signal && signal.aborted)) return null;
+    let ep = null;
+    let conn = null;
+    let stream = null;
+    let aborted = false;
+    let timer = null;
+    const abortWaiters = [];
+
+    const cleanup = async () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (stream) { try { stream.destroy(); } catch (_) {} stream = null; }
+      if (conn) { try { conn.close(0, 'probe_done'); } catch (_) {} conn = null; }
+      if (ep) {
+        const e = ep;
+        ep = null;
+        try { await e.close(); } catch (_) {}
+      }
+    };
+
+    const triggerAbort = () => {
+      if (aborted) return;
+      aborted = true;
+      while (abortWaiters.length > 0) {
+        try { abortWaiters.shift()(); } catch (_) {}
+      }
+      cleanup().catch(() => {});
+    };
+
+    const raceAbort = (p) => new Promise((resolve, reject) => {
+      if (aborted) { reject(new Error('probe_aborted')); return; }
+      const onAb = () => reject(new Error('probe_aborted'));
+      abortWaiters.push(onAb);
+      Promise.resolve(p).then(
+        (v) => {
+          const idx = abortWaiters.indexOf(onAb);
+          if (idx >= 0) abortWaiters.splice(idx, 1);
+          if (aborted) reject(new Error('probe_aborted'));
+          else resolve(v);
+        },
+        (e) => {
+          const idx = abortWaiters.indexOf(onAb);
+          if (idx >= 0) abortWaiters.splice(idx, 1);
+          reject(e);
+        }
+      );
+    });
+
+    if (signal) signal.addEventListener('abort', triggerAbort, { once: true });
+    timer = setTimeout(triggerAbort, timeoutMs);
+
+    try {
+      // Match MatchPeerClient.connect(): minimalNetReport: true skips net_report and dials ep.connect() directly!
+      ep = await raceAbort(transport.bind({
+        relayMode: 'custom',
+        customRelayUrl: ticket.relayUrl,
+        alpn: ALPN,
+        enablePkarrPublish: false,
+        enablePkarrResolve: false,
+        minimalNetReport: true,
+        enforceV3: Boolean(ticket.isOfficialN0),
+      }));
+      conn = await raceAbort(ep.connect(ticket.endpointId, ticket.relayUrl, ALPN));
+      if (conn.remoteId() && conn.remoteId() !== ticket.endpointId) return null;
+      stream = await raceAbort(conn.openBi());
+      await raceAbort(stream.writeAll(encodeFrame({
+        type: 'PROBE',
+        proto: PROTO_VERSION,
+        gameId: ticket.gameId,
+        R: ticket.gameInfo.R,
+        C: ticket.gameInfo.C,
+      })));
+      const reply = await raceAbort(readNextFrame(stream));
+      if (!reply || reply.type !== 'ROOM_STATUS') return null;
+      return reply;
+    } catch (_) {
+      return null;
+    } finally {
+      if (signal) signal.removeEventListener('abort', triggerAbort);
+      await cleanup();
     }
   }
 
@@ -4345,6 +4816,62 @@
     document.head.appendChild(st);
   }
 
+  function estimateNearestN0Relay(opts = null) {
+    let tz = '';
+    if (opts && typeof opts.timeZone === 'string') {
+      tz = opts.timeZone;
+    } else {
+      try {
+        if (typeof Intl !== 'undefined' && Intl.DateTimeFormat) {
+          tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+        }
+      } catch (_) {}
+    }
+    const offMin = (opts && typeof opts.offsetMinutes === 'number' && Number.isFinite(opts.offsetMinutes))
+      ? opts.offsetMinutes
+      : new Date().getTimezoneOffset(); // JS returns +300 for UTC-5, -60 for UTC+1, -540 for UTC+9
+
+    let id = 'use1-1';
+    if (tz) {
+      const tzLow = tz.toLowerCase();
+      if (
+        tzLow.startsWith('asia/') ||
+        tzLow.startsWith('australia/') ||
+        tzLow.startsWith('indian/') ||
+        (tzLow.startsWith('pacific/') && !/honolulu|midway|pago_pago|samoa|easter|galapagos/.test(tzLow))
+      ) {
+        id = 'aps1-1';
+      } else if (
+        tzLow.startsWith('europe/') ||
+        tzLow.startsWith('africa/') ||
+        /^atlantic\/(reykjavik|canary|azores|madeira|faroe|cape_verde)/.test(tzLow) ||
+        tzLow === 'utc' || tzLow === 'etc/utc' || tzLow === 'gmt' || tzLow === 'etc/gmt'
+      ) {
+        id = 'euc1-1';
+      } else if (
+        tzLow.startsWith('america/') ||
+        tzLow.startsWith('us/') ||
+        tzLow.startsWith('canada/') ||
+        tzLow.startsWith('mexico/') ||
+        tzLow === 'pacific/honolulu'
+      ) {
+        const isWest = /(los_angeles|vancouver|tijuana|phoenix|denver|edmonton|anchorage|honolulu|boise|juneau|dawson|whitehorse|mazatlan|hermosillo|chihuahua|pacific|mountain|alaska|yukon|sitka|nome|yakutat|metlakatla|adak|ensanada|creston|fort_nelson|inuvik|yellowknife|cambridge_bay|swift_current|regina)/.test(tzLow);
+        id = (isWest || offMin >= 420) ? 'usw1-1' : 'use1-1';
+      } else {
+        if (offMin <= -240) id = 'aps1-1';
+        else if (offMin <= 120) id = 'euc1-1';
+        else if (offMin >= 420) id = 'usw1-1';
+        else id = 'use1-1';
+      }
+    } else {
+      if (offMin <= -240) id = 'aps1-1';
+      else if (offMin <= 120) id = 'euc1-1';
+      else if (offMin >= 420) id = 'usw1-1';
+      else id = 'use1-1';
+    }
+    return OFFICIAL_N0_RELAYS.find((r) => r.id === id) || OFFICIAL_N0_RELAYS[0];
+  }
+
   function safeLocalGet(key) {
     try { return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null; } catch (_) { return null; }
   }
@@ -4380,6 +4907,8 @@
       seatBadgeP2: $('seatBadgeP2'),
       onlineMatchBar: $('onlineMatchBar'),
       onlineBarInfo: $('onlineBarInfo'),
+      btnOnlineChat: $('btnOnlineChat'),
+      onlineChatUnreadBadge: $('onlineChatUnreadBadge'),
       btnOnlineInvite: $('btnOnlineInvite'),
       btnOnlineTakeback: $('btnOnlineTakeback'),
       btnOnlineDraw: $('btnOnlineDraw'),
@@ -4389,6 +4918,7 @@
       tabBtnChat: $('tabBtnChat'),
       chatUnreadBadge: $('chatUnreadBadge'),
       tabChat: $('tab-chat'),
+      chatModeNote: $('chatModeNote'),
       chatChanBar: $('chatChanBar'),
       btnChatMute: $('btnChatMute'),
       chatMessages: $('chatMessages'),
@@ -4414,8 +4944,11 @@
     let hostPersistTimer = 0;
     let activeDialog = null;
     let aiTurnLockKey = '';
-    let localPendingRematch = false;
-    let incomingRematchOffer = null;
+    let localPendingRematch = null;  // null | { swapSides: boolean }
+    let incomingRematchOffer = null; // null | { bySeat: number, swapSides: boolean, superseded?: boolean, updated?: boolean }
+    let lastRematchNotice = null;    // null | { kind: 'declined' | 'cancelled', text: string }
+    let opponentLeftInfo = null;     // null | { permanent: boolean, reason: string, name: string, message: string }
+    let lastRelayProbe = null;       // null | { bestId: string, rtts: Object, ts: number }
     let offerBannerOpen = false;
     let localAiEngineId = typeof hostApi.getSelectedOnlineEngine === 'function'
       ? (hostApi.getSelectedOnlineEngine() || null)
@@ -4461,24 +4994,197 @@
     }
 
     function getLocalBuiltinBotBadge() {
+      const info = typeof hostApi.getDifficultyInfo === 'function'
+        ? hostApi.getDifficultyInfo(localAiEngineId)
+        : null;
       const engines = getBuiltinEngines();
-      if (!engines) return '';
-      const eng = engines.find((e) => e.id === localAiEngineId) || engines[0];
-      return eng ? `🤖 ${eng.label}` : '';
+      const eng = engines ? (engines.find((e) => e.id === localAiEngineId) || engines[0]) : null;
+      const baseName = eng ? eng.label : (info?.engineLabel || 'Built-in AI');
+      const diffShort = info?.currentShort ? ` · ${info.currentShort}` : '';
+      return `🤖 ${baseName}${diffShort}`;
     }
 
+    function getAutoRelayEstimate() {
+      if (lastRelayProbe && (Date.now() - lastRelayProbe.ts) < 120000) {
+        const best = OFFICIAL_N0_RELAYS.find((r) => r.id === lastRelayProbe.bestId);
+        if (best) {
+          const ms = lastRelayProbe.rtts?.[best.id];
+          return { relay: best, ms: Number.isFinite(ms) ? ms : null, source: 'probe' };
+        }
+      }
+      const cachedId = safeSessionGet(STORAGE_LAST_N0_RELAY);
+      if (cachedId) {
+        const found = OFFICIAL_N0_RELAYS.find((r) => r.id === cachedId);
+        if (found) return { relay: found, ms: null, source: 'session' };
+      }
+      return { relay: estimateNearestN0Relay(), ms: null, source: 'tz' };
+    }
+
+    async function probeOfficialN0Relays(signal) {
+      if (isMockNet || typeof fetch !== 'function' || safeLocalGet(STORAGE_ACK_N0_HOST) !== '1') {
+        return null;
+      }
+      const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
+      const probeOne = async (relay) => {
+        const ac = typeof AbortController === 'function' ? new AbortController() : null;
+        const onParentAbort = () => { try { ac?.abort(); } catch (_) {} };
+        if (signal) {
+          if (signal.aborted) return { id: relay.id, ms: Infinity };
+          signal.addEventListener('abort', onParentAbort, { once: true });
+        }
+        const timer = setTimeout(() => { try { ac?.abort(); } catch (_) {} }, 2400);
+        try {
+          const pingUrl = relay.url + 'ping';
+          const fetchOpts = { method: 'GET', mode: 'cors', cache: 'no-store', ...(ac ? { signal: ac.signal } : {}) };
+          const t0 = nowMs();
+          const r1 = await fetch(pingUrl, fetchOpts);
+          const firstMs = Math.max(1, Math.round(nowMs() - t0));
+          if (!r1.ok) return { id: relay.id, ms: Infinity };
+          // Second ping on warmed keep-alive connection measures true HTTP RTT
+          try {
+            const t1 = nowMs();
+            const r2 = await fetch(pingUrl, fetchOpts);
+            if (r2.ok) {
+              return { id: relay.id, ms: Math.max(1, Math.round(nowMs() - t1)) };
+            }
+          } catch (_) {}
+          return { id: relay.id, ms: firstMs };
+        } catch (_) {
+          return { id: relay.id, ms: Infinity };
+        } finally {
+          clearTimeout(timer);
+          if (signal) signal.removeEventListener('abort', onParentAbort);
+        }
+      };
+
+      const results = await Promise.all(OFFICIAL_N0_RELAYS.map(probeOne));
+      if (signal && signal.aborted) return null;
+      const rtts = {};
+      let bestId = null;
+      let bestMs = Infinity;
+      for (const res of results) {
+        if (Number.isFinite(res.ms)) {
+          rtts[res.id] = res.ms;
+          if (res.ms < bestMs) {
+            bestMs = res.ms;
+            bestId = res.id;
+          }
+        }
+      }
+      if (!bestId) return null;
+      lastRelayProbe = { bestId, rtts, ts: Date.now() };
+      safeSessionSet(STORAGE_LAST_N0_RELAY, bestId);
+      return lastRelayProbe;
+    }
+
+    function createAiDifficultyPicker(getSeatChoiceFn) {
+      const wrap = document.createElement('div');
+      wrap.className = 'bp-onl-row';
+      wrap.style.display = 'none';
+
+      const head = document.createElement('div');
+      head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;';
+      const lbl = document.createElement('label');
+      lbl.className = 'bp-onl-lbl';
+      lbl.textContent = 'Bot Difficulty';
+      const meta = document.createElement('span');
+      meta.className = 'bp-onl-diff-meta';
+      head.appendChild(lbl);
+      head.appendChild(meta);
+
+      const grid = document.createElement('div');
+      grid.className = 'bp-onl-diff-grid';
+      wrap.appendChild(head);
+      wrap.appendChild(grid);
+
+      const refresh = () => {
+        if (typeof hostApi.getDifficultyInfo !== 'function') {
+          wrap.style.display = 'none';
+          return;
+        }
+        const choice = getSeatChoiceFn();
+        if (!choice || choice.seatType !== 'builtin_ai') {
+          wrap.style.display = 'none';
+          return;
+        }
+        const targetEngineId = choice.engineId || localAiEngineId;
+        const info = hostApi.getDifficultyInfo(targetEngineId);
+        if (!info || !Array.isArray(info.presets) || info.presets.length === 0) {
+          wrap.style.display = 'none';
+          return;
+        }
+        wrap.style.display = 'flex';
+        lbl.textContent = info.engineLabel ? `${info.engineLabel} Difficulty` : 'Bot Difficulty';
+        meta.textContent = `${info.currentLabel} · ~${info.currentElo} Elo · ${info.simsText}`;
+        grid.innerHTML = '';
+        for (const pr of info.presets) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'bp-onl-diff-btn' + (info.currentPresetId === pr.id ? ' active' : '');
+          btn.dataset.presetId = pr.id;
+          btn.title = pr.desc || `${pr.name} (${pr.shortText}, ~${pr.elo} Elo)`;
+          const nm = document.createElement('span');
+          nm.className = 'bp-onl-diff-name';
+          nm.textContent = pr.name;
+          const lv = document.createElement('span');
+          lv.className = 'bp-onl-diff-lv';
+          lv.textContent = pr.shortText || `~${pr.elo}`;
+          btn.appendChild(nm);
+          btn.appendChild(lv);
+          btn.addEventListener('click', () => {
+            if (choice.engineId) localAiEngineId = choice.engineId;
+            hostApi.setDifficultyPreset?.(targetEngineId, pr.id);
+            refresh();
+          });
+          grid.appendChild(btn);
+        }
+      };
+
+      refresh();
+      return { el: wrap, refresh };
+    }
+
+    let btnOnlineStart = $('btnOnlineStart');
+    let onlineRematchCombo = $('onlineRematchCombo');
     let btnOnlineRematch = $('btnOnlineRematch');
-    if (!btnOnlineRematch && dom.onlineMatchBar && typeof document !== 'undefined') {
+    let btnOnlineRematchSwap = $('btnOnlineRematchSwap');
+    if (dom.onlineMatchBar && typeof document !== 'undefined') {
       const actionsWrap = dom.onlineMatchBar.querySelector?.('.online-bar-actions');
       if (actionsWrap) {
-        btnOnlineRematch = document.createElement('button');
-        btnOnlineRematch.type = 'button';
-        btnOnlineRematch.id = 'btnOnlineRematch';
-        btnOnlineRematch.className = 'btn compact primary';
-        btnOnlineRematch.style.display = 'none';
-        btnOnlineRematch.title = 'Offer or accept rematch (same or swapped sides)';
-        btnOnlineRematch.textContent = 'Rematch';
-        actionsWrap.insertBefore(btnOnlineRematch, dom.btnOnlineLeave || null);
+        if (!btnOnlineStart) {
+          btnOnlineStart = document.createElement('button');
+          btnOnlineStart.type = 'button';
+          btnOnlineStart.id = 'btnOnlineStart';
+          btnOnlineStart.className = 'btn compact primary';
+          btnOnlineStart.title = 'Start the match once spectators have joined';
+          btnOnlineStart.textContent = '▶ Start Match';
+          btnOnlineStart.style.display = 'none';
+          actionsWrap.insertBefore(btnOnlineStart, dom.btnOnlineChat || actionsWrap.firstChild || null);
+        }
+        if (!onlineRematchCombo) {
+          onlineRematchCombo = document.createElement('div');
+          onlineRematchCombo.id = 'onlineRematchCombo';
+          onlineRematchCombo.className = 'rematch-combo compact is-split';
+          onlineRematchCombo.style.display = 'none';
+
+          btnOnlineRematch = document.createElement('button');
+          btnOnlineRematch.type = 'button';
+          btnOnlineRematch.id = 'btnOnlineRematch';
+          btnOnlineRematch.className = 'btn compact primary';
+          btnOnlineRematch.title = 'Offer rematch with the same sides';
+          btnOnlineRematch.textContent = 'Rematch';
+
+          btnOnlineRematchSwap = document.createElement('button');
+          btnOnlineRematchSwap.type = 'button';
+          btnOnlineRematchSwap.id = 'btnOnlineRematchSwap';
+          btnOnlineRematchSwap.className = 'btn compact primary rematch-swap-btn';
+          btnOnlineRematchSwap.title = 'Offer rematch and swap sides';
+          btnOnlineRematchSwap.textContent = '⇄ Swap';
+
+          onlineRematchCombo.appendChild(btnOnlineRematch);
+          onlineRematchCombo.appendChild(btnOnlineRematchSwap);
+          actionsWrap.insertBefore(onlineRematchCombo, dom.btnOnlineLeave || null);
+        }
       }
     }
 
@@ -4528,19 +5234,104 @@
       return false;
     }
 
+    function isMatchAwaitingStart() {
+      if (hostEngine) {
+        return Boolean(hostEngine.guestProfile && !hostEngine.matchEnded && !hostEngine.matchStarted);
+      }
+      if (clientEngine) {
+        return Boolean(!clientEngine.matchEnded && clientEngine.matchStarted === false);
+      }
+      return false;
+    }
+
+    function startMatchNow() {
+      if (!hostEngine || !isMatchAwaitingStart()) return false;
+      const res = hostEngine.startMatchFromHost();
+      return Boolean(res && res.ok);
+    }
+
+    function getOpponentDisplayName() {
+      if (hostEngine) return hostEngine.guestProfile?.name || 'Opponent';
+      if (clientEngine) {
+        const oppSeat = clientEngine.assignedSeat ? (3 - clientEngine.assignedSeat) : 0;
+        return clientEngine.seats?.[oppSeat]?.name || clientEngine.ticket?.hostName || 'Opponent';
+      }
+      return 'Opponent';
+    }
+
+    function buildRematchUiState() {
+      if (!isSessionActive() || !isSessionEnded() || getMyRole() !== 'player') return null;
+      const oppName = getOpponentDisplayName();
+      if (opponentLeftInfo) {
+        return {
+          state: opponentLeftInfo.permanent ? 'opponent_left' : 'opponent_disconnected',
+          swapSides: false,
+          superseded: false,
+          updated: false,
+          opponentName: opponentLeftInfo.name || oppName,
+          message: opponentLeftInfo.message || (
+            opponentLeftInfo.permanent
+              ? `${oppName} left the room — rematch unavailable.`
+              : `${oppName} disconnected — waiting for reconnect…`
+          ),
+        };
+      }
+      if (incomingRematchOffer) {
+        return {
+          state: 'incoming',
+          swapSides: Boolean(incomingRematchOffer.swapSides),
+          superseded: Boolean(incomingRematchOffer.superseded),
+          updated: Boolean(incomingRematchOffer.updated),
+          opponentName: oppName,
+        };
+      }
+      if (localPendingRematch) {
+        return {
+          state: 'outgoing',
+          swapSides: Boolean(localPendingRematch.swapSides),
+          superseded: false,
+          updated: false,
+          opponentName: oppName,
+        };
+      }
+      if (lastRematchNotice) {
+        return {
+          state: lastRematchNotice.kind,
+          swapSides: false,
+          superseded: false,
+          updated: false,
+          opponentName: oppName,
+          message: lastRematchNotice.text,
+        };
+      }
+      return {
+        state: 'idle',
+        swapSides: false,
+        superseded: false,
+        updated: false,
+        opponentName: oppName,
+      };
+    }
+
     function buildShellSeats(seatsDesc, mySeat, myRole, mySeatType) {
       const mk = (sNum) => {
         const d = seatsDesc?.[sNum];
         const isMine = myRole === 'player' && mySeat === sNum;
         const kind = isMine ? mapSeatKind(mySeatType) : 'remote';
         const localBotBadge = (isMine && kind === 'builtin_ai') ? getLocalBuiltinBotBadge() : '';
+        const isLeft = Boolean(!isMine && d && d.left);
+        const isOffline = Boolean(!isMine && d && d.connected === false && d.name && d.name !== 'Waiting for opponent…');
+        let badge = localBotBadge || d?.badge || '';
+        if (isLeft) badge = badge ? `${badge} · Left` : 'Left';
+        else if (isOffline) badge = badge ? `${badge} · Offline` : 'Offline';
         return {
           kind,
           isLocal: isMine,
           isAi: kind === 'builtin_ai' || kind === 'worker_bot',
           label: d?.name || (isMine ? 'You' : `Seat ${sNum}`),
-          badge: localBotBadge || d?.badge || '',
+          badge,
           connected: d ? d.connected !== false : true,
+          left: isLeft,
         };
       };
       return { 1: mk(1), 2: mk(2) };
@@ -4557,6 +5348,7 @@
           policy: 'fair',
           goRules: null,
           spectatorCount: 0,
+          rematch: null,
           ...extra,
         });
         updateCompanionDom();
@@ -4570,9 +5362,11 @@
       const seatsDesc = isHost ? hostEngine.buildSeatsDescriptor() : clientEngine.seats;
       const policy = isHost ? hostEngine.policy : clientEngine.policy;
       const matchEnded = isSessionEnded();
+      const awaitingStart = isMatchAwaitingStart();
       const specCount = isHost ? hostEngine.spectators.size : clientEngine.spectatorCount;
-      const canAct = role === 'player' && !matchEnded && (
-        isHost ? Boolean(hostEngine.guestProfile) : Boolean(clientEngine.conn && !clientEngine.superseded)
+      const canAct = role === 'player' && !matchEnded && !opponentLeftInfo?.permanent &&
+        (!awaitingStart || (isHost && mySeatType === 'human')) && (
+        isHost ? Boolean(hostEngine.guestProfile) : Boolean(clientEngine.conn && !clientEngine.superseded && !clientEngine.roomClosedByHost)
       );
       const clkObj = getActiveClockObj();
       const regionLabel = isHost
@@ -4599,6 +5393,7 @@
         spectatorCount: specCount,
         relayRegion: regionLabel,
         seats: buildShellSeats(seatsDesc, mySeat, role, mySeatType),
+        rematch: buildRematchUiState(),
         ...extra,
       });
 
@@ -4631,36 +5426,49 @@
       if (dom.spectatorPill) {
         const allowSpec = isHost ? hostEngine.allowSpectators : clientEngine?.allowSpectators;
         const cnt = isHost ? hostEngine.spectators.size : (clientEngine?.spectatorCount || 0);
+        const cap = isHost ? hostEngine.maxSpectators : (clientEngine?.maxSpectators || MAX_SPECTATORS);
         dom.spectatorPill.style.display = (active && (allowSpec || cnt > 0)) ? 'inline-flex' : 'none';
         dom.spectatorPill.textContent = `👁 ${cnt}`;
-        dom.spectatorPill.title = `${cnt} spectator${cnt === 1 ? '' : 's'} watching`;
+        dom.spectatorPill.title = allowSpec
+          ? `${cnt}/${cap} spectator${cnt === 1 ? '' : 's'} watching`
+          : `${cnt} spectator${cnt === 1 ? '' : 's'} watching`;
       }
 
       const seatsDesc = isHost ? hostEngine.buildSeatsDescriptor() : clientEngine?.seats;
       const mySeatType = getMySeatType();
-      const seatBadgeFor = (sNum) => {
-        if (!active) return offlineBotSeat === sNum ? '⚙ Worker Bot' : '';
-        if (role === 'player' && mySeat === sNum && mySeatType === 'builtin_ai') {
-          const customBadge = getLocalBuiltinBotBadge();
-          if (customBadge) return customBadge;
+      const seatBadgeInfoFor = (sNum) => {
+        if (!active) return { text: offlineBotSeat === sNum ? '⚙ Worker Bot' : '', offline: false };
+        const d = seatsDesc?.[sNum];
+        const isMine = role === 'player' && mySeat === sNum;
+        let text = '';
+        if (isMine && mySeatType === 'builtin_ai') {
+          text = getLocalBuiltinBotBadge();
         }
-        return seatsDesc?.[sNum]?.badge || '';
+        if (!text) text = d?.badge || '';
+        const isLeft = Boolean(!isMine && d && d.left);
+        const isOffline = Boolean(!isMine && d && d.connected === false && d.name && d.name !== 'Waiting for opponent…');
+        if (isLeft) text = text ? `${text} · Left` : 'Left';
+        else if (isOffline) text = text ? `${text} · Offline` : 'Offline';
+        return { text, offline: isLeft || isOffline };
       };
       if (dom.seatBadgeP1) {
-        const b1 = seatBadgeFor(1);
-        dom.seatBadgeP1.textContent = b1;
-        dom.seatBadgeP1.style.display = b1 ? 'inline-flex' : 'none';
+        const b1 = seatBadgeInfoFor(1);
+        dom.seatBadgeP1.textContent = b1.text;
+        dom.seatBadgeP1.style.display = b1.text ? 'inline-flex' : 'none';
+        dom.seatBadgeP1.classList.toggle('offline', b1.offline);
       }
       if (dom.seatBadgeP2) {
-        const b2 = seatBadgeFor(2);
-        dom.seatBadgeP2.textContent = b2;
-        dom.seatBadgeP2.style.display = b2 ? 'inline-flex' : 'none';
+        const b2 = seatBadgeInfoFor(2);
+        dom.seatBadgeP2.textContent = b2.text;
+        dom.seatBadgeP2.style.display = b2.text ? 'inline-flex' : 'none';
+        dom.seatBadgeP2.classList.toggle('offline', b2.offline);
       }
 
       if (!active) {
         if (dom.clockP1) dom.clockP1.style.display = 'none';
         if (dom.clockP2) dom.clockP2.style.display = 'none';
-        if (btnOnlineRematch) btnOnlineRematch.style.display = 'none';
+        if (btnOnlineStart) btnOnlineStart.style.display = 'none';
+        if (onlineRematchCombo) onlineRematchCombo.style.display = 'none';
         if (!offerBannerOpen && dom.onlineOfferBanner) dom.onlineOfferBanner.style.display = 'none';
         return;
       }
@@ -4678,12 +5486,55 @@
         dom.onlineBarInfo.textContent = `${roleTag} · ${polTag}${rulesPart} · ${regionLbl}`;
       }
 
-      const canControl = role === 'player' && !ended && (isHost ? Boolean(hostEngine.guestProfile) : true);
+      const awaitingStart = isMatchAwaitingStart();
+      const canControl = role === 'player' && !ended && !awaitingStart && !opponentLeftInfo?.permanent && (isHost ? Boolean(hostEngine.guestProfile) : Boolean(clientEngine && !clientEngine.roomClosedByHost));
       const hist = hostApi.getMoveHistory();
       const canTakeback = canControl && computeTakebackTargetPly(hist, mySeat) >= 0;
 
-      if (btnOnlineRematch) {
-        btnOnlineRematch.style.display = (ended && role === 'player') ? 'inline-flex' : 'none';
+      if (btnOnlineStart) {
+        const showStart = isHost && awaitingStart && !opponentLeftInfo?.permanent;
+        btnOnlineStart.style.display = showStart ? 'inline-flex' : 'none';
+      }
+
+      if (onlineRematchCombo && btnOnlineRematch) {
+        const showRematchBar = ended && role === 'player' && !opponentLeftInfo?.permanent;
+        onlineRematchCombo.style.display = showRematchBar ? 'inline-flex' : 'none';
+        if (showRematchBar) {
+          btnOnlineRematch.disabled = false;
+          if (opponentLeftInfo && !opponentLeftInfo.permanent) {
+            onlineRematchCombo.classList.remove('is-split');
+            btnOnlineRematch.className = 'btn compact';
+            btnOnlineRematch.disabled = true;
+            btnOnlineRematch.textContent = 'Opponent Offline…';
+            btnOnlineRematch.title = 'Rematch is unavailable while opponent is disconnected';
+            if (btnOnlineRematchSwap) btnOnlineRematchSwap.style.display = 'none';
+          } else if (incomingRematchOffer) {
+            const swTxt = incomingRematchOffer.swapSides ? 'Swap Sides' : 'Same Sides';
+            onlineRematchCombo.classList.remove('is-split');
+            btnOnlineRematch.className = 'btn compact primary';
+            btnOnlineRematch.textContent = `Accept (${swTxt})`;
+            btnOnlineRematch.title = `Accept ${getOpponentDisplayName()}'s rematch offer (${swTxt})`;
+            if (btnOnlineRematchSwap) btnOnlineRematchSwap.style.display = 'none';
+          } else if (localPendingRematch) {
+            const swTxt = localPendingRematch.swapSides ? 'Swap Sides' : 'Same Sides';
+            onlineRematchCombo.classList.remove('is-split');
+            btnOnlineRematch.className = 'btn compact';
+            btnOnlineRematch.textContent = 'Cancel Rematch';
+            btnOnlineRematch.title = `Withdraw your pending rematch request (${swTxt})`;
+            if (btnOnlineRematchSwap) btnOnlineRematchSwap.style.display = 'none';
+          } else {
+            onlineRematchCombo.classList.add('is-split');
+            btnOnlineRematch.className = 'btn compact primary';
+            btnOnlineRematch.textContent = 'Rematch';
+            btnOnlineRematch.title = 'Offer rematch with the same sides';
+            if (btnOnlineRematchSwap) {
+              btnOnlineRematchSwap.style.display = 'inline-flex';
+              btnOnlineRematchSwap.className = 'btn compact primary rematch-swap-btn';
+              btnOnlineRematchSwap.textContent = '⇄ Swap';
+              btnOnlineRematchSwap.title = 'Offer rematch and swap sides';
+            }
+          }
+        }
       }
       if (dom.btnOnlineInvite) dom.btnOnlineInvite.style.display = isHost ? 'inline-flex' : 'none';
       if (dom.btnOnlineTakeback) {
@@ -4800,7 +5651,7 @@
     }
 
     // -------------------------------------------------------------------------
-    // Two-Channel Plain-Text Chat UI
+    // Unified Plain-Text Chat UI (With Strict Wire-Level Fair Play Isolation)
     // -------------------------------------------------------------------------
     function getVisibleChatArrays() {
       if (hostEngine) {
@@ -4817,68 +5668,92 @@
       return { matchChat: [], spectatorChat: [] };
     }
 
+    function getUnifiedChatList() {
+      const { matchChat, spectatorChat } = getVisibleChatArrays();
+      const merged = [];
+      const seenIds = new Set();
+      for (const arr of [matchChat, spectatorChat]) {
+        if (!Array.isArray(arr)) continue;
+        for (const item of arr) {
+          if (!item) continue;
+          if (Number.isInteger(item.id)) {
+            if (seenIds.has(item.id)) continue;
+            seenIds.add(item.id);
+          }
+          merged.push(item);
+        }
+      }
+      merged.sort((a, b) => {
+        const da = Number.isInteger(a.id) ? a.id : 0;
+        const db = Number.isInteger(b.id) ? b.id : 0;
+        if (da !== db) return da - db;
+        return (a.ts || 0) - (b.ts || 0);
+      });
+      return merged;
+    }
+
+    function syncUnreadBadges() {
+      const txt = unreadCount > 0 ? String(unreadCount) : '';
+      const disp = unreadCount > 0 ? 'inline-flex' : 'none';
+      if (dom.chatUnreadBadge) {
+        dom.chatUnreadBadge.textContent = txt;
+        dom.chatUnreadBadge.style.display = disp;
+      }
+      if (dom.onlineChatUnreadBadge) {
+        dom.onlineChatUnreadBadge.textContent = txt;
+        dom.onlineChatUnreadBadge.style.display = disp;
+      }
+    }
+
     function renderChatChannelBar() {
-      if (!dom.chatChanBar || !isSessionActive()) return;
+      if (!isSessionActive()) return;
       const policy = hostEngine ? hostEngine.policy : clientEngine.policy;
       const role = getMyRole();
       const ended = isSessionEnded();
+      const roomClosed = Boolean(clientEngine && clientEngine.roomClosedByHost);
 
-      if (policy === 'open') {
-        activeChatChan = 'match';
+      // Unified single-stream chat: keep legacy channel switcher hidden
+      if (dom.chatChanBar) {
         dom.chatChanBar.style.display = 'none';
-        if (dom.chatInput) {
-          dom.chatInput.disabled = false;
-          dom.chatInput.placeholder = 'Message room (Open mode)…';
-        }
-        return;
       }
+      activeChatChan = (policy === 'fair' && role === 'spectator' && !ended) ? 'spectator' : 'match';
 
-      // Fair Play mode: Two-channel isolation
-      dom.chatChanBar.style.display = 'flex';
-      const specAllowedForMe = role === 'spectator' || ended;
-      if (!specAllowedForMe && activeChatChan === 'spectator') {
-        activeChatChan = 'match';
-      }
-      if (role === 'spectator' && !ended && activeChatChan === 'match') {
-        // Spectators can read Match chat, or switch to Spectator Lounge to talk
-      }
-
-      const buttons = dom.chatChanBar.querySelectorAll('[data-chan]');
-      if (buttons.length > 0) {
-        buttons.forEach((btn) => {
-          const ch = btn.getAttribute('data-chan');
-          const isAct = ch === activeChatChan;
-          btn.classList.toggle('active', isAct);
-          btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
-          if (ch === 'spectator') {
-            btn.disabled = !specAllowedForMe;
-            btn.textContent = specAllowedForMe ? 'Spectators' : '🔒 Spectators';
-            btn.title = specAllowedForMe ? 'Spectator Lounge' : 'Locked during Fair Play match — unlocks at game over';
-          } else {
-            btn.disabled = false;
-            btn.textContent = 'Match';
-          }
-        });
-      } else {
-        dom.chatChanBar.innerHTML = '';
-        for (const ch of ['match', 'spectator']) {
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.className = 'chat-chan-pill' + (activeChatChan === ch ? ' active' : '');
-          b.dataset.chan = ch;
-          b.setAttribute('aria-selected', activeChatChan === ch ? 'true' : 'false');
-          b.textContent = ch === 'match' ? 'Match' : (specAllowedForMe ? 'Spectators' : '🔒 Spectators');
-          b.disabled = ch === 'spectator' && !specAllowedForMe;
-          dom.chatChanBar.appendChild(b);
+      if (dom.chatModeNote) {
+        let noteText = '💬 Unified room chat · E2E encrypted';
+        let isSpecTone = false;
+        if (roomClosed) {
+          noteText = 'Room closed — host left';
+        } else if (policy === 'open') {
+          noteText = '💬 Unified room chat · visible live to everyone';
+        } else if (ended) {
+          noteText = '🔓 Match over · spectator messages revealed';
+          isSpecTone = true;
+        } else if (role === 'spectator') {
+          noteText = '👁 Spectator chat · hidden from players until game over';
+          isSpecTone = true;
+        } else {
+          noteText = '⚖ Fair Play · spectator chat reveals at game over';
         }
+        dom.chatModeNote.textContent = noteText;
+        dom.chatModeNote.classList.toggle('fair-spec', isSpecTone);
       }
 
       if (dom.chatInput) {
-        const readOnlyMatch = role === 'spectator' && !ended && activeChatChan === 'match';
-        dom.chatInput.disabled = readOnlyMatch;
-        dom.chatInput.placeholder = readOnlyMatch
-          ? 'Spectators cannot post in Match Chat while live — switch to Spectator Lounge'
-          : (activeChatChan === 'spectator' ? 'Message Spectator Lounge…' : 'Message opponent…');
+        dom.chatInput.disabled = roomClosed;
+        if (roomClosed) {
+          dom.chatInput.placeholder = 'Room closed — host left';
+        } else if (policy === 'open') {
+          dom.chatInput.placeholder = 'Message room…';
+        } else if (role === 'spectator' && !ended) {
+          dom.chatInput.placeholder = 'Chat with spectators (revealed to players after match)…';
+        } else if (ended) {
+          dom.chatInput.placeholder = 'Message players & spectators…';
+        } else {
+          dom.chatInput.placeholder = 'Message opponent…';
+        }
+      }
+      if (dom.btnChatSend) {
+        dom.btnChatSend.disabled = roomClosed;
       }
     }
 
@@ -4892,22 +5767,35 @@
         dom.chatMessages.appendChild(m);
         return;
       }
-      const { matchChat, spectatorChat } = getVisibleChatArrays();
-      const list = activeChatChan === 'spectator' ? spectatorChat : matchChat;
+      const list = getUnifiedChatList();
       if (!list || list.length === 0) {
         const empty = document.createElement('div');
         empty.style.cssText = 'color:var(--cream-faint,#9e8f7c);font-style:italic;font-size:.78rem;padding:8px;';
-        empty.textContent = activeChatChan === 'spectator'
-          ? 'Spectator Lounge — hidden from players until game over.'
-          : 'No messages yet. Say hello!';
+        const policy = hostEngine ? hostEngine.policy : clientEngine?.policy;
+        const role = getMyRole();
+        const ended = isSessionEnded();
+        if (policy === 'fair' && !ended && role === 'spectator') {
+          empty.textContent = 'No messages yet. Your spectator messages stay hidden from players until the match ends.';
+        } else if (policy === 'fair' && !ended) {
+          empty.textContent = 'No messages yet. Spectator messages will appear here once the match ends.';
+        } else {
+          empty.textContent = 'No messages yet. Say hello!';
+        }
         dom.chatMessages.appendChild(empty);
         return;
       }
       const frag = document.createDocumentFragment();
       for (const item of list) {
+        const isSpecMsg = item.role === 'spectator' || item.channel === 'spectator';
         const row = document.createElement('div');
-        row.className = 'bp-chat-row';
+        row.className = 'bp-chat-row' + (isSpecMsg ? ' is-spectator' : '');
         row.style.cssText = 'padding:4px 6px;font-size:.8rem;line-height:1.38;word-break:break-word;';
+        if (isSpecMsg) {
+          const tag = document.createElement('span');
+          tag.className = 'bp-chat-spec-tag';
+          tag.textContent = 'Spectator';
+          row.appendChild(tag);
+        }
         const who = document.createElement('strong');
         who.style.color = item.seat === 1 ? '#f2cf88' : (item.seat === 2 ? '#9ed4ff' : '#9bf0c2');
         who.textContent = `${item.from}: `;
@@ -4922,25 +5810,22 @@
       dom.chatMessages.scrollTop = dom.chatMessages.scrollHeight;
     }
 
-    function bumpChatUnread() {
-      if (chatMuted) return;
+    function bumpChatUnread(delta = 1) {
+      if (chatMuted || delta <= 0) return;
       const chatPaneActive = dom.tabChat && dom.tabChat.classList.contains('active');
       if (chatPaneActive) {
         unreadCount = 0;
       } else {
-        unreadCount++;
+        unreadCount += delta;
       }
-      if (dom.chatUnreadBadge) {
-        dom.chatUnreadBadge.textContent = unreadCount > 0 ? String(unreadCount) : '';
-        dom.chatUnreadBadge.style.display = unreadCount > 0 ? 'inline-flex' : 'none';
-      }
+      syncUnreadBadges();
     }
 
     // -------------------------------------------------------------------------
     // Local Built-In AI & Sandboxed Web Worker Bot Turn Driver
     // -------------------------------------------------------------------------
     async function maybeDriveLocalAiOrBotTurn() {
-      if (!isSessionActive() || isSessionEnded()) return;
+      if (!isSessionActive() || isSessionEnded() || isMatchAwaitingStart()) return;
       const role = getMyRole();
       if (role !== 'player') return;
       const mySeat = getMySeat();
@@ -4986,7 +5871,7 @@
         const incMs = clk ? clk.incMs : 0;
         const maxThinkMs = myRemMs > 0
           ? Math.max(200, Math.min(8000, Math.floor(myRemMs / 18) + Math.floor(incMs * 0.75), myRemMs - 400))
-          : 4500;
+          : 0;
         await new Promise((r) => setTimeout(r, 75));
         if (!isStillSameTurn()) {
           if (aiTurnLockKey === lockKey) aiTurnLockKey = '';
@@ -5094,34 +5979,151 @@
           break;
         case 'SNAPSHOT_APPLIED':
           hideOfferBanner();
-          localPendingRematch = false;
+          localPendingRematch = null;
           incomingRematchOffer = null;
+          lastRematchNotice = null;
+          opponentLeftInfo = null;
           renderChatChannelBar();
           renderChatMessages();
           if (clientEngine?.matchEnded && clientEngine.endInfo) {
             hostApi.applyMatchEnd(clientEngine.endInfo);
           }
           syncShellOnlineState();
+          if (isMatchAwaitingStart() && clientEngine) {
+            hostApi.setStatus(`Waiting for ${clientEngine.ticket.hostName} to start the match…`, false);
+          }
           break;
-        case 'GUEST_JOINED':
-          if (activeDialog && activeDialog.dataset?.bpModal === 'invite' && activeDialog.dataset?.autoCloseOnJoin === '1') {
+        case 'GUEST_JOINED': {
+          opponentLeftInfo = null;
+          hostApi.playSound?.('hint');
+          if (isMatchAwaitingStart()) {
+            const oppName = getOpponentDisplayName();
+            if (activeDialog && activeDialog.dataset?.bpModal === 'invite') {
+              openInviteModal();
+            }
+            hostApi.setStatus(`${oppName} joined — invite spectators, then click Start Match!`, false);
+            showOfferBanner(
+              `${oppName} joined — invite spectators if desired, then click Start Match.`,
+              () => startMatchNow(),
+              () => openInviteModal(),
+              '▶ Start Match',
+              'Invite Spectators'
+            );
+          } else {
+            if (activeDialog && activeDialog.dataset?.bpModal === 'invite' && activeDialog.dataset?.autoCloseOnJoin === '1') {
+              closeActiveDialog();
+            }
+            hostApi.setStatus('Opponent joined — match is live!', false);
+          }
+          syncShellOnlineState();
+          break;
+        }
+        case 'MATCH_START': {
+          hideOfferBanner();
+          if (activeDialog && activeDialog.dataset?.bpModal === 'invite' && activeDialog.dataset?.awaitingStart === '1') {
             closeActiveDialog();
           }
           hostApi.playSound?.('hint');
-          hostApi.setStatus(`Opponent joined — match is live!`, false);
+          const stNow = hostApi.getGameState();
+          const role = getMyRole();
+          if (role === 'spectator') {
+            hostApi.setStatus('Match started!', false);
+          } else if (stNow && stNow.turn === getMySeat() && getMySeatType() === 'human') {
+            hostApi.setStatus('Match started — your turn!', false);
+          } else {
+            hostApi.setStatus('Match started!', false);
+          }
           syncShellOnlineState();
           break;
+        }
         case 'GUEST_RECONNECTED':
+          opponentLeftInfo = null;
+          hideOfferBanner();
           hostApi.setStatus('Opponent reconnected and resynced.', false);
           syncShellOnlineState();
           break;
-        case 'GUEST_DISCONNECTED':
-          hostApi.setStatus('Opponent disconnected — clock keeps running while awaiting reconnect…', false);
+        case 'GUEST_DISCONNECTED': {
+          const oppName = getOpponentDisplayName();
+          localPendingRematch = null;
+          incomingRematchOffer = null;
+          hideOfferBanner();
+          const perm = Boolean(ev.permanent);
+          const msg = perm
+            ? `${oppName} left the room — rematch unavailable.`
+            : `${oppName} disconnected — waiting for reconnect…`;
+          opponentLeftInfo = { permanent: perm, reason: perm ? 'left' : 'disconnected', name: oppName, message: msg };
+          const clk = getActiveClockObj();
+          const liveTimed = !isSessionEnded() && Boolean(clk && clk.isTimed());
+          hostApi.setStatus(
+            perm
+              ? msg
+              : (liveTimed ? `${oppName} disconnected — clock keeps running while awaiting reconnect…` : msg),
+            false
+          );
           syncShellOnlineState();
           break;
+        }
+        case 'PEER_LEFT': {
+          const leftName = ev.name || getOpponentDisplayName();
+          localPendingRematch = null;
+          incomingRematchOffer = null;
+          lastRematchNotice = null;
+          hideOfferBanner();
+          const msg = `${leftName} left the room — rematch unavailable.`;
+          opponentLeftInfo = { permanent: true, reason: 'left', name: leftName, message: msg };
+          hostApi.playSound?.('hint');
+          if (getMyRole() === 'player') {
+            hostApi.setStatus(isSessionEnded() ? msg : `${leftName} left the room.`, false);
+            if (!isSessionEnded()) {
+              showOfferBanner(
+                `${leftName} left the room.`,
+                () => leaveRoom({ toOffline: true }),
+                () => {},
+                'Leave Room',
+                'Stay'
+              );
+            }
+          } else {
+            hostApi.setStatus(`${leftName} left the room.`, false);
+          }
+          syncShellOnlineState();
+          break;
+        }
+        case 'ROOM_CLOSED': {
+          const hostName = ev.hostName || clientEngine?.ticket?.hostName || 'Host';
+          localPendingRematch = null;
+          incomingRematchOffer = null;
+          lastRematchNotice = null;
+          hideOfferBanner();
+          safeSessionRemove(SESSION_KEY);
+          const msg = `${hostName} left and closed the room.`;
+          opponentLeftInfo = { permanent: true, reason: 'closed', name: hostName, message: msg };
+          hostApi.playSound?.('hint');
+          hostApi.setStatus(msg, false);
+          if (!isSessionEnded() || getMyRole() === 'spectator') {
+            showOfferBanner(
+              msg,
+              () => leaveRoom({ toOffline: true }),
+              () => {},
+              'Leave Room',
+              'Dismiss'
+            );
+          }
+          syncShellOnlineState();
+          renderChatChannelBar();
+          break;
+        }
         case 'SPECTATOR_JOINED':
         case 'SPECTATOR_LEFT':
         case 'ROOM_META':
+          if (hostEngine && activeDialog && activeDialog.dataset?.bpModal === 'invite') {
+            const noteEl = activeDialog.querySelector('[data-invite-status]');
+            if (noteEl && hostEngine.guestProfile) {
+              noteEl.textContent = isMatchAwaitingStart()
+                ? `${hostEngine.guestProfile.name} joined! Share this link to invite spectators (${hostEngine.spectators.size}/${hostEngine.maxSpectators}), then click Start Match when ready.`
+                : `Connected against ${hostEngine.guestProfile.name}. Spectators (${hostEngine.spectators.size}/${hostEngine.maxSpectators}) can still join with this link.`;
+            }
+          }
           syncShellOnlineState();
           break;
         case 'MOVE_COMMITTED':
@@ -5192,7 +6194,9 @@
           break;
         case 'MATCH_END':
           hideOfferBanner();
-          localPendingRematch = false;
+          localPendingRematch = null;
+          incomingRematchOffer = null;
+          lastRematchNotice = null;
           hostApi.applyMatchEnd(ev);
           syncShellOnlineState({ matchEnded: true });
           renderChatChannelBar();
@@ -5201,39 +6205,81 @@
         case 'SPECTATOR_CHAT_UNLOCK':
           renderChatChannelBar();
           renderChatMessages();
+          if (Array.isArray(ev.spectatorChat) && ev.spectatorChat.length > 0 && getMyRole() === 'player') {
+            bumpChatUnread(ev.spectatorChat.length);
+          }
           break;
+        case 'REMATCH_OFFER_SENT': {
+          incomingRematchOffer = null;
+          lastRematchNotice = null;
+          hideOfferBanner();
+          const sw = Boolean(ev.swapSides);
+          localPendingRematch = { swapSides: sw };
+          const sideTxt = sw ? 'Swap Sides' : 'Same Sides';
+          const oppName = getOpponentDisplayName();
+          const verb = ev.superseded ? 'counter-offer sent' : (ev.updated ? 'offer updated' : 'offer sent');
+          hostApi.setStatus(`Rematch ${verb} (${sideTxt}) — waiting for ${oppName}…`, false);
+          syncShellOnlineState();
+          break;
+        }
         case 'REMATCH_OFFER': {
-          localPendingRematch = false;
-          incomingRematchOffer = { bySeat: ev.bySeat, swapSides: Boolean(ev.swapSides) };
-          const swapTxt = ev.swapSides ? ' (Swap Sides)' : ' (Same Sides)';
+          localPendingRematch = null;
+          lastRematchNotice = null;
+          const sw = Boolean(ev.swapSides);
+          incomingRematchOffer = {
+            bySeat: ev.bySeat,
+            swapSides: sw,
+            superseded: Boolean(ev.superseded),
+            updated: Boolean(ev.updated),
+          };
+          const swapTxt = sw ? 'Swap Sides' : 'Same Sides';
+          const oppName = getOpponentDisplayName();
+          const bannerMsg = ev.superseded
+            ? `Different sides requested — ${oppName}'s Rematch (${swapTxt}) is active.`
+            : `${oppName} offered a Rematch (${swapTxt}).`;
+          hostApi.playSound?.('hint');
+          hostApi.setStatus(bannerMsg, false);
           showOfferBanner(
-            `Opponent offered a Rematch${swapTxt}.`,
-            () => {
-              incomingRematchOffer = null;
-              if (hostEngine) hostEngine.respondRematchFromHost(true);
-              else clientEngine?.sendRematchResponse(true);
-            },
-            () => {
-              incomingRematchOffer = null;
-              if (hostEngine) hostEngine.respondRematchFromHost(false);
-              else clientEngine?.sendRematchResponse(false);
-            }
+            bannerMsg,
+            () => acceptIncomingRematch(),
+            () => declineIncomingRematch(),
+            `Accept (${swapTxt})`,
+            'Decline'
           );
+          syncShellOnlineState();
           break;
         }
         case 'REMATCH_RESPONSE':
-          localPendingRematch = false;
+          localPendingRematch = null;
           incomingRematchOffer = null;
-          if (!ev.accept) hostApi.setStatus('Rematch offer declined.', false);
+          if (!ev.accept && !ev.counter) {
+            const msg = `${getOpponentDisplayName()} declined the rematch offer.`;
+            lastRematchNotice = { kind: 'declined', text: msg };
+            hostApi.setStatus(msg, false);
+          }
+          syncShellOnlineState();
+          break;
+        case 'REMATCH_CANCELLED':
+          if (ev.bySeat !== getMySeat()) {
+            if (incomingRematchOffer) {
+              incomingRematchOffer = null;
+              hideOfferBanner();
+              const msg = `${getOpponentDisplayName()} cancelled the rematch request.`;
+              lastRematchNotice = { kind: 'cancelled', text: msg };
+              hostApi.setStatus(msg, false);
+            }
+          } else {
+            localPendingRematch = null;
+          }
+          syncShellOnlineState();
           break;
         case 'REMATCH_START':
           hideOfferBanner();
-          localPendingRematch = false;
+          localPendingRematch = null;
           incomingRematchOffer = null;
+          lastRematchNotice = null;
+          opponentLeftInfo = null;
           aiTurnLockKey = '';
-          if (activeChatChan === 'spectator' && (hostEngine?.policy === 'fair' || clientEngine?.policy === 'fair') && getMyRole() === 'player') {
-            activeChatChan = 'match';
-          }
           renderChatChannelBar();
           renderChatMessages();
           if (getMyRole() === 'player' && getMySeatType() === 'worker_bot' && loadedBotScript) {
@@ -5241,7 +6287,7 @@
               localBotRunner.destroy();
               localBotRunner = null;
             }
-            syncShellOnlineState({ matchEnded: false, endInfo: null });
+            syncShellOnlineState({ matchEnded: false, endInfo: null, rematch: null });
             prepareLocalWorkerBotIfSelected('worker_bot', getMySeat())
               .then(() => {
                 aiTurnLockKey = '';
@@ -5249,16 +6295,27 @@
               })
               .catch((err) => hostApi.setStatus(`Worker Bot rematch init error: ${err?.message || err}`, false));
           } else {
-            syncShellOnlineState({ matchEnded: false, endInfo: null });
+            syncShellOnlineState({ matchEnded: false, endInfo: null, rematch: null });
           }
           break;
         case 'CHAT_EVENT':
           renderChatMessages();
           bumpChatUnread();
           break;
-        case 'DISCONNECTED':
+        case 'DISCONNECTED': {
+          const oppName = getOpponentDisplayName();
+          localPendingRematch = null;
+          incomingRematchOffer = null;
+          opponentLeftInfo = {
+            permanent: false,
+            reason: 'disconnected',
+            name: oppName,
+            message: `${oppName} disconnected — waiting for reconnect…`,
+          };
           hostApi.setStatus('Connection interrupted — attempting automatic reconnect…', true);
+          syncShellOnlineState();
           break;
+        }
         case 'RECONNECTING':
           hostApi.setStatus(`Reconnecting to room (attempt ${ev.attempt})…`, true);
           break;
@@ -5273,9 +6330,19 @@
           );
           break;
         case 'RECONNECT_REJECTED':
-        case 'RECONNECT_EXHAUSTED':
-          hostApi.setStatus(`Disconnected from room (${ev.error || 'host unreachable'}).`, false);
+        case 'RECONNECT_EXHAUSTED': {
+          const oppName = getOpponentDisplayName();
+          const detail = ev.error || 'host unreachable';
+          opponentLeftInfo = {
+            permanent: true,
+            reason: 'unreachable',
+            name: oppName,
+            message: `Disconnected from room (${detail}) — rematch unavailable.`,
+          };
+          hostApi.setStatus(`Disconnected from room (${detail}).`, false);
+          syncShellOnlineState();
           break;
+        }
         case 'ERROR':
           if (ev.message) hostApi.setStatus(ev.message, false);
           break;
@@ -5380,7 +6447,12 @@
         body.appendChild(warn);
       } else {
         const chosenReg = OFFICIAL_N0_RELAYS.find((r) => r.id === hostParams.regionChoice);
-        const regText = chosenReg ? chosenReg.label : 'Auto-Selected Nearest Region (US East, US West, Europe, or Asia-Pacific)';
+        const autoEst = getAutoRelayEstimate();
+        const regText = chosenReg
+          ? chosenReg.label
+          : (autoEst.ms !== null
+            ? `Auto-Selected Nearest Region (${autoEst.relay.label} · ${autoEst.ms} ms)`
+            : `Auto-Selected Nearest Region (est. ${autoEst.relay.label})`);
         const box = document.createElement('div');
         box.className = 'bp-onl-notice';
         const lines = [
@@ -5444,13 +6516,14 @@
         else vEl.appendChild(vNodeOrText);
         kv.appendChild(kEl);
         kv.appendChild(vEl);
+        return vEl;
       };
       addKv('Game', t.gameInfo.title);
       addKv('Host', t.hostName);
       if (t.goRules) addKv('Scoring', formatGoRulesLabel(t.goRules));
       addKv('Policy', t.policy === 'fair' ? 'Fair Play (Engine Locked)' : 'Open / Teaching');
       addKv('Clock', formatClockSpecLabel(t.clockCfg));
-      addKv('Spectators', t.allowSpectators ? 'Allowed' : 'Disabled (1v1 Only)');
+      const specKvVal = addKv('Spectators', t.allowSpectators ? `Allowed (up to ${t.maxSpectators || MAX_SPECTATORS})` : 'Disabled (1v1 Only)');
 
       const relayBadge = document.createElement('span');
       if (t.isOfficialN0) {
@@ -5511,6 +6584,11 @@
         body.appendChild(notice);
       }
 
+      const roomFullNotice = document.createElement('div');
+      roomFullNotice.className = 'bp-onl-notice';
+      roomFullNotice.style.display = 'none';
+      body.appendChild(roomFullNotice);
+
       // Join options: Name, Role (Player / Spectator), Seat Controller
       const formGrid = document.createElement('div');
       formGrid.className = 'bp-onl-grid2';
@@ -5523,16 +6601,20 @@
       const nameInp = document.createElement('input');
       nameInp.className = 'bp-onl-inp';
       nameInp.maxLength = 24;
-      const savedName = safeLocalGet('bp_display_name_v1') || '';
+      const savedPlayerName = safeLocalGet(STORAGE_PLAYER_NAME) || '';
+      const savedSpectatorName = safeLocalGet(STORAGE_SPECTATOR_NAME) || '';
       const hostNameLower = String(t.hostName || '').toLowerCase();
-      const savedMatchesHost = Boolean(savedName && hostNameLower && savedName.toLowerCase() === hostNameLower);
+      const savedPlayerMatchesHost = Boolean(savedPlayerName && hostNameLower && savedPlayerName.toLowerCase() === hostNameLower);
       const getDefaultJoinName = (role) => {
-        const roleFallback = role === 'spectator' ? 'Spectator' : 'Challenger';
-        if (opts.defaultName) return sanitizeDisplayName(opts.defaultName, roleFallback);
-        if (!savedName || savedMatchesHost) return roleFallback;
-        return savedName;
+        if (role === 'spectator') {
+          if (opts.defaultName) return sanitizeDisplayName(opts.defaultName, 'Anonymous');
+          return savedSpectatorName || 'Anonymous';
+        }
+        if (opts.defaultName) return sanitizeDisplayName(opts.defaultName, 'Challenger');
+        if (!savedPlayerName || savedPlayerMatchesHost) return 'Challenger';
+        return savedPlayerName;
       };
-      const initialRole = (t.allowSpectators && opts.defaultRole === 'spectator') ? 'spectator' : 'player';
+      const initialRole = (t.allowSpectators && (opts.defaultRole === 'spectator' || opts.roomFullHint)) ? 'spectator' : 'player';
       let lastAutoName = getDefaultJoinName(initialRole);
       nameInp.value = lastAutoName;
       nameWrap.appendChild(nameLbl);
@@ -5553,7 +6635,7 @@
         const optSpec = document.createElement('option');
         optSpec.value = 'spectator';
         optSpec.textContent = 'Watch as Spectator';
-        if (opts.defaultRole === 'spectator') optSpec.selected = true;
+        if (initialRole === 'spectator') optSpec.selected = true;
         roleSel.appendChild(optSpec);
       }
       roleWrap.appendChild(roleLbl);
@@ -5592,15 +6674,26 @@
       }
       body.appendChild(seatWrap);
 
-      roleSel.addEventListener('change', () => {
+      const joinDiffPicker = createAiDifficultyPicker(() => (
+        roleSel.value === 'spectator' ? null : parseSeatChoice(seatSel.value)
+      ));
+      body.appendChild(joinDiffPicker.el);
+
+      const syncRoleUi = () => {
         const isSpec = roleSel.value === 'spectator';
         seatWrap.style.display = isSpec ? 'none' : 'flex';
-        if (!opts.defaultName && (!savedName || savedMatchesHost) && nameInp.value === lastAutoName) {
+        joinDiffPicker.refresh();
+        if (!opts.defaultName && nameInp.value === lastAutoName) {
           lastAutoName = getDefaultJoinName(roleSel.value);
           nameInp.value = lastAutoName;
         }
+      };
+
+      seatSel.addEventListener('change', () => {
+        joinDiffPicker.refresh();
       });
-      seatWrap.style.display = roleSel.value === 'spectator' ? 'none' : 'flex';
+      roleSel.addEventListener('change', syncRoleUi);
+      syncRoleUi();
 
       const errEl = document.createElement('div');
       errEl.className = 'bp-onl-err';
@@ -5608,9 +6701,17 @@
 
       let inFlightJoin = false;
       let modalClosed = false;
+      let probeAc = null;
+      const cancelRoomProbe = () => {
+        if (probeAc) {
+          try { probeAc.abort(); } catch (_) {}
+          probeAc = null;
+        }
+      };
       const abortInFlightJoin = () => {
         if (modalClosed) return;
         modalClosed = true;
+        cancelRoomProbe();
         if (inFlightJoin && clientEngine) {
           leaveRoom({ silent: true, keepPersisted: true });
         }
@@ -5633,13 +6734,90 @@
         ? 'Confirm IP Risk & Connect'
         : (needFirstTimeN0Ack ? 'Accept & Join' : 'Connect & Join');
 
+      let opponentSeatLocked = false;
+      const applyRoomSeatTakenUI = (statusInfo = null) => {
+        opponentSeatLocked = true;
+        optPlay.disabled = true;
+        optPlay.textContent = 'Play Match (Opponent — Seat Taken)';
+
+        let pairText = '';
+        if (statusInfo && statusInfo.seats) {
+          const p1 = statusInfo.seats[1]?.name;
+          const p2 = statusInfo.seats[2]?.name;
+          if (p1 && p2 && !String(p2).includes('Waiting')) {
+            pairText = ` (${p1} vs ${p2})`;
+          }
+        }
+        const allowSpec = statusInfo && typeof statusInfo.allowSpectators === 'boolean'
+          ? statusInfo.allowSpectators
+          : t.allowSpectators;
+        const specFull = Boolean(
+          statusInfo &&
+          Number.isInteger(statusInfo.spectatorCount) &&
+          Number.isInteger(statusInfo.maxSpectators) &&
+          statusInfo.spectatorCount >= statusInfo.maxSpectators
+        );
+        if (statusInfo && Number.isInteger(statusInfo.spectatorCount) && allowSpec) {
+          specKvVal.textContent = `Allowed (${statusInfo.spectatorCount}/${statusInfo.maxSpectators || t.maxSpectators || MAX_SPECTATORS} watching)`;
+        }
+
+        if (allowSpec && !specFull) {
+          roleSel.value = 'spectator';
+          syncRoleUi();
+          roomFullNotice.style.display = 'block';
+          roomFullNotice.textContent = `Opponent seat is already taken${pairText} — Watch as Spectator is selected automatically.`;
+          btnJoin.disabled = false;
+          btnJoin.textContent = isCustomRelay
+            ? 'Confirm IP Risk & Join as Spectator'
+            : (needFirstTimeN0Ack ? 'Accept & Join as Spectator' : 'Join as Spectator');
+        } else {
+          roomFullNotice.style.display = 'none';
+          btnJoin.disabled = true;
+          errEl.textContent = specFull
+            ? `Room and spectator lounge are full (${statusInfo.spectatorCount}/${statusInfo.maxSpectators}).`
+            : `Opponent seat is already taken${pairText} and spectators are disabled for this room.`;
+        }
+      };
+
+      if (opts.roomFullHint) {
+        applyRoomSeatTakenUI(null);
+      } else {
+        const hasN0Consent = safeLocalGet(STORAGE_ACK_N0_GUEST) === '1' || safeLocalGet(STORAGE_ACK_N0_HOST) === '1';
+        if (t.isOfficialN0 && !opts.resumeToken && hasN0Consent) {
+          probeAc = typeof AbortController === 'function' ? new AbortController() : null;
+          const sig = probeAc ? probeAc.signal : null;
+          probeRoomStatus(transport, t, { signal: sig, timeoutMs: 8000 }).then((status) => {
+            if (!status || modalClosed || inFlightJoin || (sig && sig.aborted)) return;
+            if (status.roomFull) {
+              applyRoomSeatTakenUI(status);
+            } else if (status.allowSpectators && Number.isInteger(status.spectatorCount) && status.spectatorCount > 0) {
+              specKvVal.textContent = `Allowed (${status.spectatorCount}/${status.maxSpectators || t.maxSpectators || MAX_SPECTATORS} watching)`;
+            }
+          }).catch(() => {});
+        }
+      }
+
       btnJoin.addEventListener('click', async () => {
+        cancelRoomProbe();
+        if (opponentSeatLocked && roleSel.value === 'player') {
+          if (t.allowSpectators) {
+            roleSel.value = 'spectator';
+            syncRoleUi();
+          } else {
+            errEl.textContent = 'Opponent seat is already taken and spectators are disabled.';
+            return;
+          }
+        }
         btnJoin.disabled = true;
         errEl.textContent = '';
         const isPlayerRole = roleSel.value === 'player';
-        const chosenName = sanitizeDisplayName(nameInp.value, isPlayerRole ? 'Challenger' : 'Spectator');
-        if (!savedMatchesHost || chosenName !== lastAutoName) {
-          safeLocalSet('bp_display_name_v1', chosenName);
+        const chosenName = sanitizeDisplayName(nameInp.value, isPlayerRole ? 'Challenger' : 'Anonymous');
+        if (isPlayerRole) {
+          if (!savedPlayerMatchesHost || chosenName !== lastAutoName) {
+            safeLocalSet(STORAGE_PLAYER_NAME, chosenName);
+          }
+        } else {
+          safeLocalSet(STORAGE_SPECTATOR_NAME, chosenName);
         }
         if (t.isOfficialN0) safeLocalSet(STORAGE_ACK_N0_GUEST, '1');
 
@@ -5660,6 +6838,13 @@
         } catch (err) {
           inFlightJoin = false;
           if (modalClosed) return;
+          if (err?.protocolCode === 'ROOM_FULL' || String(err?.message || '').includes('already claimed')) {
+            applyRoomSeatTakenUI({ roomFull: true, allowSpectators: t.allowSpectators });
+            errEl.textContent = t.allowSpectators
+              ? 'Opponent seat is already taken — switched to Spectator. Click "Join as Spectator" to watch.'
+              : 'Opponent seat is already taken and spectators are disabled.';
+            return;
+          }
           btnJoin.disabled = false;
           errEl.textContent = String(err?.message || err);
         }
@@ -5674,20 +6859,26 @@
     // 3. Invite Share Modal (after Host binds)
     function openInviteModal() {
       if (!hostEngine || !hostEngine.ticket) return;
+      const hasGuest = Boolean(hostEngine.guestProfile);
+      const awaitingStart = isMatchAwaitingStart();
+      const roleSuffix = hasGuest ? '&role=spectator' : '';
       const shareLink = typeof location !== 'undefined'
-        ? `${location.origin}${location.pathname}#join=${hostEngine.ticket}`
-        : `#join=${hostEngine.ticket}`;
+        ? `${location.origin}${location.pathname}#join=${hostEngine.ticket}${roleSuffix}`
+        : `#join=${hostEngine.ticket}${roleSuffix}`;
       const regStr = hostEngine.relayInfo?.isOfficialN0
         ? `Official n0 · ${hostEngine.relayInfo.regionInfo?.label || hostEngine.relayInfo.hostname}`
         : `Custom Relay · ${hostEngine.relayInfo?.hostname || ''}`;
 
-      const hasGuest = Boolean(hostEngine.guestProfile);
+      const eyebrowText = awaitingStart
+        ? 'Opponent Joined · Ready to Start'
+        : (hasGuest ? 'Room Live · Invite Spectators' : 'Room Ready · Waiting for Peers');
       const { dlg, body, foot } = createModalShell(
-        hasGuest ? 'Room Live · Invite Spectators' : 'Room Ready · Waiting for Peers',
-        'Share Invite Link or Ticket'
+        eyebrowText,
+        hasGuest ? 'Invite Spectators or Share Ticket' : 'Share Invite Link or Ticket'
       );
       dlg.dataset.bpModal = 'invite';
-      dlg.dataset.autoCloseOnJoin = hasGuest ? '0' : '1';
+      dlg.dataset.autoCloseOnJoin = (hasGuest || hostEngine.hostSeatType !== 'human') ? '0' : '1';
+      dlg.dataset.awaitingStart = awaitingStart ? '1' : '0';
 
       const badgeRow = document.createElement('div');
       const b = document.createElement('span');
@@ -5700,7 +6891,9 @@
       linkRow.className = 'bp-onl-row';
       const lLbl = document.createElement('label');
       lLbl.className = 'bp-onl-lbl';
-      lLbl.textContent = 'Direct Invite Link (#join= fragment — never sent to web server logs)';
+      lLbl.textContent = hasGuest
+        ? 'Direct Spectator Invite Link (#join= fragment — auto-selects Spectator)'
+        : 'Direct Invite Link (#join= fragment — never sent to web server logs)';
       const lInp = document.createElement('input');
       lInp.className = 'bp-onl-inp';
       lInp.readOnly = true;
@@ -5724,9 +6917,16 @@
 
       const statusNote = document.createElement('div');
       statusNote.className = 'bp-onl-notice';
-      statusNote.textContent = hostEngine.guestProfile
-        ? `Connected against ${hostEngine.guestProfile.name}. Spectators (${hostEngine.spectators.size}/${MAX_SPECTATORS}) can still join with this link.`
-        : 'Send this link to your friend. The board unlocks automatically as soon as they join.';
+      statusNote.dataset.inviteStatus = '1';
+      if (awaitingStart) {
+        statusNote.textContent = `${hostEngine.guestProfile.name} joined! Share this link to invite spectators (${hostEngine.spectators.size}/${hostEngine.maxSpectators}), then click Start Match when ready.`;
+      } else if (hasGuest) {
+        statusNote.textContent = `Connected against ${hostEngine.guestProfile.name}. Spectators (${hostEngine.spectators.size}/${hostEngine.maxSpectators}) can still join with this link.`;
+      } else if (hostEngine.hostSeatType !== 'human') {
+        statusNote.textContent = 'Send this link to your opponent. Once they join, the match will wait for you to click Start Match so you have time to invite spectators.';
+      } else {
+        statusNote.textContent = 'Send this link to your friend. The board unlocks automatically as soon as they join.';
+      }
       body.appendChild(statusNote);
 
       const copyText = async (txt, btn, doneLbl) => {
@@ -5754,13 +6954,24 @@
 
       const btnCopyLink = document.createElement('button');
       btnCopyLink.type = 'button';
-      btnCopyLink.className = 'btn primary';
-      btnCopyLink.textContent = 'Copy Invite Link';
+      btnCopyLink.className = awaitingStart ? 'btn' : 'btn primary';
+      btnCopyLink.textContent = hasGuest ? 'Copy Spectator Link' : 'Copy Invite Link';
       btnCopyLink.addEventListener('click', () => copyText(shareLink, btnCopyLink, 'Copied Link ✓'));
 
       foot.appendChild(btnClose);
       foot.appendChild(btnCopyCode);
       foot.appendChild(btnCopyLink);
+      if (awaitingStart) {
+        const btnStart = document.createElement('button');
+        btnStart.type = 'button';
+        btnStart.className = 'btn primary';
+        btnStart.textContent = '▶ Start Match';
+        btnStart.addEventListener('click', () => {
+          closeActiveDialog();
+          startMatchNow();
+        });
+        foot.appendChild(btnStart);
+      }
     }
 
     // 4. Main Online Lobby Dialog (Create Room | Join Room | Sandboxed Worker Bot)
@@ -5774,7 +6985,15 @@
         return;
       }
 
-      const { body, foot } = createModalShell('End-to-End Encrypted P2P · iroh QUIC', 'Online Tabletop & Custom Bots');
+      const { dlg, body, foot } = createModalShell('End-to-End Encrypted P2P · iroh QUIC', 'Online Tabletop & Custom Bots');
+      let relayProbeAc = null;
+      const cancelRelayProbe = () => {
+        if (relayProbeAc) {
+          try { relayProbeAc.abort(); } catch (_) {}
+          relayProbeAc = null;
+        }
+      };
+      dlg.addEventListener('close', cancelRelayProbe);
 
       const tabBar = document.createElement('div');
       tabBar.className = 'bp-onl-tabs';
@@ -5790,6 +7009,7 @@
       errEl.className = 'bp-onl-err';
 
       const renderPane = () => {
+        cancelRelayProbe();
         paneContainer.innerHTML = '';
         foot.innerHTML = '';
         errEl.textContent = '';
@@ -5812,7 +7032,7 @@
           const nameInp = document.createElement('input');
           nameInp.className = 'bp-onl-inp';
           nameInp.maxLength = 24;
-          nameInp.value = safeLocalGet('bp_display_name_v1') || 'Host';
+          nameInp.value = safeLocalGet(STORAGE_PLAYER_NAME) || 'Host';
           nameRow.appendChild(nameInp);
 
           const sideRow = document.createElement('div');
@@ -5930,7 +7150,13 @@
           seatRow.appendChild(seatSel);
           paneContainer.appendChild(seatRow);
 
-          // Allow Spectators is ON by default across all modes!
+          const hostDiffPicker = createAiDifficultyPicker(() => parseSeatChoice(seatSel.value));
+          paneContainer.appendChild(hostDiffPicker.el);
+          seatSel.addEventListener('change', () => {
+            hostDiffPicker.refresh();
+          });
+
+          // Allow Spectators is ON by default across all modes, with Host-configurable cap (1–100)
           const checks = document.createElement('div');
           checks.className = 'bp-onl-checks';
           const chkSpec = document.createElement('input');
@@ -5938,7 +7164,26 @@
           chkSpec.checked = true;
           const lblSpec = document.createElement('label');
           lblSpec.appendChild(chkSpec);
-          lblSpec.appendChild(document.createTextNode('Allow Spectators (live analysis lounge)'));
+          lblSpec.appendChild(document.createTextNode('Allow Spectators'));
+
+          const specCapWrap = document.createElement('label');
+          specCapWrap.style.cssText = 'display:inline-flex;align-items:center;gap:5px;font-size:.78rem;color:var(--cream-muted,#cbbba2);';
+          specCapWrap.appendChild(document.createTextNode('Max:'));
+          const specCapInp = document.createElement('input');
+          specCapInp.type = 'number';
+          specCapInp.min = '1';
+          specCapInp.max = String(MAX_SPECTATORS_LIMIT);
+          specCapInp.value = String(MAX_SPECTATORS);
+          specCapInp.className = 'bp-onl-inp';
+          specCapInp.style.cssText = 'width:62px;padding:3px 6px;font-size:.78rem;text-align:center;';
+          specCapInp.setAttribute('aria-label', `Max spectators (1 to ${MAX_SPECTATORS_LIMIT})`);
+          specCapWrap.appendChild(specCapInp);
+          specCapWrap.appendChild(document.createTextNode(`(1–${MAX_SPECTATORS_LIMIT})`));
+
+          chkSpec.addEventListener('change', () => {
+            specCapInp.disabled = !chkSpec.checked;
+            specCapWrap.style.opacity = chkSpec.checked ? '1' : '0.45';
+          });
 
           const chkAi = document.createElement('input');
           chkAi.type = 'checkbox';
@@ -5947,6 +7192,7 @@
           lblAi.appendChild(chkAi);
           lblAi.appendChild(document.createTextNode('Allow AI / Bot Seats'));
           checks.appendChild(lblSpec);
+          checks.appendChild(specCapWrap);
           checks.appendChild(lblAi);
           paneContainer.appendChild(checks);
 
@@ -5956,15 +7202,30 @@
           regRow.innerHTML = '<label class="bp-onl-lbl">Relay Region (Privacy & Latency)</label>';
           const regSel = document.createElement('select');
           regSel.className = 'bp-onl-sel';
+          const autoEst = getAutoRelayEstimate();
+          const canLiveProbe = !isMockNet && safeLocalGet(STORAGE_ACK_N0_HOST) === '1' && typeof fetch === 'function';
           const oAuto = document.createElement('option');
           oAuto.value = 'auto';
-          oAuto.textContent = 'Auto (Nearest Official n0 Relay)';
+          if (autoEst.ms !== null) {
+            oAuto.textContent = `Auto (Nearest: ${autoEst.relay.label} · ${autoEst.ms} ms)`;
+          } else if (autoEst.source === 'session') {
+            oAuto.textContent = `Auto (Nearest: ${autoEst.relay.label})`;
+          } else {
+            oAuto.textContent = `Auto (Nearest: ${autoEst.relay.label} · ${canLiveProbe ? 'checking…' : 'est.'})`;
+          }
           regSel.appendChild(oAuto);
+          const relayOptionEls = new Map();
           OFFICIAL_N0_RELAYS.forEach((r) => {
             const o = document.createElement('option');
             o.value = r.id;
-            o.textContent = `Official n0 · ${r.label}`;
+            const cachedMs = (lastRelayProbe && (Date.now() - lastRelayProbe.ts) < 120000)
+              ? lastRelayProbe.rtts?.[r.id]
+              : null;
+            o.textContent = Number.isFinite(cachedMs)
+              ? `Official n0 · ${r.label} (${cachedMs} ms)`
+              : `Official n0 · ${r.label}`;
             regSel.appendChild(o);
+            relayOptionEls.set(r.id, o);
           });
           const oCustom = document.createElement('option');
           oCustom.value = 'custom';
@@ -5972,6 +7233,30 @@
           regSel.appendChild(oCustom);
           regRow.appendChild(regSel);
           paneContainer.appendChild(regRow);
+
+          if (canLiveProbe && (!lastRelayProbe || (Date.now() - lastRelayProbe.ts) >= 60000)) {
+            relayProbeAc = typeof AbortController === 'function' ? new AbortController() : null;
+            const sig = relayProbeAc ? relayProbeAc.signal : null;
+            probeOfficialN0Relays(sig).then((probe) => {
+              if (!probe || (sig && sig.aborted) || !oAuto.isConnected) return;
+              const best = OFFICIAL_N0_RELAYS.find((r) => r.id === probe.bestId);
+              const bestMs = probe.rtts?.[probe.bestId];
+              if (best && Number.isFinite(bestMs)) {
+                oAuto.textContent = `Auto (Nearest: ${best.label} · ${bestMs} ms)`;
+              }
+              for (const r of OFFICIAL_N0_RELAYS) {
+                const el = relayOptionEls.get(r.id);
+                const ms = probe.rtts?.[r.id];
+                if (el && Number.isFinite(ms)) {
+                  el.textContent = `Official n0 · ${r.label} (${ms} ms)`;
+                }
+              }
+            }).catch(() => {
+              if (oAuto.isConnected && oAuto.textContent.includes('checking…')) {
+                oAuto.textContent = `Auto (Nearest: ${autoEst.relay.label} · est.)`;
+              }
+            });
+          }
 
           const custRelayRow = document.createElement('div');
           custRelayRow.className = 'bp-onl-row';
@@ -6008,8 +7293,17 @@
               const pr = CLOCK_PRESETS.find((p) => p.id === clkSel.value);
               if (pr) clockCfg = { baseMs: pr.baseMs, incMs: pr.incMs };
             }
+            let maxSpectators = 0;
+            if (chkSpec.checked) {
+              const rawCapNum = Number(specCapInp.value);
+              if (!Number.isInteger(rawCapNum) || rawCapNum < 1 || rawCapNum > MAX_SPECTATORS_LIMIT) {
+                errEl.textContent = `Max spectators must be a whole number between 1 and ${MAX_SPECTATORS_LIMIT}.`;
+                return;
+              }
+              maxSpectators = rawCapNum;
+            }
             const hostName = sanitizeDisplayName(nameInp.value, 'Host');
-            safeLocalSet('bp_display_name_v1', hostName);
+            safeLocalSet(STORAGE_PLAYER_NAME, hostName);
             const hostSeat = sideSel.value === 'rnd' ? (Math.random() < 0.5 ? 1 : 2) : Number(sideSel.value);
 
             const hostParams = {
@@ -6019,6 +7313,7 @@
               hostAiEngineId: seatChoice.engineId,
               policy: polSel.value,
               allowSpectators: chkSpec.checked,
+              maxSpectators,
               allowAiSeats: chkAi.checked,
               clockCfg,
               goRules: goRulesSel ? normalizeGoRules(goRulesSel.value, GAME_ID) : null,
@@ -6058,12 +7353,14 @@
           btnInspect.className = 'btn primary';
           btnInspect.textContent = 'Inspect Ticket →';
           btnInspect.addEventListener('click', () => {
-            const res = decodeTicket(inp.value);
+            const rawVal = inp.value;
+            const res = decodeTicket(rawVal);
             if (!res.ok) {
               errEl.textContent = res.error;
               return;
             }
-            openGuestJoinGate(res.ticket);
+            const roomFullHint = /[&#]role=spectator(?:&|$)/i.test(rawVal);
+            openGuestJoinGate(res.ticket, roomFullHint ? { defaultRole: 'spectator', roomFullHint: true } : {});
           });
           foot.appendChild(btnInspect);
         } else if (curTab === 'bot') {
@@ -6181,6 +7478,7 @@
         hostSeatType: hostParams.hostSeatType,
         policy: hostParams.policy,
         allowSpectators: hostParams.allowSpectators,
+        maxSpectators: hostParams.maxSpectators,
         allowAiSeats: hostParams.allowAiSeats,
         clockCfg: hostParams.clockCfg,
         goRules: hostGoRules,
@@ -6240,10 +7538,15 @@
         throw err;
       }
 
+      if (hostEngine.relayInfo?.isOfficialN0 && hostEngine.relayInfo?.regionInfo?.id) {
+        safeSessionSet(STORAGE_LAST_N0_RELAY, hostEngine.relayInfo.regionInfo.id);
+      }
+
       startHostPersistHeartbeat();
 
       activeChatChan = 'match';
       unreadCount = 0;
+      syncUnreadBadges();
       renderChatChannelBar();
       renderChatMessages();
       if (savedRestore?.matchEnded && savedRestore.endInfo) {
@@ -6304,22 +7607,31 @@
         ? 'spectator'
         : 'match';
       unreadCount = 0;
+      syncUnreadBadges();
       renderChatChannelBar();
       renderChatMessages();
       syncShellOnlineState();
-      hostApi.setStatus(
-        opts.role === 'spectator'
-          ? `Spectating ${decodedTicket.hostName}'s room.`
-          : `Connected as Seat ${clientEngine.assignedSeat}!`,
-        false
-      );
+      if (isMatchAwaitingStart()) {
+        hostApi.setStatus(`Waiting for ${decodedTicket.hostName} to start the match…`, false);
+      } else {
+        hostApi.setStatus(
+          opts.role === 'spectator'
+            ? `Spectating ${decodedTicket.hostName}'s room.`
+            : `Connected as Seat ${clientEngine.assignedSeat}!`,
+          false
+        );
+      }
     }
 
     async function leaveRoom(opts = {}) {
       stopHostPersistHeartbeat();
       hideOfferBanner();
-      localPendingRematch = false;
+      localPendingRematch = null;
       incomingRematchOffer = null;
+      lastRematchNotice = null;
+      opponentLeftInfo = null;
+      unreadCount = 0;
+      syncUnreadBadges();
       aiTurnLockKey = '';
       if (!opts.keepPersisted) safeSessionRemove(SESSION_KEY);
       if (localBotRunner) {
@@ -6338,8 +7650,8 @@
         syncShellOnlineState();
         hostApi.setStatus('Left online room — local play active.', false);
       }
-      if (h) await h.close();
-      if (c) await c.close();
+      if (h) await (opts.silent ? h.close() : h.closeGracefully());
+      if (c) await (opts.silent ? c.close() : c.leaveGracefully());
     }
 
     // Synchronous detach confirmation (works identically with sync `if (!confirmDetachIfOnline())` or `await`!)
@@ -6364,97 +7676,143 @@
       return false;
     }
 
-    function openRematchChoiceModal() {
-      const mySeat = getMySeat();
-      const sideLbl = mySeat === 1 ? (hostApi.CFG?.p1Label || 'P1') : (hostApi.CFG?.p2Label || 'P2');
-      const { body, foot } = createModalShell('Post-Match Rematch', 'Offer Rematch');
-      const note = document.createElement('div');
-      note.className = 'bp-onl-notice';
-      note.textContent = `You played Seat ${mySeat} (${sideLbl}). Choose whether to keep the same sides or swap sides for the next match.`;
-      body.appendChild(note);
+    function acceptIncomingRematch() {
+      if (!isSessionActive() || !isSessionEnded() || getMyRole() !== 'player') return;
+      incomingRematchOffer = null;
+      localPendingRematch = null;
+      lastRematchNotice = null;
+      hideOfferBanner();
+      if (hostEngine) {
+        hostEngine.respondRematchFromHost(true);
+      } else if (clientEngine) {
+        clientEngine.sendRematchResponse(true);
+      }
+      syncShellOnlineState();
+    }
 
-      const btnCancel = document.createElement('button');
-      btnCancel.type = 'button';
-      btnCancel.className = 'btn';
-      btnCancel.textContent = 'Cancel';
-      btnCancel.addEventListener('click', () => closeActiveDialog());
+    function declineIncomingRematch() {
+      if (!isSessionActive() || !isSessionEnded() || getMyRole() !== 'player') return;
+      incomingRematchOffer = null;
+      lastRematchNotice = null;
+      hideOfferBanner();
+      if (hostEngine) {
+        hostEngine.respondRematchFromHost(false);
+      } else if (clientEngine) {
+        clientEngine.sendRematchResponse(false);
+      }
+      hostApi.setStatus('Rematch offer declined.', false);
+      syncShellOnlineState();
+    }
 
-      const btnSame = document.createElement('button');
-      btnSame.type = 'button';
-      btnSame.className = 'btn';
-      btnSame.dataset.rematchChoice = 'same';
-      btnSame.textContent = 'Rematch (Same Sides)';
-      btnSame.addEventListener('click', () => {
-        closeActiveDialog();
-        offerOrAcceptRematch(false);
-      });
-
-      const btnSwap = document.createElement('button');
-      btnSwap.type = 'button';
-      btnSwap.className = 'btn primary';
-      btnSwap.dataset.rematchChoice = 'swap';
-      btnSwap.textContent = 'Rematch (Swap Sides)';
-      btnSwap.addEventListener('click', () => {
-        closeActiveDialog();
-        offerOrAcceptRematch(true);
-      });
-
-      foot.appendChild(btnCancel);
-      foot.appendChild(btnSame);
-      foot.appendChild(btnSwap);
+    function cancelOutgoingRematch() {
+      if (!isSessionActive() || !isSessionEnded() || getMyRole() !== 'player' || !localPendingRematch) return;
+      localPendingRematch = null;
+      lastRematchNotice = null;
+      if (hostEngine) {
+        hostEngine.cancelRematchFromHost();
+      } else if (clientEngine) {
+        clientEngine.sendRematchCancel();
+      }
+      hostApi.setStatus('Rematch request cancelled.', false);
+      syncShellOnlineState();
     }
 
     function offerOrAcceptRematch(swapSides) {
       if (!isSessionActive() || !isSessionEnded() || getMyRole() !== 'player') return;
+      if (opponentLeftInfo) {
+        hostApi.setStatus(opponentLeftInfo.message || 'Opponent is unavailable for a rematch.', false);
+        syncShellOnlineState();
+        return;
+      }
+      if (typeof swapSides !== 'boolean') {
+        const hasIncoming = Boolean(
+          incomingRematchOffer || (hostEngine && hostEngine.pendingRematch[hostEngine.guestSeat])
+        );
+        if (hasIncoming) {
+          acceptIncomingRematch();
+          return;
+        }
+        swapSides = false;
+      }
+
+      const sw = Boolean(swapSides);
+      const sideTxt = sw ? 'Swap Sides' : 'Same Sides';
+      const oppName = getOpponentDisplayName();
+
       if (hostEngine) {
-        const oppOffer = hostEngine.pendingRematch[hostEngine.guestSeat];
-        if (oppOffer && typeof swapSides !== 'boolean') {
-          incomingRematchOffer = null;
-          hideOfferBanner();
-          hostEngine.respondRematchFromHost(true);
+        if (localPendingRematch && localPendingRematch.swapSides === sw) return;
+        lastRematchNotice = null;
+        const res = hostEngine.offerRematchFromHost(sw);
+        if (res?.outcome === 'opponent_unavailable') {
+          const perm = Boolean(res.permanent);
+          const msg = perm
+            ? `${oppName} left the room — rematch unavailable.`
+            : `${oppName} disconnected — waiting for reconnect…`;
+          opponentLeftInfo = { permanent: perm, reason: perm ? 'left' : 'disconnected', name: oppName, message: msg };
+          hostApi.setStatus(msg, false);
+          syncShellOnlineState();
           return;
         }
-        if (typeof swapSides !== 'boolean') {
-          if (typeof document !== 'undefined') {
-            openRematchChoiceModal();
-            return;
-          }
-          swapSides = false;
-        }
-        localPendingRematch = true;
-        hostEngine.offerRematchFromHost(Boolean(swapSides));
-        hostApi.setStatus(
-          `Rematch offer sent (${swapSides ? 'Swap Sides' : 'Same Sides'}) — waiting for opponent…`,
-          false
-        );
-      } else if (clientEngine) {
-        if (incomingRematchOffer && typeof swapSides !== 'boolean') {
-          incomingRematchOffer = null;
-          hideOfferBanner();
-          clientEngine.sendRematchResponse(true);
+        if (res?.outcome === 'started') return;
+        if (res?.outcome === 'duplicate') {
+          syncShellOnlineState();
           return;
         }
-        if (typeof swapSides !== 'boolean') {
-          if (typeof document !== 'undefined') {
-            openRematchChoiceModal();
+        return;
+      }
+
+      if (clientEngine) {
+        if (incomingRematchOffer) {
+          if (incomingRematchOffer.swapSides === sw) {
+            acceptIncomingRematch();
             return;
           }
-          swapSides = false;
+          // Deliberate counter-offer: decline incoming offer cleanly (marked counter) and send opposite side choice
+          incomingRematchOffer = null;
+          lastRematchNotice = null;
+          hideOfferBanner();
+          localPendingRematch = { swapSides: sw };
+          clientEngine.sendRematchResponse(false, { counter: true });
+          clientEngine.sendRematchOffer(sw);
+          hostApi.setStatus(`Rematch counter-offer sent (${sideTxt}) — waiting for ${oppName}…`, false);
+          syncShellOnlineState();
+          return;
         }
-        localPendingRematch = true;
-        clientEngine.sendRematchOffer(Boolean(swapSides));
-        hostApi.setStatus(
-          `Rematch offer sent (${swapSides ? 'Swap Sides' : 'Same Sides'}) — waiting for opponent…`,
-          false
-        );
+        if (localPendingRematch && localPendingRematch.swapSides === sw) return;
+        const updating = Boolean(localPendingRematch);
+        lastRematchNotice = null;
+        localPendingRematch = { swapSides: sw };
+        clientEngine.sendRematchOffer(sw);
+        hostApi.setStatus(`Rematch offer ${updating ? 'updated' : 'sent'} (${sideTxt}) — waiting for ${oppName}…`, false);
+        syncShellOnlineState();
       }
     }
 
     // -------------------------------------------------------------------------
     // Wire DOM Buttons, Visibility Wakeup, Hash Listener & Session Resume
     // -------------------------------------------------------------------------
-    if (btnOnlineRematch) btnOnlineRematch.addEventListener('click', () => offerOrAcceptRematch());
+    if (btnOnlineStart) {
+      btnOnlineStart.addEventListener('click', () => startMatchNow());
+    }
+    if (btnOnlineRematch) {
+      btnOnlineRematch.addEventListener('click', () => {
+        if (incomingRematchOffer) acceptIncomingRematch();
+        else if (localPendingRematch) cancelOutgoingRematch();
+        else offerOrAcceptRematch(false);
+      });
+    }
+    if (btnOnlineRematchSwap) {
+      btnOnlineRematchSwap.addEventListener('click', () => offerOrAcceptRematch(true));
+    }
     if (dom.btnOnlineInvite) dom.btnOnlineInvite.addEventListener('click', () => openInviteModal());
+    if (dom.btnOnlineChat) {
+      dom.btnOnlineChat.addEventListener('click', () => {
+        unreadCount = 0;
+        syncUnreadBadges();
+        hostApi.openChatTab?.();
+        renderChatMessages();
+      });
+    }
     if (dom.btnOnlineTakeback) {
       dom.btnOnlineTakeback.addEventListener('click', () => {
         if (hostEngine) {
@@ -6511,7 +7869,7 @@
     if (dom.tabBtnChat) {
       dom.tabBtnChat.addEventListener('click', () => {
         unreadCount = 0;
-        if (dom.chatUnreadBadge) dom.chatUnreadBadge.style.display = 'none';
+        syncUnreadBadges();
         renderChatMessages();
       });
     }
@@ -6519,6 +7877,7 @@
       dom.btnChatMute.addEventListener('click', () => {
         chatMuted = !chatMuted;
         dom.btnChatMute.textContent = chatMuted ? 'Unmute' : 'Mute';
+        dom.btnChatMute.setAttribute('aria-pressed', chatMuted ? 'true' : 'false');
         renderChatMessages();
       });
     }
@@ -6526,14 +7885,18 @@
       dom.chatForm.addEventListener('submit', (e) => {
         e.preventDefault();
         if (!dom.chatInput || !isSessionActive()) return;
+        if (clientEngine && clientEngine.roomClosedByHost) return;
         const txt = dom.chatInput.value;
         if (!txt.trim()) return;
         if (hostEngine) {
-          const r = hostEngine.sendChatFromHost(activeChatChan, txt);
+          const r = hostEngine.sendChatFromHost('match', txt);
           if (!r.ok && r.error) hostApi.setStatus(r.error, false);
           else dom.chatInput.value = '';
         } else if (clientEngine) {
-          if (clientEngine.sendChat(activeChatChan, txt)) dom.chatInput.value = '';
+          const sendChan = (clientEngine.role === 'spectator' && clientEngine.policy === 'fair' && !clientEngine.matchEnded)
+            ? 'spectator'
+            : 'match';
+          if (clientEngine.sendChat(sendChan, txt)) dom.chatInput.value = '';
         }
       });
     }
@@ -6560,8 +7923,9 @@
           hostApi.setStatus('Invalid invite link: ' + res.error, false);
           return;
         }
+        const roomFullHint = /[&#]role=spectator(?:&|$)/i.test(rawHash);
         // NEVER auto-connect — always display explicit Privacy / Join Gate!
-        openGuestJoinGate(res.ticket);
+        openGuestJoinGate(res.ticket, roomFullHint ? { defaultRole: 'spectator', roomFullHint: true } : {});
         return;
       }
 
@@ -6589,6 +7953,7 @@
                 hostAiEngineId: saved.localAiEngineId || null,
                 policy: saved.policy || 'fair',
                 allowSpectators: saved.allowSpectators !== false,
+                maxSpectators: saved.maxSpectators,
                 allowAiSeats: saved.allowAiSeats !== false,
                 clockCfg: saved.clockCfg || { baseMs: 0, incMs: 0 },
                 goRules: saved.goRules,
@@ -6614,7 +7979,7 @@
               const restoredSeatType = saved.seatType === 'worker_bot' ? 'human' : (saved.seatType || 'human');
               openGuestJoinGate(dec.ticket, {
                 defaultRole: saved.role,
-                defaultName: saved.displayName || 'Player',
+                defaultName: saved.displayName || (saved.role === 'spectator' ? 'Anonymous' : 'Player'),
                 defaultSeatType: encodeSeatChoice(restoredSeatType, saved.localAiEngineId || null),
                 defaultAiEngineId: saved.localAiEngineId || null,
                 resumeToken: saved.sessionToken || null,
@@ -6626,7 +7991,7 @@
               role: saved.role,
               seatType: saved.seatType === 'worker_bot' ? 'human' : (saved.seatType || 'human'),
               aiEngineId: saved.localAiEngineId || null,
-              displayName: saved.displayName || 'Player',
+              displayName: saved.displayName || (saved.role === 'spectator' ? 'Anonymous' : 'Player'),
               resumeToken: saved.sessionToken || null,
               secretKeyHex: saved.secretKeyHex || '',
             }).catch((e) => hostApi.setStatus('Reconnect failed: ' + e.message, false));
@@ -6656,11 +8021,20 @@
     const ctrl = {
       openLobby,
       openInviteModal,
+      startMatch: startMatchNow,
       onLocalMove,
       submitLocalMove: onLocalMove,
       confirmDetachIfOnline,
       offerOrAcceptRematch,
+      acceptIncomingRematch,
+      declineIncomingRematch,
+      cancelOutgoingRematch,
       leaveRoom,
+      onDifficultyChanged: () => {
+        if (isSessionActive() && getMyRole() === 'player' && getMySeatType() === 'builtin_ai') {
+          syncShellOnlineState();
+        }
+      },
       isActive: isSessionActive,
       isMatchEnded: isSessionEnded,
       getTransport: () => transport,
@@ -6675,8 +8049,10 @@
     MIN_FRAME_BYTES,
     MAX_TICKET_CHARS,
     MAX_SPECTATORS,
+    MAX_SPECTATORS_LIMIT,
     ERR_CODES,
     OFFICIAL_N0_RELAYS,
+    estimateNearestN0Relay,
     GAME_HTML_MAP,
     GO_GAME_IDS,
     isGoGame,
@@ -6703,6 +8079,7 @@
     IrohWasmTransport,
     MatchRoomHost,
     MatchPeerClient,
+    probeRoomStatus,
     SandboxedWorkerBotRunner,
     buildOpaqueIframeBotSrcdoc,
     attach,
