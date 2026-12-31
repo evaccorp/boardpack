@@ -2801,4 +2801,333 @@ await runTest('32. Bot controller reload resolver preserves Host & Guest bots (b
   await host.close();
 });
 
+// -----------------------------------------------------------------------------
+// 33. First-Time Host Privacy Gate & Custom Relay Consent -> Next Modal Transition
+// -----------------------------------------------------------------------------
+await runTest('33. First-time Host Privacy Gate & custom relay consent stay open during async bind and transition to Invite / Bridge modal', async () => {
+  // Minimal deterministic DOM harness supporting HTMLDialogElement (showModal/close/remove),
+  // async close event queuing (matching real browsers!), localStorage & sessionStorage.
+  class MiniEl {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.children = [];
+      this.parentNode = null;
+      this.style = {};
+      this.dataset = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.className = '';
+      this.type = '';
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.open = false;
+      this._textContent = '';
+      this.classList = {
+        add: (...cls) => {
+          const s = new Set(this.className.split(/\s+/).filter(Boolean));
+          cls.forEach((c) => s.add(c));
+          this.className = Array.from(s).join(' ');
+        },
+        remove: (...cls) => {
+          const s = new Set(this.className.split(/\s+/).filter(Boolean));
+          cls.forEach((c) => s.delete(c));
+          this.className = Array.from(s).join(' ');
+        },
+        toggle: (c, force) => {
+          const s = new Set(this.className.split(/\s+/).filter(Boolean));
+          const has = s.has(c);
+          const want = force !== undefined ? Boolean(force) : !has;
+          if (want) s.add(c); else s.delete(c);
+          this.className = Array.from(s).join(' ');
+        },
+        contains: (c) => this.className.split(/\s+/).filter(Boolean).includes(c),
+      };
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === doc.body || cur === doc.head) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    get textContent() {
+      if (this.children.length === 0) return this._textContent;
+      return this._textContent + this.children.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this.children = [];
+      this._textContent = String(v ?? '');
+    }
+    set innerHTML(v) {
+      this.children = [];
+      this._textContent = v ? String(v) : '';
+    }
+    get options() {
+      return this.children.filter((c) => c.tagName === 'OPTION');
+    }
+    appendChild(child) {
+      if (child.parentNode) child.remove();
+      child.parentNode = this;
+      this.children.push(child);
+      if (this.tagName === 'SELECT' && child.tagName === 'OPTION' && (this.value === '' || child.selected)) {
+        this.value = child.value;
+      }
+      return child;
+    }
+    insertBefore(child, ref) {
+      if (child.parentNode) child.remove();
+      child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k === 'open') this.open = true;
+    }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    addEventListener(ev, fn) {
+      let arr = this.listeners.get(ev);
+      if (!arr) { arr = []; this.listeners.set(ev, arr); }
+      arr.push(fn);
+    }
+    removeEventListener(ev, fn) {
+      const arr = this.listeners.get(ev);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    }
+    dispatchEvent(evObj) {
+      const type = typeof evObj === 'string' ? evObj : evObj.type;
+      const arr = (this.listeners.get(type) || []).slice();
+      for (const fn of arr) fn(evObj);
+    }
+    click() {
+      if (this.disabled) return;
+      this.dispatchEvent({ type: 'click', target: this, preventDefault() {} });
+    }
+    focus() {}
+    showModal() {
+      if (!this.isConnected) throw new Error('InvalidStateError: dialog not connected');
+      this.open = true;
+      this.setAttribute('open', '');
+    }
+    close() {
+      if (!this.open) return;
+      this.open = false;
+      this.attributes.delete('open');
+      // Queue close event asynchronously just like HTMLDialogElement in real browsers!
+      setTimeout(() => this.dispatchEvent({ type: 'close', target: this }), 0);
+    }
+    findAll(pred, out = []) {
+      for (const c of this.children) {
+        if (pred(c)) out.push(c);
+        c.findAll(pred, out);
+      }
+      return out;
+    }
+    querySelector(sel) {
+      const m = sel.match(/^\[data-([a-z0-9-]+)\]$/i);
+      if (m) {
+        const camel = m[1].replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        return this.findAll((el) => el.dataset[camel] !== undefined)[0] || null;
+      }
+      if (sel.startsWith('.')) {
+        const cls = sel.slice(1);
+        return this.findAll((el) => el.classList.contains(cls))[0] || null;
+      }
+      return this.findAll((el) => el.tagName === sel.toUpperCase())[0] || null;
+    }
+    querySelectorAll(sel) {
+      if (sel.startsWith('.')) {
+        const cls = sel.slice(1);
+        return this.findAll((el) => el.classList.contains(cls));
+      }
+      return this.findAll((el) => el.tagName === sel.toUpperCase());
+    }
+  }
+
+  const mkStorage = () => {
+    const m = new Map();
+    return {
+      getItem: (k) => (m.has(k) ? m.get(k) : null),
+      setItem: (k, v) => { m.set(k, String(v)); },
+      removeItem: (k) => { m.delete(k); },
+      clear: () => { m.clear(); },
+    };
+  };
+
+  const doc = {
+    head: new MiniEl('head'),
+    body: new MiniEl('body'),
+    hidden: false,
+    createElement: (tag) => new MiniEl(tag),
+    createTextNode: (t) => { const e = new MiniEl('#text'); e._textContent = String(t); return e; },
+    createDocumentFragment: () => new MiniEl('#frag'),
+    getElementById: () => null,
+    addEventListener: () => {},
+  };
+  const modalMount = new MiniEl('div');
+  doc.body.appendChild(modalMount);
+
+  const prevGlobals = {
+    document: globalThis.document,
+    window: globalThis.window,
+    localStorage: globalThis.localStorage,
+    sessionStorage: globalThis.sessionStorage,
+    location: globalThis.location,
+  };
+  const mockLocal = mkStorage();
+  const mockSession = mkStorage();
+  globalThis.document = doc;
+  globalThis.localStorage = mockLocal;
+  globalThis.sessionStorage = mockSession;
+  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {}, confirm: () => true };
+  globalThis.location = { protocol: 'https:', origin: 'https://boardpack.example', pathname: '/chess.html', search: '?net=mock', hash: '' };
+
+  try {
+    // Wrap MockBroadcastTransport with controllable async bind delay (simulating real bp_iroh_wasm.wasm load + ep.online())
+    const innerTransport = new Online.MockBroadcastTransport({ useBroadcastChannel: false });
+    let bindGate = null;
+    let shouldFailBind = false;
+    const delayedTransport = {
+      async bind(opts) {
+        if (bindGate) await bindGate.promise;
+        if (shouldFailBind) throw new Error('Simulated relay bind failure');
+        return innerTransport.bind(opts);
+      },
+    };
+
+    const makeDeferred = () => {
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+
+    const board = makeFakeBoardDriver('connect4');
+    const statuses = [];
+    const ctrl = Online.attach({
+      GAME_ID: 'connect4',
+      CFG: { game: 'connect4', R: 6, C: 7, p1Label: 'Red', p2Label: 'Yellow' },
+      transportOverride: delayedTransport,
+      webSocketFactory: () => ({ addEventListener() {}, close() {}, send() {} }),
+      dom: { modalMount },
+      getGameState: () => board.getState(),
+      getStateHash: () => board.getStateHash(),
+      getMoveHistory: () => board.getMoveHistory(),
+      applyOnlineSnapshot: (s) => board.applySnapshot(s),
+      applyOnlineMove: (mv, meta) => board.applyMove(mv, meta),
+      applyOnlineTakeback: (ply) => board.applyTakeback(ply),
+      applyOnlineState: () => {},
+      applyMatchEnd: () => {},
+      setStatus: (msg) => statuses.push(msg),
+    });
+
+    const getOpenDialog = () => modalMount.findAll((el) => el.tagName === 'DIALOG' && el.open)[0] || null;
+    const findBtn = (dlg, sub) => dlg.findAll((el) => el.tagName === 'BUTTON' && el.textContent.includes(sub))[0];
+
+    // 1) First-time official n0 host (human) -> Privacy Gate stays open while async bind runs -> Invite modal opens!
+    mockLocal.clear();
+    mockSession.clear();
+    bindGate = makeDeferred();
+    ctrl.openLobby('host');
+    let dlg = getOpenDialog();
+    assert.equal(dlg?.dataset.bpModal, 'lobby');
+    findBtn(dlg, 'Continue').click();
+
+    dlg = getOpenDialog();
+    assert.equal(dlg?.dataset.bpModal, 'host_privacy', 'First-time host must open privacy consent gate');
+    assert.match(dlg.textContent, /Before Hosting Online Room/);
+    const acceptBtn1 = findBtn(dlg, 'Accept & Host Room');
+    acceptBtn1.click();
+
+    // While bindGate is pending (simulating slow bp_iroh_wasm.wasm + ep.online()), modal MUST stay open!
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(getOpenDialog()?.dataset.bpModal, 'host_privacy', 'Privacy gate must remain open while endpoint is binding');
+    assert.equal(acceptBtn1.disabled, true);
+    assert.equal(acceptBtn1.textContent, 'Starting Room…');
+
+    bindGate.resolve();
+    await waitUntil(() => getOpenDialog()?.dataset.bpModal === 'invite', 1500, 'Human host transitions to Invite modal');
+    assert.match(getOpenDialog().textContent, /Share Invite Link or Ticket/);
+    await ctrl.leaveRoom({ silent: true });
+
+    // 2) First-time official n0 host (bridge_bot) -> Privacy Gate -> transitions to Connect Local Engine modal!
+    mockLocal.clear();
+    mockSession.clear();
+    bindGate = makeDeferred();
+    ctrl.openLobby('host');
+    dlg = getOpenDialog();
+    const seatSel2 = dlg.findAll((el) => el.tagName === 'SELECT' && el.options.some((o) => o.value === 'bridge_bot'))[0];
+    seatSel2.value = 'bridge_bot';
+    findBtn(dlg, 'Continue').click();
+
+    dlg = getOpenDialog();
+    assert.equal(dlg?.dataset.bpModal, 'host_privacy');
+    findBtn(dlg, 'Accept & Host Room').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(getOpenDialog()?.dataset.bpModal, 'host_privacy', 'Privacy gate stays open while binding bridge_bot room');
+
+    bindGate.resolve();
+    await waitUntil(() => getOpenDialog()?.dataset.bpModal === 'bridge', 1500, 'Bridge Bot host transitions to Connect Local Engine modal');
+    assert.match(getOpenDialog().textContent, /Connect Local Engine/);
+    await ctrl.leaveRoom({ silent: true });
+
+    // 3) Custom third-party relay warning (even after n0 acked) with bridge_bot -> stays open while binding -> Bridge modal!
+    bindGate = makeDeferred();
+    ctrl.openLobby('host');
+    dlg = getOpenDialog();
+    const seatSel3 = dlg.findAll((el) => el.tagName === 'SELECT' && el.options.some((o) => o.value === 'bridge_bot'))[0];
+    seatSel3.value = 'bridge_bot';
+    const regSel3 = dlg.findAll((el) => el.tagName === 'SELECT' && el.options.some((o) => o.value === 'use1-1'))[0];
+    regSel3.value = 'custom';
+    const customInp3 = dlg.findAll((el) => el.tagName === 'INPUT').pop();
+    customInp3.value = 'https://relay.example.com/';
+    findBtn(dlg, 'Continue').click();
+
+    dlg = getOpenDialog();
+    assert.equal(dlg?.dataset.bpModal, 'host_privacy');
+    assert.match(dlg.textContent, /Confirm Third-Party Custom Relay/);
+    findBtn(dlg, 'I Understand Risk').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(getOpenDialog()?.dataset.bpModal, 'host_privacy', 'Custom relay gate stays open while binding');
+
+    bindGate.resolve();
+    await waitUntil(() => getOpenDialog()?.dataset.bpModal === 'bridge', 1500, 'Custom relay Bridge Bot host transitions to Connect Local Engine modal');
+    await ctrl.leaveRoom({ silent: true });
+
+    // 4) Bind error after clicking Accept -> Privacy Gate stays open, re-enables button & shows inline error!
+    mockLocal.clear();
+    bindGate = null;
+    shouldFailBind = true;
+    ctrl.openLobby('host');
+    findBtn(getOpenDialog(), 'Continue').click();
+    dlg = getOpenDialog();
+    assert.equal(dlg?.dataset.bpModal, 'host_privacy');
+    const acceptBtn4 = findBtn(dlg, 'Accept & Host Room');
+    acceptBtn4.click();
+    await waitUntil(() => acceptBtn4.disabled === false && dlg.querySelector('.bp-onl-err')?.textContent.includes('Simulated relay bind failure'), 1500, 'Error displayed inline in privacy gate');
+    assert.equal(getOpenDialog()?.dataset.bpModal, 'host_privacy', 'Privacy gate remains open on bind error so user can retry');
+    shouldFailBind = false;
+    acceptBtn4.click();
+    await waitUntil(() => getOpenDialog()?.dataset.bpModal === 'invite', 1500, 'Retry inside privacy gate opens Invite modal');
+    await ctrl.leaveRoom({ silent: true });
+  } finally {
+    globalThis.document = prevGlobals.document;
+    globalThis.window = prevGlobals.window;
+    globalThis.localStorage = prevGlobals.localStorage;
+    globalThis.sessionStorage = prevGlobals.sessionStorage;
+    globalThis.location = prevGlobals.location;
+  }
+});
+
 console.log(`\nAll ${passed} online security, privacy & protocol test suites PASSED.`);

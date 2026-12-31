@@ -8057,9 +8057,10 @@
     function closeActiveDialog() {
       bridgeModalRefresh = null;
       if (activeDialog) {
-        try { activeDialog.close(); } catch (_) {}
-        try { activeDialog.remove(); } catch (_) {}
+        const prev = activeDialog;
         activeDialog = null;
+        try { prev.close(); } catch (_) {}
+        try { prev.remove(); } catch (_) {}
       }
     }
 
@@ -8099,10 +8100,14 @@
         if (activeDialog === dlg) activeDialog = null;
         try { dlg.remove(); } catch (_) {}
       });
-      (dom.modalMount || document.body).appendChild(dlg);
+      const mountParent = (dom.modalMount && dom.modalMount.isConnected !== false) ? dom.modalMount : document.body;
+      mountParent.appendChild(dlg);
       activeDialog = dlg;
-      if (typeof dlg.showModal === 'function') dlg.showModal();
-      else dlg.setAttribute('open', '');
+      if (typeof dlg.showModal === 'function') {
+        try { dlg.showModal(); } catch (_) { dlg.setAttribute('open', ''); }
+      } else {
+        dlg.setAttribute('open', '');
+      }
       return { dlg, body, foot };
     }
 
@@ -8120,14 +8125,14 @@
       const isWarnCustom = isCustom && !relayValidation.isOfficialN0;
       const alreadyAckedN0 = !isWarnCustom && safeLocalGet(STORAGE_ACK_N0_HOST) === '1';
       if (alreadyAckedN0) {
-        onConsented(relayValidation);
-        return { ok: true };
+        return { ok: true, showedGate: false, relayValidation };
       }
 
-      const { body, foot } = createModalShell(
+      const { dlg, body, foot } = createModalShell(
         isWarnCustom ? 'Custom Relay Privacy Warning' : 'Relay & Region Privacy Notice',
         isWarnCustom ? 'Confirm Third-Party Custom Relay' : 'Before Hosting Online Room'
       );
+      dlg.dataset.bpModal = 'host_privacy';
 
       if (isWarnCustom) {
         const warn = document.createElement('div');
@@ -8172,26 +8177,59 @@
         body.appendChild(box);
       }
 
+      const gateErrEl = document.createElement('div');
+      gateErrEl.className = 'bp-onl-err';
+      body.appendChild(gateErrEl);
+
+      let inFlightHost = false;
+      let gateClosed = false;
+      const abortInFlightHost = () => {
+        if (gateClosed) return;
+        gateClosed = true;
+        if (inFlightHost && hostEngine) {
+          leaveRoom({ silent: true, keepPersisted: true });
+        }
+      };
+      dlg.addEventListener('close', abortInFlightHost);
+
       const btnCancel = document.createElement('button');
       btnCancel.type = 'button';
       btnCancel.className = 'btn';
       btnCancel.textContent = 'Cancel';
-      btnCancel.addEventListener('click', () => openLobby());
+      btnCancel.addEventListener('click', () => {
+        if (inFlightHost) return;
+        openLobby();
+      });
 
+      const acceptLabel = isWarnCustom ? 'I Understand Risk — Host Room' : 'Accept & Host Room';
       const btnAccept = document.createElement('button');
       btnAccept.type = 'button';
       btnAccept.className = 'btn primary';
-      btnAccept.textContent = isWarnCustom ? 'I Understand Risk — Host Room' : 'Accept & Host Room';
-      btnAccept.addEventListener('click', () => {
+      btnAccept.textContent = acceptLabel;
+      btnAccept.addEventListener('click', async () => {
+        if (inFlightHost || gateClosed) return;
         if (!isWarnCustom) safeLocalSet(STORAGE_ACK_N0_HOST, '1');
-        closeActiveDialog();
-        onConsented(relayValidation);
+        inFlightHost = true;
+        gateErrEl.textContent = '';
+        btnAccept.disabled = true;
+        btnAccept.textContent = 'Starting Room…';
+        btnCancel.disabled = true;
+        try {
+          await onConsented(relayValidation, () => gateClosed, () => { inFlightHost = false; });
+        } catch (err) {
+          inFlightHost = false;
+          if (gateClosed) return;
+          btnAccept.disabled = false;
+          btnAccept.textContent = acceptLabel;
+          btnCancel.disabled = false;
+          gateErrEl.textContent = String(err?.message || err);
+        }
       });
 
       foot.appendChild(btnCancel);
       foot.appendChild(btnAccept);
       if (isWarnCustom) queueMicrotask(() => btnCancel.focus());
-      return { ok: true };
+      return { ok: true, showedGate: true };
     }
 
     // 2. Guest / Spectator Privacy Consent Gate (Zero auto-connect on #join=!)
@@ -9021,7 +9059,9 @@
         syncLiveStatus();
         btnStart.style.display = (isHost && isMatchAwaitingStart() && bridgeRunner && bridgeRunner.connected) ? 'inline-flex' : 'none';
       };
-      dlg.addEventListener('close', () => { bridgeModalRefresh = null; });
+      dlg.addEventListener('close', () => {
+        if (activeDialog === dlg) bridgeModalRefresh = null;
+      });
       renderModePane();
     }
 
@@ -9032,19 +9072,36 @@
         return;
       }
       if (hostEngine && initialTab === 'host') {
-        openInviteModal();
+        if (!hostEngine.ticket) {
+          hostApi.setStatus('Still binding encrypted iroh QUIC endpoint…', true);
+          return;
+        }
+        if (localController === 'bridge_bot' && (!bridgeRunner || !bridgeRunner.connected)) {
+          openBridgePairingModal();
+        } else {
+          openInviteModal();
+        }
         return;
       }
 
       const { dlg, body, foot } = createModalShell('End-to-End Encrypted P2P · iroh QUIC', 'Online Tabletop & Custom Bots');
+      dlg.dataset.bpModal = 'lobby';
       let relayProbeAc = null;
+      let lobbyInFlightHost = false;
+      let lobbyClosed = false;
       const cancelRelayProbe = () => {
         if (relayProbeAc) {
           try { relayProbeAc.abort(); } catch (_) {}
           relayProbeAc = null;
         }
       };
-      dlg.addEventListener('close', cancelRelayProbe);
+      dlg.addEventListener('close', () => {
+        lobbyClosed = true;
+        cancelRelayProbe();
+        if (lobbyInFlightHost && hostEngine) {
+          leaveRoom({ silent: true, keepPersisted: true });
+        }
+      });
 
       const tabBar = document.createElement('div');
       tabBar.className = 'bp-onl-tabs';
@@ -9373,20 +9430,51 @@
               customRelayUrl: custRelayInp.value.trim(),
             };
 
-            const gateRes = openHostPrivacyGate(hostParams, async (validatedCustom) => {
+            const launchHostedRoom = async (validatedCustom, isCancelledFn, clearInFlightFn) => {
               hostApi.setStatus('Binding encrypted iroh QUIC endpoint…', true);
               try {
                 await startHostingRoom(hostParams, validatedCustom);
+                if (typeof clearInFlightFn === 'function') clearInFlightFn();
+                if (typeof isCancelledFn === 'function' && isCancelledFn()) {
+                  await leaveRoom({ silent: true, keepPersisted: true });
+                  return;
+                }
                 if (hostParams.hostSeatType === 'bridge_bot') {
                   openBridgePairingModal();
                 } else {
                   openInviteModal();
                 }
               } catch (e) {
+                if (typeof clearInFlightFn === 'function') clearInFlightFn();
                 hostApi.setStatus('Failed to host room: ' + String(e?.message || e), false);
+                throw e;
               }
-            });
-            if (!gateRes.ok) errEl.textContent = gateRes.error;
+            };
+
+            const gateRes = openHostPrivacyGate(hostParams, launchHostedRoom);
+            if (!gateRes.ok) {
+              errEl.textContent = gateRes.error;
+              return;
+            }
+            if (!gateRes.showedGate) {
+              if (lobbyInFlightHost || lobbyClosed) return;
+              lobbyInFlightHost = true;
+              btnCreate.disabled = true;
+              btnCreate.textContent = 'Starting Room…';
+              Promise.resolve(
+                launchHostedRoom(
+                  gateRes.relayValidation || null,
+                  () => lobbyClosed,
+                  () => { lobbyInFlightHost = false; }
+                )
+              ).catch((e) => {
+                lobbyInFlightHost = false;
+                if (lobbyClosed) return;
+                btnCreate.disabled = false;
+                btnCreate.textContent = 'Continue →';
+                errEl.textContent = String(e?.message || e);
+              });
+            }
           });
           foot.appendChild(btnCreate);
         } else if (curTab === 'join') {
